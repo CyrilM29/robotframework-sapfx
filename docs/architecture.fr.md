@@ -38,11 +38,11 @@ bibliothèque garde le localisateur de sa technologie : un id de scripting SAP G
 n'a aucun écran, et c'est bien pour cela qu'il compte : la façon la moins
 coûteuse de préparer ou de recouper des données n'est pas de piloter un écran ;
 et un localisateur de plus petit dénominateur commun, le libellé affiché,
-changerait avec la langue de connexion. Ce qui se partage en dessous, ce sont
-des contrats, dans `sapfx_common` : une seule règle de complétude pour extraire
-un tableau quel que soit le canal, une même identité de message (`MO/E/402`) à
-l'écran et en RFC, et, pour les deux canaux à écran, la même boucle perception →
-action et un même journal de réparation des localisateurs.
+changerait avec la langue de connexion. Ce qui se partage en dessous, ce sont des
+contrats, dans `sapfx_common` : une seule règle de complétude pour extraire un
+tableau quel que soit le canal, une même identité de message (`MO/E/402`) à
+l'écran et en RFC, et, pour les deux canaux à écran, la même perception
+différentielle (`mode=diff` ne rend que ce qui a changé).
 
 Le canal devient alors un choix de keyword métier. Dans ce test cross-canal,
 chaque keyword est écrit dans un fichier de resources au-dessus d'une seule
@@ -90,20 +90,18 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     adressage de ligne par **contenu** avec `Get Cell Value By Row Content`), plus
     `Read Abap List` pour les sorties liste classiques (aucun objet grille
     scriptable : lignes reconstruites géométriquement depuis les labels positionnés).
-  - `_perception` : `Get Screen Signature` (vue texte en lecture seule de l'écran
-    actif ; `mode=diff` ne retourne que ce qui a changé depuis la perception
-    précédente ; `pair_renames=True` le transforme en **diff intelligent** :
-    les lignes disparues/apparues dont les ids se ressemblent au sens du
-    scoring de healing sont appariées en une seule ligne `~ ancien -> nouveau`,
-    un sous-écran renuméroté se lit comme un renommage, pas comme quarante
-    changements ; `mode=semantic` retourne la **vue formulaire** : une ligne
-    par cible actionnable avec son libellé humain *vérifié* à côté de l'id
-    technique, la perception qu'un agent rejoue directement en
-    `Fill Field By Label` ; colonne géométrie optionnelle). Passe par le
-    **chemin rapide** `GetObjectTree` (un appel COM pour tout le sous-arbre)
-    avec repli automatique sur la marche COM nœud par nœud. Également les
-    captures en mémoire (`Get Screenshot As Base64`, `Log Screenshot` :
-    data-URI inline dans le log Robot).
+  - `_perception` : `Get Screen Signature` (vue texte en lecture seule de l'écran actif ;
+    `mode=diff` ne retourne que ce qui a changé depuis la perception précédente ;
+    `pair_renames=True` le transforme en **diff intelligent** : les lignes disparues/apparues
+    dont les ids se ressemblent au sens du scoring de healing sont appariées en une seule
+    ligne `~ ancien -> nouveau`, un sous-écran renuméroté se lit comme un renommage, pas
+    comme quarante changements ; `mode=semantic` retourne la **vue formulaire** : une ligne
+    par cible actionnable avec son libellé humain *vérifié* à côté de l'id technique, la
+    perception qu'un agent rejoue directement en `Fill Field By Label` ; colonne géométrie
+    optionnelle). Passe par le **chemin rapide** `GetObjectTree` (un appel COM pour tout le
+    sous-arbre) avec repli automatique sur la marche COM nœud par nœud. Les captures en
+    mémoire (`Get Screenshot As Base64`, `Log Screenshot` : data-URI inline dans le log
+    Robot) vivent à côté, dans `_screenshots`.
   - `_diagnostics` : **préflight** scripting (`Get Scripting Status`,
     `Scripting Should Be Fully Enabled`, soit un échec précoce avec le paramètre RZ11 exact à
     corriger), `Enable Test Tool Mode`.
@@ -158,17 +156,17 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     `sapfx_common.tree_nodes`, `menu_path`, `combo_box`, `user_formats`.
   - `_identity` (le même soir) : **l'identité du système lue à l'écran**
     (`Get System Identity`, `System Identity Should Be`), le miroir SAP GUI
-    du `Read System Identity` du canal RFC : « System: Status » ouvert PAR
-    POSITION (le menu System est l'avant-dernier, « Status... » son entrée
-    11 sur les six écrans mesurés) et vérifié structurellement, puis le popup
-    du kernel et la grille « Installed Software » dont la ligne `SAP_BASIS`
-    porte LA release ABAP. Deux systèmes du laboratoire partagent SID et
-    hôte ; seuls release et kernel les distinguent. Les sections illisibles
-    sont NOMMÉES (`unread`), jamais remplacées par une valeur plausible.
-    Logique pure dans `sapfx_common.system_identity`. Le mixin SE16 gagne
-    l'inverse du réglage ALV (`Use Standard List In Data Browser`, une liste
-    classique rendue en labels et lue par `Read Abap List`) et `Get Data
-    Browser Output`.
+    du `Get Rfc Connection Attributes` du canal RFC : « System: Status »
+    ouvert PAR POSITION (le menu System est l'avant-dernier, « Status... »
+    son entrée 11 sur les six écrans mesurés) et vérifié structurellement,
+    puis le popup du kernel et la grille « Installed Software » dont la ligne
+    `SAP_BASIS` porte LA release ABAP. Deux systèmes du laboratoire partagent
+    SID et hôte ; seuls release et kernel les distinguent. Les sections
+    illisibles sont NOMMÉES (`unread`), jamais remplacées par une valeur
+    plausible. Logique pure dans `sapfx_common.system_identity`. Le mixin
+    SE16 gagne l'inverse du réglage ALV (`Use Standard List In Data Browser`,
+    une liste classique rendue en labels et lue par `Read Abap List`) et
+    `Get Data Browser Output`.
   - `_statusbar`, `_tabstrip`, `_toolbar` (2026-09-08, le lot qui a fermé le
     registre de capacités d'une SECONDE release, ABAP Platform 2023) :
     l'**identité d'un message** (`Get Status Message Identity` :
@@ -191,24 +189,24 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     d'empreinte DÉCLARÉ, empreinte recalculée à la relecture (un artefact
     édité après coup est refusé), différences nommées par chemin à la
     comparaison ; premier consommateur : le registre de capacités.
-  - La campagne du rôle de partenaire commercial (du 2026-09-26 au 28,
-    transaction BP sur A4H) a comblé sept manques dans la bibliothèque
-    elle-même : sélection de combo relue sur l'élément RÉ-ACQUIS par son id
-    (une combo à code fonction reconstruit l'écran pendant la sélection, et
-    l'ancien proxy lève) ; `Element Is Changeable` et ses deux assertions (le
-    MODE d'un écran lu sur un champ, puisque le titre est traduit et que F6
-    est une bascule) ; `Element Is Present` (une sonde de présence qui ne
-    capture jamais l'écran) ; une session FERMÉE reconnue par `Wait Until Busy
-    Done`, qui échoue tout de suite en `SessionDisconnectedError`, et prise
-    pour son succès par `Run Transaction    /nex` ; `field:<NOM>` pour les
-    colonnes d'un table control ; le repli de ligne des localisateurs humains
-    (le champ le plus proche sur la même ligne quand un libellé court laisse
-    un blanc, rien entre les deux, 100 px à l'échelle) ; et `Open Sap Logon`
-    sans capture à chaque sonde prématurée. Côté RFC, le pattern BAPI passe
-    dans son propre mixin `_bapi.py` (`accept=` pour tolérer un refus nommé
-    par identifiant de message, `Bapi Should Fail With Message Id` pour
-    l'asserter), `Read Rfc Table` refuse un champ RAW (rendu tronqué de
-    moitié), et `Filter Change Documents` / `Latest Change Number` énoncent
+  - La campagne du rôle de partenaire commercial (du 2026-09-26 au 28, transaction BP
+    sur A4H) a comblé sept manques dans la bibliothèque elle-même : sélection de combo
+    relue sur l'élément RÉ-ACQUIS par son id (une combo à code fonction reconstruit
+    l'écran pendant la sélection, et l'ancien proxy lève) ; `Element Is Changeable` et
+    ses deux assertions (le MODE d'un écran lu sur un champ, puisque le titre est
+    traduit et que F6 est une bascule) ; `Element Is Present` (une sonde de présence
+    qui ne capture jamais l'écran) ; une session FERMÉE reconnue par
+    `Wait Until Busy Done`, qui échoue tout de suite en `SessionDisconnectedError`, et
+    prise pour son succès par `Run Transaction    /nex` ; `field:<NOM>` pour les
+    colonnes d'un table control ; le repli de ligne des localisateurs humains (le champ
+    le plus proche sur la même ligne quand un libellé court laisse un blanc, rien entre
+    les deux, 100 px à l'échelle) ; et `Open Sap Logon` sans capture à chaque sonde
+    prématurée. Côté RFC, le pattern BAPI passe dans son propre mixin `_bapi.py`
+    (`accept=` pour tolérer un refus nommé par identifiant de message,
+    `Bapi Should Fail With Message Id` pour l'asserter), `Read Rfc Table` refuse un
+    champ RAW (rendu tronqué de moitié), sauf si `raw_as_hex=True` demande sa valeur
+    hexadécimale entière, et une valeur plus longue que le champ qu'elle compare (elle
+    laisserait un dump), et `Filter Change Documents` / `Latest Change Number` énoncent
     une assertion d'audit hors ligne.
 - **`SapEccLibrary.py`** les assemble et redéfinit `run_transaction` pour une
   détection d'erreurs indépendante de la locale. `ROBOT_LIBRARY_SCOPE = SUITE` :
@@ -292,16 +290,16 @@ Les builds récents de SAP GUI embarquent de plus en plus de contrôles
 **WebView2** (Edge) dans le client lourd : des écrans que l'API COM de scripting
 ne voit que comme un shell opaque. Ces pages embarquées sont des cibles Chromium
 ordinaires : le mixin `EmbeddedBrowserKeywords` active leur débogage distant
-(`Enable Embedded Browser Debugging`, à appeler **avant** le démarrage du
-client SAP, car WebView2 lit la variable d'environnement à la création du
-contrôle), puis `Switch To Embedded Browser Page` retrouve la page hébergée
-par son titre dans le catalogue de la bibliothèque Browser via **CDP** et en
-fait la page active : tous les keywords Browser suivants (`Click`,
-`Fill Text`, `Get Text`…) pilotent le contenu embarqué sans jamais quitter la
-suite ECC. Le chemin CDP (connexion, sondage du catalogue, bascule de page,
-clic aller-retour) est validé live contre un vrai point de terminaison
-DevTools Edge ; le prérequis restant sur un vrai SAP GUI est l'option poste
-*Browser Control = Edge*. RoboSAPiens documente la même voie (voir `NOTICE`).
+(`Enable Embedded Browser Debugging`, à appeler **avant** le démarrage du client
+SAP, car WebView2 lit la variable d'environnement à la création du contrôle),
+puis `Switch To Embedded Browser Page` retrouve la page hébergée par son titre,
+ou par un élément qu'elle contient (`element=`), dans le catalogue de la
+bibliothèque Browser via **CDP** et en fait la page active : tous les keywords
+Browser suivants (`Click`, `Fill Text`, `Get Text`…) pilotent le contenu
+embarqué sans jamais quitter la suite ECC. Le chemin CDP (connexion, sondage du
+catalogue, bascule de page, clic aller-retour) est validé en live sur un
+dialogue SAP GUI 8.00 qui porte un contrôle WebView2 ; l'option poste *Browser
+Control = Edge* est requise. RoboSAPiens documente la même voie (voir `NOTICE`).
 
 ## Règles de conception
 
@@ -316,7 +314,7 @@ DevTools Edge ; le prérequis restant sur un vrai SAP GUI est l'option poste
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

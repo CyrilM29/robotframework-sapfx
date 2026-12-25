@@ -50,6 +50,9 @@ _EXCLUDED_FUNCTION = ("00", "255")
 # Profondeur maximale de pile de modaux sondée (SAP GUI en ouvre rarement
 # plus de trois ; au-delà, la session est de toute façon à reprendre).
 _MAX_MODAL_DEPTH = 9
+# Fenêtres à refermer au plus pour abandonner un dialogue : son message
+# d'erreur, lui-même, sa question « Apply? » ou « Copy changes? ».
+_MAX_WINDOWS_TO_ABANDON = 5
 
 # Le dialogue de message générique de SAP (programme SAPMSDYP, dynpro 10) :
 # son champ d'icône porte le TYPE du message, ``M_INFO`` pour une information
@@ -83,6 +86,26 @@ class WindowKeywords:
                 break
             top = index
         return top
+
+    def _abandon_dialog(self, window):
+        """Referme le dialogue ``wnd[window]`` et tout ce qui le recouvre, SANS
+        reprendre ses changements : un message se confirme, la question
+        « reprendre les changements ? » reçoit non. Échoue s'il reste ouvert."""
+        for _ in range(_MAX_WINDOWS_TO_ABANDON):
+            top = self._topmost_modal_window() or 0
+            if top < window:
+                return
+            suffixes = (("tbar[0]/btn[12]",) if top == window
+                        else ("usr/btnSPOP-OPTION2", "tbar[0]/btn[0]"))
+            for suffix in suffixes:
+                button = self.session.findById("wnd[%s]/%s" % (top, suffix), False)
+                if button is not None:
+                    button.Press()
+                    self.wait_until_busy_done()
+                    break
+        if (self._topmost_modal_window() or 0) >= window:
+            self.take_screenshot()
+            raise AssertionError("Le dialogue wnd[%s] est resté ouvert." % window)
 
     def _modal_window_argument(self, window):
         """``window`` explicite (indice ``1``, ``"2"``), ou le modal le plus

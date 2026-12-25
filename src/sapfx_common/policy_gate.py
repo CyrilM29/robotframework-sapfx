@@ -18,6 +18,7 @@ from typing import Any, Mapping, Optional
 from sapfx_common import session_policy
 from sapfx_common.audit_log import AuditTrail, strip_query
 from sapfx_common.session_policy import SessionPolicyError
+from sapfx_common.transaction_code import transaction_of_call
 
 
 class PolicyGate:
@@ -132,12 +133,12 @@ class PolicyGate:
 
     # -- décisions ----------------------------------------------------------------------
 
-    def check_transaction(self, okcode: str) -> None:
+    def check_transaction(self, okcode: str, channel: str = "gui") -> None:
         verdict, reason = session_policy.decide_transaction(self.policy, okcode)
         code = session_policy.bare_transaction(okcode)
         if code in session_policy.SYSTEM_OK_CODES:
             return
-        self._record("gui", "start_transaction", code, verdict, reason)
+        self._record(channel, "start_transaction", code, verdict, reason)
         if verdict == "deny":
             raise SessionPolicyError("Transaction refusée par la politique de session : "
                                      "%s." % reason)
@@ -186,15 +187,23 @@ class PolicyGate:
             self.check_write("http", "write", "%s %s" % (str(method).upper(),
                                                          strip_query(path)))
 
-    def check_rfc(self, function: str) -> None:
+    def check_rfc(self, function: str, params: Optional[Mapping[str, Any]] = None) -> None:
+        """Un appel RFC. Un module qui joue une transaction passe aussi la règle
+        des transactions, et son approbation nomme les deux (``MODULE SU01``) :
+        sans quoi une transaction bloquée à l'écran passerait par ce canal."""
         name = str(function or "").strip().upper()
+        target = name
+        transaction = transaction_of_call(name, params or {})
         if session_policy.function_blocked(self.policy, name):
             reason = "module %s bloqué par la politique" % name
             self._record("rfc", "call", name, "deny", reason)
             raise SessionPolicyError("Appel RFC refusé par la politique de session : "
                                      "%s." % reason)
+        if transaction:
+            self.check_transaction(transaction, channel="rfc")
+            target = "%s %s" % (name, transaction)
         if session_policy.is_write_function(self.policy, name):
-            self.check_write("rfc", "call", name)
+            self.check_write("rfc", "call", target)
 
     def _record(self, channel: str, action: str, target: str, decision: str,
                 reason: str, approver: str = "") -> None:

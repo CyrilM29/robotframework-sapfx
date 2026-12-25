@@ -138,7 +138,7 @@ class LocatorKeywords:
         correspondances toutes de rectangle nul (en les nommant).
 
         Exemple :
-        | `Ui5 Control Should Be Visible`    idSuffix=fe::table::Travel::LineItem-innerTable
+        | `Ui5 Control Should Be Visible`    idSuffix=SEPMRA_C_PD_Product--responsiveTable
         """
         selector = build_control_selector(**selector_parts)
         ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
@@ -162,7 +162,7 @@ class LocatorKeywords:
 
         Exemple :
         | ${rows}=    `Get Ui5 Match Count`    controlType=sap.m.ColumnListItem
-        | Should Be Equal As Integers    ${rows}    30
+        | Should Be Equal As Integers    ${rows}    25
         """
         selector = build_control_selector(**selector_parts)
         ids = self._evaluate(RESOLVE_ROLE_JS, arg=selector_to_json(selector)) or []
@@ -198,7 +198,7 @@ class LocatorKeywords:
         shell n'a jamais construit).
 
         Exemple :
-        | ${ids}=    `Get Ui5 Ids`    controlType=sap.m.Button    idSuffix=btnSearch
+        | ${ids}=    `Get Ui5 Ids`    controlType=sap.m.Button    idSuffix=listReportFilter-btnGo
         | Length Should Be    ${ids}    1
         """
         selector = build_control_selector(**selector_parts)
@@ -246,8 +246,10 @@ class LocatorKeywords:
         retournés au lieu de l'échec d'avant.
 
         Exemple :
+        | `Click Ui5 Control`    id=meAreaHeaderButton
+        | Wait Until Keyword Succeeds    20s    0.5s    `Ui5 Control Should Be Visible`    controlType=sap.m.Popover
         | ${popups}=    `Get Ui5 Open Popups`
-        | Length Should Be    ${popups}    2
+        | Length Should Be    ${popups}    1
         | Should Be Equal    ${popups}[0][kind]    popover
         """
         result = self._evaluate(OPEN_POPUPS_JS, arg=None)
@@ -388,7 +390,7 @@ class LocatorKeywords:
         WARNING et la ligne du journal (``resolved``) nomment le contrôle retenu.
 
         Exemple :
-        | ${selector}=    `Resolve Ui5 With Fallback`    idSuffix=fe::FilterBar::Travel::BasicSearchField-inner
+        | ${selector}=    `Resolve Ui5 With Fallback`    idSuffix=listReportFilter-btnBasicSearch
         | ...    xpath=//SearchField[1]    attempt_timeout=10s
         | Should Start With    ${selector}    css=
         """

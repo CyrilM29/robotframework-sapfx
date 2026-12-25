@@ -107,6 +107,14 @@ se fige au montage des apps UI5 au démarrage, et sans le plugin le serveur CAP
 accepte le TCP mais ne répond jamais. Rafraîchir le clone (`git pull &&
 npm ci`) avant de s'y fier ; `fiori_sflight_smoke.robot` est touché de la
 même façon d'ici là.
+**Module natif après une montée majeure de Node** : le backend SQLite de CAP
+(`@cap-js/sqlite`) tire `better-sqlite3`, un module natif dont le binaire est
+compilé pour une version de l'ABI de Node. Sur un clone existant, une montée
+majeure de Node empêche ce binaire de se charger : le serveur et `npm test`
+échouent au chargement du module. Lancer `npm rebuild better-sqlite3` dans le
+clone, puis confirmer par `node -e "require('better-sqlite3')"`. Un `npm ci`
+neuf le recompile déjà, donc seul un clone dont le `node_modules` a survécu à
+la montée est concerné.
 
 ## 4. Veille plateforme (au 07/2026)
 
@@ -116,26 +124,25 @@ même façon d'ici là.
   renouveler la licence minisap de 3 mois via
   <https://go.support.sap.com/minisap/#/minisap> (import dans `SLICENSE`).
   Détails dans [ecc-validation.fr.md](ecc-validation.fr.md).
-- **SAP GUI for Windows 8.10** sort le 16/07/2026 : **API COM de scripting
-  inchangée** (seul ajout : JScript comme langage d'enregistrement), migration donc
-  sans risque attendue pour `SapEccLibrary` ; repasser `ecc_smoke.robot` après mise
-  à jour du poste. Fin de support restreint de SAP GUI 8.00 : 31/07/2027. Référence
-  API : [SAP GUI Scripting API sur le Help Portal](https://help.sap.com/docs/r/b47d018c3b9b45e897faf66a6c0885a8/latest/en-US).
-- **Écosystème** : l'upstream `robotframework-sapguilibrary` est dormant (dernière
-  release en 2022 : `SapEccLibrary`, qui en embarque le code, est de facto la ligne de maintenance) ;
-  [playwright-sap](https://github.com/ArpitSureka/playwright-sap) est maintenu
-  (v1.1.4, 10/2025), re-diff périodique de notre port `_ui5_js.py` conseillé ;
-  [rf-mcp](https://pypi.org/project/rf-mcp/) est en 0.36.0 (les séries
-  0.32/0.33 n'existent pas) : notre intégration est re-validée contre elle le
-  2026-09-28 (contrats de plugins inchangés depuis la 0.31.2 ; fenêtre du
-  garde de la surcouche 0.31–0.36 dans `sap_robotmcp/_compat.py`) ; surveiller les séries
-  suivantes pour les contrats de plugins.
+- **SAP GUI for Windows 8.10** est sorti le 16/07/2026 : **API COM de scripting inchangée** (seul
+  ajout : JScript comme langage d'enregistrement), migration donc sans risque attendue pour
+  `SapEccLibrary` ; repasser `ecc_smoke.robot` après mise à jour du poste. Fin de support restreint
+  de SAP GUI 8.00 : 31/07/2027. Référence API : [SAP GUI Scripting API sur le Help
+  Portal](https://help.sap.com/docs/r/b47d018c3b9b45e897faf66a6c0885a8/latest/en-US).
+- **Écosystème** : l'upstream `robotframework-sapguilibrary` est dormant (dernière release en 2022 :
+  `SapEccLibrary`, qui en a absorbé et réécrit le code, est de facto la ligne de maintenance) ;
+  [playwright-sap](https://github.com/ArpitSureka/playwright-sap) est maintenu (v1.1.4, 10/2025),
+  re-diff périodique de notre port `_ui5_js.py` conseillé ;
+  [rf-mcp](https://pypi.org/project/rf-mcp/) est en 0.36.0 (les séries 0.32/0.33 n'existent pas) :
+  notre intégration est re-validée contre elle le 2026-09-28 (contrats de plugins inchangés depuis
+  la 0.31.2 ; fenêtre du garde de la surcouche 0.31–0.36 dans `sap_robotmcp/_compat.py`) ;
+  surveiller les séries suivantes pour les contrats de plugins.
 
 ## 5. Compatibilité des bibliothèques selon les versions SAP (validé 07/2026)
 
 | Cible | État |
 |-------|------|
-| ECC 6.0 / R/3 (SAP GUI 7.x/8.x) | ✅ Même API COM Scripting côté client (stable depuis ~6.20/2002) ; exige `sapgui/user_scripting=TRUE`. Réserve : la couche grille « par titre » ne couvre que l'ALV **GridView** ; les écrans à `GuiTableControl` classique retombent sur les keywords upstream. Non testé physiquement sur ECC 6.0. |
+| ECC 6.0 / R/3 (SAP GUI 7.x/8.x) | ✅ Même API COM Scripting côté client (stable depuis ~6.20/2002) ; exige `sapgui/user_scripting=TRUE`. Les grilles ALV et les écrans à `GuiTableControl` classique se lisent tous deux par titre de colonne (`Read Grid`, `Read Table Control`). Non testé physiquement sur ECC 6.0. |
 | S/4HANA on-premise (GUI) | ✅ Prouvé live (A4H 1909, `ecc_smoke` + `ecc_data_smoke`). |
 | SAP GUI for Windows 8.10 (16/07/2026) | ✅ API COM inchangée : migration sans risque attendue. |
 | UI5 ≥ 1.67 + Fiori Elements v4 | ✅ Prouvé live (OpenUI5 Demo Kit, cap-sflight). |
@@ -146,7 +153,7 @@ même façon d'ici là.
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

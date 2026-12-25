@@ -232,12 +232,15 @@ class DiscoveryKeywords(OdataReadKeywords):
         application), ``missing_route`` (404 sans cet en-tête : une
         application a répondu, cette route-là n'existe pas), ``forbidden``,
         ``dialog`` (4xx au corps JSON : l'application traite et explique),
-        ``login_page`` (2xx au corps HTML : PAS une donnée, le « vert et
-        faux » d'une cible derrière un fournisseur d'identité),
+        ``login_page`` (2xx au corps HTML, ou sans corps avec un type de
+        contenu HTML déclaré : PAS une donnée, le « vert et faux » d'une cible
+        derrière un fournisseur d'identité),
         ``soap_fault`` (enveloppe SOAP portant un ``Fault``, QUEL QUE SOIT le
         statut : le runtime SOAP d'ABAP la rend en 500, et rendue en 200 elle
         passerait pour une donnée), ``data``, ``other``. Accepte aussi tout
-        dictionnaire de réponse qui porte statut, en-têtes et corps.
+        dictionnaire de réponse qui porte statut, en-têtes et corps, y compris
+        une réponse de ``Wait For Response`` de la bibliothèque Browser, dont le
+        corps JSON arrive déjà décodé en dictionnaire ou en liste.
 
         Le complément tolérant de `Get Gateway Status`, pour cartographier un
         canal plutôt que le valider : trois familles de 404 se cachent sous un

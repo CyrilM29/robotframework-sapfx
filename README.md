@@ -84,9 +84,22 @@ channel:
   x64 Shared"). Without it, the RFC keywords say so and the rest of the
   library works.
 
-A free local SAP system to test against (ABAP Platform Trial in Docker), and
-the SAP-side prerequisites, are described in
-[docs/testing-without-sap.md](docs/testing-without-sap.md).
+The SAP systems you can still test against for free (SAP has discontinued
+the ABAP Platform Trial Docker image), and the SAP-side prerequisites, are
+described in [docs/testing-without-sap.md](docs/testing-without-sap.md).
+
+**Upgrading from 0.8.7 or earlier**: `Log In Via Identity Provider`,
+`Fill Ui5 Input`, `Fill Dom Input` and `Fill Wc Input` wrote the value they
+typed in clear in `output.xml`, even given as a `Secret`. Version 0.8.8 no
+longer does. If you typed a password with them, look for it in your earlier
+`output.xml` and `log.html` files, and change it if they were shared. Three
+more changes can show in a suite: `Fill Multiple Selection` now replaces
+the selection of its criterion instead of adding to it; `Read Rfc Table`
+and `Wait For Background Job` refuse a value longer than the field it is
+compared with, before the call; and the lock reasons of
+`Get User Logon State` and `Read Standard Users Status`, shifted by one bit
+until 0.8.7, are now right. `Scripting Should Be Fully Enabled` fails when
+no SAP GUI session is open: it used to pass without having read anything.
 
 ## Quick start
 
@@ -166,13 +179,14 @@ Count The Products
 - **Real synchronisation**, never fixed sleeps: `Wait Until Busy Done`,
   `Wait Until Element Present` (SAP GUI), `Wait For Ui5 Idle` (network,
   busy indicators and a continuous quiet period, on UI5 and non-UI5 pages).
-- **Locale-independent assertions**: `Run Transaction` judges the status-bar
-  message **type**, never its translated text; `Get Status Message Identity`
-  reads class, type and number; `Ui5 Should Have No Messages Of Type` does the
-  same on the web. Dates and numbers are typed in the user's own format
-  (`Input Date`, `Input Number`, `Fill Ui5 Date`), and a screen's display or
-  change mode is read from a field (`Element Should Be Changeable`), never from
-  its translated title.
+- **Locale-independent assertions**: `Run Transaction` compares the transaction
+  actually active with the one requested, never a translated text;
+  `Get Status Message Identity` reads the message's class, type and number;
+  `Ui5 Should Have No Messages Of Type` judges the message type on the web.
+  Dates and numbers are typed in the user's own format (`Input Date`,
+  `Input Number`, `Fill Ui5 Date`), and a screen's display or change mode is
+  read from a field (`Element Should Be Changeable`), never from its translated
+  title.
 - **Tables read as data**: ALV grids by column title (`Read Grid`,
   `Read Full Grid`, `Get Grid Column Titles`), table controls, trees, classic
   ABAP lists, UI5 tables and SAP GUI for HTML grids; one extraction contract for
@@ -204,11 +218,11 @@ Count The Products
   refusals asserted by message identifier, RFC table reads, background jobs
   and their spool, outbound IDocs (create, wait on the status code, link to
   the inbound IDoc by its TID) and change documents.
-- **A write guardrail** on the three channels: a policy file named by
-  `SAPFX_SESSION_POLICY` can put every session in `read_only` mode or restrict
-  the transactions and function modules it may run; a refused write never
-  reaches SAP. It is an operational guardrail: SAP authorizations remain the
-  real control.
+- **A write guardrail** on the SAP GUI, HTTP (OData) and RFC channels, not on
+  the browser: a policy file named by `SAPFX_SESSION_POLICY` can put every
+  session in `read_only` mode or restrict the transactions and function
+  modules it may run; a refused write never reaches SAP. It is an operational
+  guardrail: SAP authorizations remain the real control.
 - **Security and operations readings**: test users and roles created and
   removed behind an allowlist (`Ensure Test User`, `Ensure Test Role`),
   another user's authorization failures read from SU53, the Gateway error log
@@ -242,6 +256,12 @@ delivered on quote; the earlier releases on PyPI keep them, under the same
 Apache 2.0 licence. New capabilities join the open library over time, a few
 at each release.
 
+From now on, a public keyword leaves the open library only after a
+deprecation notice: its documentation starts with *DEPRECATED* and names its
+replacement (Robot Framework then warns at each call), this README lists it,
+and it is removed at the earliest two releases and 90 days later. No keyword
+is deprecated today.
+
 ## Beyond testing
 
 The libraries were built to test SAP, and that stays their core. What makes a
@@ -272,7 +292,7 @@ migration tools.
 | [Keyword reference](https://cyrilm29.github.io/robotframework-sapfx/) | Every keyword of the three libraries and of the `sapfx_common` modules |
 | [docs/architecture.md](docs/architecture.md) | How the libraries are built and how they fit together |
 | [docs/fiori-architecture.md](docs/fiori-architecture.md) | The web side: UI5 selectors, engines, frames, hybrid pages |
-| [docs/testing-without-sap.md](docs/testing-without-sap.md) | A free local SAP system, SAP-side prerequisites |
+| [docs/testing-without-sap.md](docs/testing-without-sap.md) | SAP systems available for testing, SAP-side prerequisites |
 | [docs/sap-test-data.md](docs/sap-test-data.md) | Test data and targets available without a customer system |
 | [docs/ecc-validation.md](docs/ecc-validation.md) | Validation against a live ABAP system, step by step |
 | [docs/hardening-test-environment.md](docs/hardening-test-environment.md) | Security checklist for the server, the workstation and the web side |
@@ -282,9 +302,9 @@ migration tools.
 
 Every document exists in English and in French (`*.fr.md`). They were written
 alongside the libraries in the maintainer's workbench: when they mention a
-business resource layer (`resources/`), Robot suites (`tests/robot/`),
-recorders or test agents, they describe that workbench, which is not part of
-this repository.
+business resource layer (`resources/`), tests (`tests/`), scripts, plans
+(`specs/`), recorders or test agents, they describe that workbench, which is
+not part of this repository.
 
 ## Layout
 
@@ -311,7 +331,7 @@ playwright-praman; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

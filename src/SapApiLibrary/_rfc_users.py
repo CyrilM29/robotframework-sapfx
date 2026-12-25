@@ -209,8 +209,11 @@ class RfcUserKeywords(RfcRoleKeywords):
 
     def get_user_logon_state(self, user: str, alias: str = "default") -> dict[str, Any]:
         """L'état d'un utilisateur, en lecture seule : ``{"exists", "locked",
-        "lock_reasons", "failed_logons", "valid_to", "user_type", "roles",
-        "profiles", "direct_profiles"}``. ``roles`` ne retient que les
+        "lock_reasons", "uflag", "failed_logons", "valid_to", "user_type",
+        "roles", "profiles", "direct_profiles"}``. ``uflag`` est le masque
+        brut de ``USR02-UFLAG`` (entier, ``None`` pour un utilisateur absent ou
+        un masque illisible) : comparer deux états par lui voit aussi un bit
+        que ``lock_reasons`` ne nomme pas. ``roles`` ne retient que les
         attributions VALIDES aujourd'hui ; ``profiles`` liste tous les profils
         de l'utilisateur et ``direct_profiles`` ceux qui ne viennent d'aucun de
         ses rôles (un ``SAP_ALL`` attribué en direct s'y voit, alors que la
@@ -224,8 +227,9 @@ class RfcUserKeywords(RfcRoleKeywords):
         utilisateur absent rend ``exists`` faux, jamais une erreur.
 
         Exemple :
-        | ${state}=    `Get User Logon State`    SAPFX_EPM_RO    alias=abap2023
+        | ${state}=    `Get User Logon State`    DEVELOPER    alias=a4h
         | Should Not Be True    ${state}[locked]
+        | Should Be Equal As Integers    ${state}[uflag]    0
         """
         name = str(user).strip().upper()
         rows = self.read_rfc_table(

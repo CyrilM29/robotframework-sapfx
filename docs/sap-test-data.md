@@ -100,6 +100,13 @@ with `@sap/cds-dk` 9.9 + `cds-plugin-ui5` 0.17 the local clone hangs at the
 UI5 app mount on startup, and without the plugin the CAP server accepts TCP
 but never answers. Refresh the clone (`git pull && npm ci`) before relying on
 it; `fiori_sflight_smoke.robot` is equally affected until then.
+**Native module after a major Node upgrade**: the CAP SQLite backend
+(`@cap-js/sqlite`) pulls `better-sqlite3`, a native module whose binary is
+compiled for one Node ABI. On an existing clone a major Node upgrade stops
+that binary loading, so the server and `npm test` fail at module load; run
+`npm rebuild better-sqlite3` in the clone, then confirm with
+`node -e "require('better-sqlite3')"`. A fresh `npm ci` already rebuilds it,
+so this only hits a clone whose `node_modules` survived the upgrade.
 
 ## 4. Platform watch (as of 2026-07)
 
@@ -108,25 +115,27 @@ it; `fiori_sflight_smoke.robot` is equally affected until then.
   yet published). **Back up the local image** (`docker save`) and keep renewing the
   3-month minisap license via <https://go.support.sap.com/minisap/#/minisap>
   (import in `SLICENSE`). Details in [ecc-validation.md](ecc-validation.md).
-- **SAP GUI for Windows 8.10** ships 2026-07-16: scripting **COM API unchanged**
-  (only adds JScript as a recording language), so `SapEccLibrary` should migrate
-  risk-free; re-run `ecc_smoke.robot` after upgrading. SAP GUI 8.00 restricted
-  support ends 2027-07-31. API reference: [SAP GUI Scripting API on the Help Portal](https://help.sap.com/docs/r/b47d018c3b9b45e897faf66a6c0885a8/latest/en-US).
+- **SAP GUI for Windows 8.10** shipped on 2026-07-16: scripting **COM API
+  unchanged** (only adds JScript as a recording language), so `SapEccLibrary`
+  should migrate risk-free; re-run `ecc_smoke.robot` after upgrading. SAP GUI 8.00
+  restricted support ends 2027-07-31. API reference: [SAP GUI Scripting API on the
+  Help
+  Portal](https://help.sap.com/docs/r/b47d018c3b9b45e897faf66a6c0885a8/latest/en-US).
 - **Ecosystem**: upstream `robotframework-sapguilibrary` is dormant (last release
-  2022; `SapEccLibrary`, which embeds its code, is the de facto maintenance line);
+  2022; `SapEccLibrary`, which absorbed and rewrote its code, is the de facto
+  maintenance line);
   [playwright-sap](https://github.com/ArpitSureka/playwright-sap) is maintained
   (v1.1.4, 2025-10): periodically re-diff our `_ui5_js.py` port against it;
   [rf-mcp](https://pypi.org/project/rf-mcp/) latest is 0.36.0 (there is no
-  0.32/0.33 series): our integration is re-validated against it on
-  2026-09-28 (plugin contracts unchanged since 0.31.2; overlay guard window
-  0.31–0.36 in
+  0.32/0.33 series): our integration is re-validated against it on 2026-09-28
+  (plugin contracts unchanged since 0.31.2; overlay guard window 0.31–0.36 in
   `sap_robotmcp/_compat.py`); watch future series for plugin-contract changes.
 
 ## 5. Library compatibility across SAP versions (validated 2026-07)
 
 | Target | Status |
 |--------|--------|
-| ECC 6.0 / R/3 (SAP GUI 7.x/8.x) | ✅ Same client-side COM Scripting API (stable since ~6.20/2002); needs `sapgui/user_scripting=TRUE`. Caveat: the by-title grid layer covers ALV **GridView** only; classic `GuiTableControl` screens fall back to upstream keywords. Not physically tested on ECC 6.0. |
+| ECC 6.0 / R/3 (SAP GUI 7.x/8.x) | ✅ Same client-side COM Scripting API (stable since ~6.20/2002); needs `sapgui/user_scripting=TRUE`. ALV grids and classic `GuiTableControl` screens are both read by column title (`Read Grid`, `Read Table Control`). Not physically tested on ECC 6.0. |
 | S/4HANA on-prem GUI | ✅ Proven live (A4H 1909, `ecc_smoke` + `ecc_data_smoke`). |
 | SAP GUI for Windows 8.10 (2026-07-16) | ✅ COM API unchanged: risk-free migration expected. |
 | UI5 ≥ 1.67 + Fiori Elements v4 | ✅ Proven live (OpenUI5 Demo Kit, cap-sflight). |
@@ -137,7 +146,7 @@ it; `fiori_sflight_smoke.robot` is equally affected until then.
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

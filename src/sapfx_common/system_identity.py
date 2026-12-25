@@ -262,7 +262,7 @@ def webgui_identity(texts: Mapping[str, Any]) -> dict[str, str]:
     """L'identité d'une session WebGUI, depuis les textes de sa zone info.
 
     Le miroir WebGUI de `Get System Identity` (écran) et de
-    `Read System Identity` (RFC), et il sert la même garde : sur ce poste, deux
+    `Get Rfc Connection Attributes` (RFC), et il sert la même garde : sur ce poste, deux
     conteneurs répondent sur deux ports en annonçant le même identifiant
     système, et l'ICF de l'un REDIRIGE vers le nom d'hôte virtuel que les deux
     partagent. Viser le mauvais port donne donc une session parfaitement

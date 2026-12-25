@@ -89,13 +89,32 @@ class ConnectionProbeKeywords:
                 found.append(record)
         return found
 
+    def _what_holds_the_connection(self, record):
+        """Qui est connecté et quel dialogue arrête la connexion ``record``, pour le
+        seul message d'échec : rien n'est rendu de ce qui ne se lit pas."""
+        try:
+            engine, _error = list(self._scripting_engine_candidates())[record["engine"]]
+            session = engine.Children.ElementAt(record["index"]).Children.ElementAt(0)
+            user = str(session.Info.User or "").strip()
+            windows = session.Children.Count
+            dialog = str(session.Children.ElementAt(windows - 1).Text) if windows > 1 else ""
+        except Exception:    # noqa: BLE001 (un détail illisible ne cache pas la connexion ouverte)
+            return ""
+        return "%s%s" % (", utilisateur %s" % user if user else ", personne de connecté",
+                         ", arrêtée sur le dialogue « %s »" % dialog if dialog else "")
+
     def sap_gui_should_have_no_open_connection(self, connection=None, timeout="5s"):
         """Vérifie qu'aucune connexion SAP GUI n'est restée ouverte (ou aucune
         dont la description ou la chaîne de connexion contient ``connection``,
         pour ne viser que la sienne quand un autre SAP GUI tourne sur le
         poste), en sondant jusqu'à ``timeout`` : un ``/nex`` met un instant à
-        refermer la connexion. Échec qui nomme les connexions encore ouvertes ;
-        aucune capture d'écran tant que rien ne reste ouvert. Le filtre
+        refermer la connexion. Échec qui nomme les connexions encore ouvertes
+        (index, description, chaîne, nombre de sessions, utilisateur connecté et
+        dialogue qui l'arrête, s'ils se lisent), leur cause probable
+        (un run arrêté avant son teardown, un autre programme qui se sert de
+        SAP GUI) et le remède (`Attach To Open Session` par l'index puis
+        ``/nex``, ou ``connection=``) ; aucune capture d'écran tant que rien ne
+        reste ouvert. Le filtre
         ignore la casse. Un SAP GUI ILLISIBLE (moteur occupé, accès refusé)
         n'est jamais pris pour « fermé » : la sonde réessaie jusqu'au délai,
         puis échoue en nommant la panne. Rend la dernière lecture de `Get Open
@@ -126,5 +145,15 @@ class ConnectionProbeKeywords:
             raise AssertionError("Fermeture SAP GUI NON constatée après %s : %s"
                                  % (timeout, state["error"]))
         raise AssertionError(
-            "Connexion(s) SAP GUI restée(s) ouverte(s)%s après %s : %s"
-            % (" (filtre %r)" % wanted if wanted else "", timeout, state["open"]))
+            "Connexion(s) SAP GUI restée(s) ouverte(s)%s après %s : %s. Cause probable : un run "
+            "précédent arrêté avant son teardown (tué, plantage), ou un autre programme qui se sert "
+            "de SAP GUI sur ce poste. Remède : la refermer (`Attach To Open Session    "
+            "connection_index=<index>` puis `Run Transaction    /nex`, ou fermer sa fenêtre, seule voie "
+            "quand un dialogue l'arrête), ou ne "
+            "viser que la sienne avec connection=<extrait de sa chaîne> si un autre flux s'en sert."
+            % (" (filtre %r)" % wanted if wanted else "", timeout,
+               "; ".join("index %s : %s (%s, %s session(s)%s)"
+                         % (c.get("index"), c.get("description") or "sans description",
+                            c.get("connection_string") or "chaîne inconnue", c.get("sessions"),
+                            self._what_holds_the_connection(c))
+                         for c in state["open"])))

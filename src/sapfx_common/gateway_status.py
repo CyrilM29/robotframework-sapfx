@@ -12,7 +12,9 @@ Logique pure : les E/S HTTP restent dans ``SapApiLibrary``.
 """
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Mapping
 from typing import Any, Optional
 from xml.etree import ElementTree
 
@@ -175,9 +177,44 @@ def looks_like_soap_fault(body: str) -> bool:
 ROUTER_ERROR_HEADER = "x-cf-routererror"
 
 
+def response_body_text(body: Any) -> str:
+    """Le corps d'une réponse, sous la forme de texte que lisent les prédicats.
+
+    Un corps peut arriver déjà DÉCODÉ : la bibliothèque Browser rend le corps
+    d'une réponse JSON en dictionnaire ou en liste (``Wait For Response``). Il
+    est réencodé en JSON, ce qui garde sa forme (``{`` ou ``[``), au lieu de
+    faire lever les prédicats de forme. ``None`` vaut un corps vide, des octets
+    sont décodés en UTF-8 (caractères illisibles remplacés).
+    """
+    if body is None:
+        return ""
+    if isinstance(body, str):
+        return body
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body).decode("utf-8", errors="replace")
+    if isinstance(body, (Mapping, list, tuple)):
+        return json.dumps(body, ensure_ascii=False, default=str)
+    return str(body)
+
+
+def declares_html(headers: Any) -> bool:
+    """Vrai quand les en-têtes (un mapping) déclarent un type de contenu HTML.
+
+    Sert au seul cas d'un corps ABSENT : une réponse de navigation rendue par la
+    bibliothèque Browser peut n'avoir aucun corps lisible, et un 200 HTML sans
+    corps n'est pas une donnée (mesuré le 2026-11-24, scénario 174 : la
+    redirection d'un client sans session vers le fournisseur d'identité). Des
+    en-têtes donnés comme simple liste de noms ne déclarent rien.
+    """
+    if not isinstance(headers, Mapping):
+        return False
+    return any(str(name).lower() == "content-type" and "html" in str(value).lower()
+               for name, value in headers.items())
+
+
 def classify_http_response(http_status: Optional[int],
                            headers: Any = None,
-                           body: str = "") -> str:
+                           body: Any = "") -> str:
     """Range une réponse HTTP dans une famille de RECONNAISSANCE, par des
     critères purement structurels. Retourne l'une des chaînes :
 
@@ -189,8 +226,9 @@ def classify_http_response(http_status: Optional[int],
     - ``forbidden`` : 403, la route existe et l'autorisation refuse ;
     - ``dialog`` : 4xx dont le corps est du JSON, l'application traite la
       requête et explique ce qui lui manque ;
-    - ``login_page`` : 2xx dont le corps est du HTML, la réponse n'est PAS une
-      donnée (le « vert et faux » des cibles derrière un fournisseur
+    - ``login_page`` : 2xx dont le corps est du HTML, ou sans corps avec un
+      type de contenu HTML déclaré (:func:`declares_html`), la réponse n'est PAS
+      une donnée (le « vert et faux » des cibles derrière un fournisseur
       d'identité) ;
     - ``soap_fault`` : une enveloppe SOAP portant un ``Fault``, QUEL QUE SOIT
       le statut (le runtime SOAP d'ABAP la rend en 500 ; rendue en 200, elle
@@ -203,11 +241,13 @@ def classify_http_response(http_status: Optional[int],
     C'est pourquoi toute sonde s'accompagne d'un chemin volontairement absent
     sur le même hôte : sans ce témoin, on ne sait pas si un 404 qualifie la
     ressource ou l'hôte entier. ``headers`` accepte tout mapping ou itérable
-    de noms (la casse est ignorée).
+    de noms (la casse est ignorée). ``body`` accepte un texte, des octets ou un
+    corps déjà décodé (dictionnaire ou liste), lu par :func:`response_body_text`.
     """
     if http_status is None:
         return "unreachable"
     status = int(http_status)
+    body = response_body_text(body)
     if looks_like_soap_fault(body):
         return "soap_fault"
     names = {str(name).lower() for name in (headers or ())}
@@ -218,7 +258,9 @@ def classify_http_response(http_status: Optional[int],
     if 400 <= status < 500 and looks_like_json(body):
         return "dialog"
     if 200 <= status < 300:
-        return "login_page" if looks_like_html(body) else "data"
+        if looks_like_html(body) or (not body.strip() and declares_html(headers)):
+            return "login_page"
+        return "data"
     return "other"
 
 

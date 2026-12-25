@@ -5,24 +5,21 @@
 Procédure de bout en bout pour exécuter `tests/robot/ecc_smoke.robot` contre un vrai
 système SAP (système A4H), avec le client **SAP GUI for Windows**.
 
-> 🚧 **Disponibilité de l'image Docker (2026)** : à ce jour, l'image
-> `sapse/abap-cloud-developer-trial` est **introuvable / 404 sur Docker Hub**
-> d'après plusieurs retours communautaires : SAP semble l'avoir retirée (au moins
-> temporairement). L'ancienne `sapse/abap-platform-trial` est également retirée et
-> *AS ABAP 7.xx Developer Edition* est **EOL (mai 2026)**.
->
-> ➡️ **Chemin recommandé aujourd'hui : SAP Cloud Appliance Library (CAL)**, voir
-> **§ A**. Le **§ B (Docker)** reste valable *si/quand* l'image redevient
-> disponible sur Docker Hub. Une fois un système joignable (CAL ou Docker), les
-> **§ 5 → § 10** (connexion SAP GUI, scripting, exécution) sont communs.
+> 🚧 **Disponibilité** : SAP a arrêté l'image
+> `sapse/abap-cloud-developer-trial` (vérifié le 2026-08-23, voir
+> [testing-without-sap.fr.md](testing-without-sap.fr.md)). Le **§ B (Docker)**
+> vaut pour une image que vous détenez déjà ; pour le **§ A (CAL)**, vérifiez
+> d'abord que le catalogue propose encore une édition ABAP. Les **§ 5 → § 10**
+> (connexion SAP GUI, scripting, exécution) valent pour tout système ABAP
+> joignable.
 
 > La validation au niveau code est déjà couverte hors-ligne par `tests/unit`
 > (notamment `test_ecc_flow.py`, session COM simulée). Ce document couvre la
 > navigation réelle, qui nécessite un système.
 
-## 0. Prérequis (état sur cette machine)
+## 0. Prérequis (relevés sur le poste du mainteneur)
 
-| Élément | Requis | Cette machine |
+| Élément | Requis | Poste utilisé ici |
 |---|---|---|
 | RAM | 16 Go min (32+ conseillé) | **128 Go ✓** |
 | Disque libre | ~170 Go conseillé (image >53 Go décompressée) | **C: 241 Go ✓** |
@@ -30,8 +27,8 @@ système SAP (système A4H), avec le client **SAP GUI for Windows**.
 | SAP GUI for Windows | oui | **8.00 64-bit ✓** (`C:\Program Files\SAP\FrontEnd\SAPgui\saplogon.exe`) |
 | `pywin32` | oui | **✓** |
 
-> ✅ **Vérification client + scripting (sans serveur)** : déjà validée en live sur
-> cette machine. Reproductible à tout moment :
+> ✅ **Vérification client + scripting (sans serveur)** : déjà validée en live sur ce
+> poste. Reproductible à tout moment :
 > `python tests/manual/check_sap_gui_connection.py`. Ce script lance SAP Logon,
 > s'attache au moteur de scripting (COM) et lit le `GuiApplication` (ici SAP GUI
 > 8.00, scripting actif). La **manipulation d'écrans** exige en plus une session
@@ -39,13 +36,14 @@ système SAP (système A4H), avec le client **SAP GUI for Windows**.
 
 > Les lignes **Docker / RAM / disque** du tableau §0 ne concernent que l'**option B**
 > (conteneur local). Pour l'**option A (CAL)**, le système tourne dans le cloud ; il
-> te faut surtout le **client SAP GUI** local + `pywin32` (déjà ✓).
+> vous faut surtout le **client SAP GUI** local + `pywin32`.
 
-## A. Option recommandée : SAP Cloud Appliance Library (CAL)
+## A. Option hébergée : SAP Cloud Appliance Library (CAL)
 
 Même produit (ABAP/ECC Developer Edition), mais en **appliance hébergée** : le
-logiciel SAP est gratuit, tu paies uniquement l'**hébergement cloud** (AWS/Azure/GCP)
-pendant que l'instance tourne (et tu peux la *suspendre* pour réduire les coûts).
+logiciel SAP est gratuit, vous payez uniquement l'**hébergement cloud**
+(AWS/Azure/GCP) pendant que l'instance tourne (et vous pouvez la *suspendre* pour
+réduire les coûts).
 
 1. Compte **SAP Universal ID** (gratuit) + un compte **hyperscaler** (AWS/Azure/GCP)
    avec accès facturation.
@@ -61,13 +59,15 @@ pendant que l'instance tourne (et tu peux la *suspendre* pour réduire les coût
    `vhcala4hci` par le **nom d'hôte public de la VM CAL** et les identifiants par ceux
    affichés dans CAL.
 
-> Astuce coût : **suspendre** l'instance dans CAL dès que tu ne l'utilises pas, tu
-> ne paies alors quasiment que le stockage.
+> Astuce coût : **suspendre** l'instance dans CAL dès que vous ne l'utilisez pas, vous
+> ne payez alors quasiment que le stockage.
 
-## B. Option Docker : prérequis manuels (si l'image est disponible)
+## B. Option Docker : prérequis manuels (pour une image déjà détenue)
 
-> Ne s'applique que si `sapse/abap-cloud-developer-trial` est de nouveau **présente
-> sur Docker Hub** (cf. note de disponibilité en haut). Sinon, utiliser l'**option A**.
+> Avec une image que vous détenez déjà (`docker load` depuis votre sauvegarde),
+> passer directement au **§ 3**. La connexion et le pull ci-dessous ne marchent
+> que si SAP publie de nouveau `sapse/abap-cloud-developer-trial` (cf. note de
+> disponibilité en haut).
 
 L'image SAP est **protégée** : un `docker pull` direct renvoie
 `denied: requested access to the resource is denied`. Avant tout :
@@ -340,20 +340,12 @@ Desktop/Windows :
    - Piège au passage : `Run Transaction` sur un tcode IMG généré échoue en
      **faux négatif** : la transaction a bien démarré, mais sous son nom
      interne (`active='/IWFND/IWF_ACTIVATE'`). Percevoir l'écran avant de
-     conclure (voir `memory/run-transaction-tcodes-parametres.md`).
+     conclure.
 
 > Note réelle : sur ce système, une transaction inexistante renvoie un statut de type
 > **`S`** (pas `E`) : `Run Transaction` a donc été corrigé pour comparer la
 > **transaction active** (`session.Info.Transaction`), seul critère vraiment
 > indépendant de la langue.
-
----
-
-- **Option A (CAL)** : une fois l'instance créée et joignable, donne-moi le nom
-  d'hôte public + les identifiants, et je t'accompagne sur §5→§8 (connexion SAP GUI,
-  scripting, exécution de `ecc_smoke`).
-- **Option B (Docker)** : si l'image redevient disponible, après `docker login` +
-  acceptation des termes, je pilote §2→§3 (pull + run) puis §4→§8.
 
 ## Sources
 
@@ -365,7 +357,7 @@ Desktop/Windows :
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

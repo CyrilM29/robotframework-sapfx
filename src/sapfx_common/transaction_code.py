@@ -19,10 +19,10 @@ Typed.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Mapping, Optional
 
-__all__ = ["SYSTEM_OK_CODES", "TransactionCode", "TransactionCodeInput", "bare_transaction",
-           "require_transaction_code", "transaction_touched"]
+__all__ = ["SYSTEM_OK_CODES", "TRANSACTION_FUNCTIONS", "TransactionCode", "TransactionCodeInput",
+           "bare_transaction", "require_transaction_code", "transaction_of_call", "transaction_touched"]
 
 #: OK-codes qui pilotent la session sans démarrer de transaction : nouvelle
 #: session, nouvelle fenêtre, fin de session, retour à l'écran de départ.
@@ -68,6 +68,17 @@ def transaction_touched(value: object) -> Optional[str]:
     if code.startswith("/") and not _NAMESPACED.match(code):
         return None
     return code
+
+
+#: Les modules distants qui jouent une transaction, et leur paramètre : par eux,
+#: un appel RFC touche une transaction comme un OK-code le fait à l'écran.
+TRANSACTION_FUNCTIONS = {"ABAP4_CALL_TRANSACTION": "TCODE", "RFC_CALL_TRANSACTION_USING": "TCODE"}
+
+
+def transaction_of_call(function: object, params: Mapping[str, object]) -> Optional[str]:
+    """La transaction qu'un appel RFC joue, ou ``None`` pour tout autre module."""
+    parameter = TRANSACTION_FUNCTIONS.get(str(function or "").strip().upper())
+    return transaction_touched(params.get(parameter)) if parameter else None
 
 
 def require_transaction_code(value: object) -> str:

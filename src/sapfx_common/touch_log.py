@@ -27,7 +27,7 @@ Une entrée est une ligne JSON (``timestamp``, ``library``, ``channel`` ``gui``,
 comme de l'OData est inscrit comme ``http_resource`` (le chemin lui-même), jamais comme un
 service ou un entity set. Elle ne porte JAMAIS une
 valeur saisie, un corps de requête, un paramètre d'appel (hors le nom de la
-table lue) ni un identifiant de connexion : seulement ce qui est touché.
+table lue ou de la transaction jouée) ni un identifiant de connexion : seulement ce qui est touché.
 
 Typed.
 """
@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 
 from sapfx_common.audit_log import current_test_name, strip_query
 from sapfx_common.touch_targets import touched_by_argument, touched_by_http_path
+from sapfx_common.transaction_code import transaction_of_call
 
 __all__ = ["ENV_VAR", "read_touch_log", "record_batch", "record_http", "record_rfc",
            "record_touch", "record_transaction", "summarize_touches", "touch_log_path"]
@@ -159,7 +160,8 @@ def _rfc_tables(function: str, params: Mapping[str, Any]) -> list[str]:
 
 def record_rfc(library: str, function_name: Any, params: Optional[Mapping[str, Any]] = None) -> None:
     """Un module fonction appelé, et la table qu'il lit quand le module la
-    nomme dans ses paramètres (``RFC_READ_TABLE``). Aucune autre valeur de
+    nomme dans ses paramètres (``RFC_READ_TABLE``), ou la transaction qu'il
+    joue (``ABAP4_CALL_TRANSACTION``). Aucune autre valeur de
     paramètre n'est inscrite."""
     if not touch_log_path():
         return
@@ -168,6 +170,9 @@ def record_rfc(library: str, function_name: Any, params: Optional[Mapping[str, A
         targets = touched_by_argument("RfcFunctionName", function)
         for table in _rfc_tables(function, params or {}):
             targets += touched_by_argument("TableName", table)
+        transaction = transaction_of_call(function, params or {})
+        if transaction:
+            targets += touched_by_argument("TransactionCode", transaction)
         record_touch(library, "rfc", "call", targets)
     except Exception as error:               # noqa: BLE001
         _warn_once(touch_log_path() or "", error)

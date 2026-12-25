@@ -83,14 +83,15 @@ rf-mcp).
 - The healing telemetry (`SAPFX_HEALING_LOG`) **never logs typed values**, by
   design; keep it that way when extending it.
 - The touch journal (`SAPFX_TOUCH_LOG`, off unless the variable names a file)
-  records what a run touched: the transaction started, the HTTP path
-  without its query (OData service and entity set, or the resource itself
-  when it is not OData), the RFC function and the table
-  `RFC_READ_TABLE` reads. It **never logs a value**: no query string, no
-  request body, no RFC parameter other than that table name, no host or
-  credential. It never fails a gesture: an unwritable file is reported once as
-  a warning. It is a coverage journal, distinct from the audit log, which
-  records governance decisions and leaves reads out.
+  records what a run touched: the transaction started, the HTTP path without
+  its query (OData service and entity set, or the resource itself when it is
+  not OData), the RFC function, the table `RFC_READ_TABLE` reads and the
+  transaction an RFC call plays (`ABAP4_CALL_TRANSACTION`). It **never logs a
+  value**: no query string, no request body, no RFC parameter other than that
+  table name or transaction code, no host or credential. It never fails a
+  gesture: an unwritable file is reported once as a warning. It is a coverage
+  journal, distinct from the audit log, which records governance decisions and
+  leaves reads out.
 - Accessibility mode (client setting) is required to read classic ABAP lists;
   see `Abap List Should Be Readable` (functional preflight, same philosophy).
 
@@ -100,14 +101,18 @@ rf-mcp).
   run from CI secrets or a local vault, as a **typed `Secret` variable**
   (Robot Framework 7.4): `-v "SAP_PASSWORD: Secret:…"`. A `Secret` is masked
   everywhere (even a TRACE log only shows `<secret>`) and every
-  password-accepting keyword of the three libraries takes it (`Input
-  Password`, `Open Sap Session`, `Open Api Session`, `Open Rfc Connection`,
-  `Log In Via Identity Provider`), unwrapping it only at the COM/HTTP
-  boundary.
+  password-accepting keyword of the three libraries takes it
+  (`Input Password`, `Open Sap Session`, `Open Api Session`,
+  `Open Rfc Connection`, `Log In Via Identity Provider`, `Fill Ui5 Input`,
+  `Fill Dom Input`, `Fill Wc Input`, `Fill Sid Input`), unwrapping it only
+  at the COM/HTTP boundary, or handing it to the Browser library's
+  `Fill Secret` on the web.
 - A plain `-v SAP_PASSWORD:…` string still works everywhere, but its raw
-  value surfaces in TRACE logs when keywords echo their arguments; the typed
-  `Secret` form is the recommended default. Either way, keep `Input
-  Password`-style keywords (which never log the value) for password fields.
+  value surfaces in TRACE logs when keywords echo their arguments, and at
+  INFO level when one of the four `Fill ... Input` keywords above types it
+  (the Browser library logs the text it fills); the typed `Secret` form is
+  the recommended default. Either way, keep `Input Password`-style keywords
+  (which never log the value) for password fields.
 - Prefer SNC/SSO where the landscape offers it (no password in the loop).
 
 ## 4. Web side (Fiori / Browser library)
@@ -122,6 +127,9 @@ rf-mcp).
   (CDP), which page CSP does not block: no CSP relaxation is needed on the
   system under test (verified live on the ABAP launchpad logon page, which
   serves `default-src 'self'`: `fiori_csp_smoke.robot`).
+- **Browser's own log**: the Browser library's node log (`playwright-log.txt`)
+  writes values in clear, the credentials given to `New Context` included:
+  import the library with `enable_playwright_debug=disabled`.
 
 ## 5. AI agents / MCP side
 
@@ -135,11 +143,12 @@ rf-mcp).
   retention rules as run artifacts.
 - Prompt-injection containment: an agent acts with the test user's rights, so
   the least-privilege test account of §1 is also your blast-radius limiter.
-- **Write policy (since 2026-10-08): an operational guardrail, not a
-  security control.** A policy file named by the `SAPFX_SESSION_POLICY`
-  environment variable (JSON: mode, allowed or blocked transactions and
-  function modules) is applied by the three libraries BEFORE the gesture, so a
-  refusal sends nothing to SAP: `read_only` refuses every write, `full` (the
+- **Write policy (since 2026-10-08): an operational guardrail, not a security
+  control.** A policy file named by the `SAPFX_SESSION_POLICY` environment
+  variable (JSON: mode, allowed or blocked transactions and function modules)
+  is applied by `SapEccLibrary` and `SapApiLibrary` BEFORE the gesture, so a
+  refusal sends nothing to SAP (`SapFioriLibrary` does not read it: a click in
+  the browser is not covered): `read_only` refuses every write, `full` (the
   default) lets writes through and logs them. A write is the save gesture on
   the screen (virtual key 11, button `tbar[0]/btn[11]`), an HTTP method other
   than `GET`/`HEAD`, or an RFC module outside the read allowlist (a synchronous
@@ -150,9 +159,11 @@ rf-mcp).
   Whoever controls the workstation can bypass it, and a button that commits
   without the save gesture is not recognised: the barrier remains the SAP
   authorization of the test user, which this guardrail complements and never
-  replaces. Setting a policy from a suite, approving one write (by an agent or
-  by a person, which the `explore` mode requires) and reading the audit trail
-  are keywords of the workshop tools, not of the open library.
+  replaces. The transaction lists also apply to a transaction played over RFC
+  (`Call Rfc` on `ABAP4_CALL_TRANSACTION`). Setting a policy from a suite,
+  approving one write (by an agent or by a person, which the `explore` mode
+  requires) and reading the audit trail are keywords of the workshop tools, not
+  of the open library.
 
 ## 6. Supply chain
 
@@ -177,8 +188,9 @@ Suite Setup    Preflight
 
 *** Keywords ***
 Preflight
-    Open Sap Logon    ${SAP_CONNECTION}
-    Connect To Session
+    Open Sap Logon
+    Connect To Session With Retry
+    Open Connection    ${SAP_CONNECTION}
     Scripting Should Be Fully Enabled
     Client Security Should Be Hardened
 ```
@@ -188,7 +200,7 @@ parameter or client action to fix.
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

@@ -136,7 +136,7 @@ class PerceptionKeywords:
         N'attend pas le rendu (percevoir d'abord, cf. `Get Ui5 Page Tree`).
 
         Exemple :
-        | ${info}=    `Get Ui5 Control Info`    idSuffix=fe::table::Travel::LineItem-innerTable
+        | ${info}=    `Get Ui5 Control Info`    idSuffix=SEPMRA_C_PD_Product--responsiveTable
         | Should Be Equal    ${info}[0][type]    sap.m.Table
         """
         return list(self._control_info(selector_parts, model=model) or [])
@@ -207,7 +207,7 @@ class PerceptionKeywords:
         N'attend pas le rendu (percevoir d'abord, cf. `Get Ui5 Page Tree`).
 
         Exemple :
-        | ${metadata}=    `Get Ui5 Control Metadata`    idSuffix=fe::table::Travel::LineItem-innerTable
+        | ${metadata}=    `Get Ui5 Control Metadata`    idSuffix=SEPMRA_C_PD_Product--responsiveTable
         | Should Be Equal    ${metadata}[0][properties][growingThreshold][type]    int
         """
         payload = {"selector": json.loads(

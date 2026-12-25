@@ -88,9 +88,23 @@ canal :
   « SAP NWRFC x64 Shared »). Sans lui, les keywords RFC le disent et le reste
   de la bibliothèque fonctionne.
 
-Un système SAP local et gratuit pour s'exercer (ABAP Platform Trial sous
-Docker), ainsi que les prérequis côté SAP, sont décrits dans
-[docs/testing-without-sap.fr.md](docs/testing-without-sap.fr.md).
+Les systèmes SAP encore accessibles gratuitement pour s'exercer (SAP a arrêté
+l'image Docker ABAP Platform Trial), ainsi que les prérequis côté SAP, sont
+décrits dans [docs/testing-without-sap.fr.md](docs/testing-without-sap.fr.md).
+
+**Depuis la 0.8.7 ou une version antérieure** : `Log In Via Identity Provider`,
+`Fill Ui5 Input`, `Fill Dom Input` et `Fill Wc Input` écrivaient en clair dans
+`output.xml` la valeur saisie, même donnée comme un `Secret`. La 0.8.8 ne le
+fait plus. Si vous avez saisi un mot de passe avec eux, cherchez-le dans vos
+anciens `output.xml` et `log.html`, et changez-le s'ils ont été partagés. Trois
+autres changements peuvent se voir dans une suite : `Fill Multiple Selection`
+remplace désormais la sélection de son critère au lieu de s'y ajouter ;
+`Read Rfc Table` et `Wait For Background Job` refusent, avant l'appel, une
+valeur plus longue que le champ comparé ; et les raisons de verrouillage de
+`Get User Logon State` et `Read Standard Users Status`, décalées d'un bit
+jusqu'à la 0.8.7, sont maintenant justes. `Scripting Should Be Fully Enabled`
+échoue quand aucune session SAP GUI n'est ouverte : il passait sans avoir rien
+lu.
 
 ## Démarrage rapide
 
@@ -173,14 +187,14 @@ Count The Products
   `Wait Until Element Present` (SAP GUI), `Wait For Ui5 Idle` (réseau,
   indicateurs d'occupation et période de calme continue, sur les pages UI5 et
   non UI5).
-- **Des assertions indépendantes de la langue** : `Run Transaction` juge le
-  **type** du message de la barre de statut, jamais son texte traduit ;
-  `Get Status Message Identity` lit classe, type et numéro ;
-  `Ui5 Should Have No Messages Of Type` fait de même côté web. Dates et
-  nombres se saisissent au format de l'utilisateur (`Input Date`,
-  `Input Number`, `Fill Ui5 Date`), et le mode affichage ou modification d'un
-  écran se lit sur un champ (`Element Should Be Changeable`), jamais sur son
-  titre traduit.
+- **Des assertions indépendantes de la langue** : `Run Transaction` compare
+  la transaction réellement active à celle demandée, jamais un texte
+  traduit ; `Get Status Message Identity` lit la classe, le type et le numéro
+  du message ; `Ui5 Should Have No Messages Of Type` juge le type du message
+  côté web. Dates et nombres se saisissent au format de l'utilisateur
+  (`Input Date`, `Input Number`, `Fill Ui5 Date`), et le mode affichage ou
+  modification d'un écran se lit sur un champ
+  (`Element Should Be Changeable`), jamais sur son titre traduit.
 - **Des tableaux lus comme des données** : grilles ALV par titre de colonne
   (`Read Grid`, `Read Full Grid`, `Get Grid Column Titles`), table controls,
   arbres, listes ABAP classiques, tables UI5 et grilles SAP GUI for HTML ; un
@@ -215,10 +229,11 @@ Count The Products
   message, lectures de tables RFC, jobs de fond et leur spool, IDocs sortants
   (création, attente sur le code de statut, lien avec l'IDoc entrant par son
   TID) et documents de modification.
-- **Un garde-fou d'écriture** sur les trois canaux : un fichier de politique
-  désigné par `SAPFX_SESSION_POLICY` peut placer chaque session en mode
-  `read_only` ou restreindre les transactions et les modules fonction qu'elle
-  peut lancer ; une écriture refusée n'atteint jamais SAP. C'est un garde-fou
+- **Un garde-fou d'écriture** sur les canaux SAP GUI, HTTP (OData) et RFC,
+  pas sur le navigateur : un fichier de politique désigné par
+  `SAPFX_SESSION_POLICY` peut placer chaque session en mode `read_only` ou
+  restreindre les transactions et les modules fonction qu'elle peut lancer ;
+  une écriture refusée n'atteint jamais SAP. C'est un garde-fou
   d'exploitation : les autorisations SAP restent le vrai contrôle.
 - **Des lectures de sécurité et d'exploitation** : utilisateurs et rôles de
   test créés et supprimés derrière une liste blanche (`Ensure Test User`,
@@ -257,6 +272,12 @@ versions précédentes sur PyPI les gardent, sous la même licence Apache 2.0. D
 nouvelles capacités rejoignent la bibliothèque libre au fil du temps,
 quelques-unes à chaque version.
 
+Désormais, un keyword public ne quitte la bibliothèque libre qu'après un avis
+de dépréciation : sa documentation commence par *DEPRECATED* et nomme son
+remplaçant (Robot Framework avertit alors à chaque appel), ce README le cite,
+et il n'est retiré qu'au plus tôt deux versions et 90 jours plus tard. Aucun
+keyword n'est déprécié aujourd'hui.
+
 ## Au-delà du test
 
 Les bibliothèques ont été conçues pour tester SAP, et cela reste leur cœur. Ce
@@ -288,7 +309,7 @@ de migration de SAP.
 | [Référence des keywords](https://cyrilm29.github.io/robotframework-sapfx/) | Tous les keywords des trois bibliothèques et des modules de `sapfx_common` (en anglais) |
 | [docs/architecture.fr.md](docs/architecture.fr.md) | Comment les bibliothèques sont construites et s'articulent |
 | [docs/fiori-architecture.fr.md](docs/fiori-architecture.fr.md) | Le côté web : sélecteurs UI5, moteurs, frames, pages hybrides |
-| [docs/testing-without-sap.fr.md](docs/testing-without-sap.fr.md) | Un système SAP local et gratuit, les prérequis côté SAP |
+| [docs/testing-without-sap.fr.md](docs/testing-without-sap.fr.md) | Les systèmes SAP disponibles pour tester, les prérequis côté SAP |
 | [docs/sap-test-data.fr.md](docs/sap-test-data.fr.md) | Les données et cibles de test disponibles sans système client |
 | [docs/ecc-validation.fr.md](docs/ecc-validation.fr.md) | La validation sur un système ABAP réel, pas à pas |
 | [docs/hardening-test-environment.fr.md](docs/hardening-test-environment.fr.md) | Liste de contrôle de sécurité : serveur, poste, côté web |
@@ -298,9 +319,9 @@ de migration de SAP.
 
 Chaque document existe en anglais et en français (`*.fr.md`). Ils ont été
 écrits avec les bibliothèques dans l'atelier du mainteneur : quand ils
-mentionnent une couche de resources métier (`resources/`), des suites Robot
-(`tests/robot/`), des recorders ou des agents de test, ils décrivent cet
-atelier, qui ne fait pas partie de ce dépôt.
+mentionnent une couche de resources métier (`resources/`), des tests
+(`tests/`), des scripts, des plans (`specs/`), des recorders ou des agents
+de test, ils décrivent cet atelier, qui ne fait pas partie de ce dépôt.
 
 ## Organisation
 
@@ -328,7 +349,7 @@ RoboSAPiens et de playwright-praman ; voir [LICENSE](LICENSE) et
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

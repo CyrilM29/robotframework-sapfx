@@ -1,6 +1,6 @@
 """Mixin *identité du système* : release, kernel et composants lus à l'écran.
 
-Le miroir SAP GUI de `Read System Identity` du canal RFC. Le modal « System:
+Le miroir SAP GUI de `Get Rfc Connection Attributes` du canal RFC. Le modal « System:
 Status » (programme ``SAPLSHSY``, dynpro ``700``) est le seul endroit où un
 écran SAP GUI dit à quel système on parle : mandant, utilisateur, serveur
 d'application (``hôte_SID_instance``), base de données ; son bouton « Other
@@ -174,7 +174,7 @@ class SystemIdentityKeywords:
                     "système (pas de champ %s) : le dialogue ne montre que les données du "
                     "référentiel, comme pour un compte au rôle restreint (relevé sur la "
                     "758). La barre de menus est standard. Lire l'identité avec un compte "
-                    "qui voit cette section, ou par RFC (Read System Identity de "
+                    "qui voit cette section, ou par RFC (Get Rfc Connection Attributes de "
                     "SapApiLibrary)." % (target, _STATUS_ANCHOR.split("/")[-1]))
             raise AssertionError(
                 "L'entrée %s n'a pas ouvert le dialogue « System: Status » (%s) : "

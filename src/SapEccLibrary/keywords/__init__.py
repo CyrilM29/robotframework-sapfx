@@ -19,6 +19,7 @@ from ._grid_cells import GridCellKeywords
 from ._identity import SystemIdentityKeywords
 from ._inputs import InputKeywords
 from ._menus import MenuKeywords
+from ._multiple_selection import MultipleSelectionKeywords
 from ._perception import PerceptionKeywords
 from ._pointer import PointerKeywords
 from ._screenshots import ScreenshotKeywords
@@ -49,6 +50,7 @@ __all__ = [
     "GridKeywords",
     "InputKeywords",
     "MenuKeywords",
+    "MultipleSelectionKeywords",
     "PerceptionKeywords",
     "PointerKeywords",
     "ScreenshotKeywords",

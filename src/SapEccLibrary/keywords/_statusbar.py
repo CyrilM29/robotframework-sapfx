@@ -10,11 +10,15 @@ localisé (``MO/E/402`` contre ``MO/E/410``) : la convention #3 côté SAP GUI,
 au même grain que `Rfc Should Fail With Message Id` côté RFC. Logique pure
 dans ``sapfx_common.status_message``.
 """
+import time
 from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
+from robot.api import logger
+from robot.utils import timestr_to_secs
 
 from sapfx_common import touch_log
+from sapfx_common.polling import poll_until
 from sapfx_common.robot_args import OptionalNameListInput, as_name_list
 from sapfx_common.transaction_code import TransactionCodeInput
 from sapfx_common.status_message import (
@@ -25,6 +29,7 @@ from sapfx_common.status_message import (
 
 _STATUSBAR = "wnd[0]/sbar"
 _MAX_PARAMETERS = 4          # SAP porte quatre variables &1 à &4 dans un message
+_POLL_SECONDS = 0.05         # une relecture de la barre coûte 10 à 20 ms (mesuré)
 
 
 class StatusBarKeywords:
@@ -54,7 +59,42 @@ class StatusBarKeywords:
                 break
         return parameters
 
-    def get_status_message_identity(self):
+    def _read_status_identity(self):
+        status = self.session.findById(_STATUSBAR)
+        return message_identity(
+            getattr(status, "MessageType", ""), getattr(status, "MessageId", ""),
+            getattr(status, "MessageNumber", ""), getattr(status, "Text", ""),
+            self._statusbar_parameters(status))
+
+    def _wait_for_status_identity(self, accept, timeout):
+        """Relit la barre jusqu'à une identité que ``accept`` admet, au plus
+        ``timeout``, et rend la DERNIÈRE lue. Une barre illisible (session
+        occupée) est relue ; si elle l'est encore au délai, sa panne remonte."""
+        last = {"identity": None, "error": None}
+        reads = 0
+
+        def accepted():
+            nonlocal reads
+            reads += 1
+            try:
+                last.update(identity=self._read_status_identity(), error=None)
+            except Exception as exc:    # noqa: BLE001 (relue, puis relevée au délai)
+                last["error"] = exc
+                return False
+            return accept(last["identity"])
+
+        started = time.monotonic()
+        found = poll_until(accepted, timestr_to_secs(timeout), _POLL_SECONDS)
+        if last["error"] is not None:
+            raise last["error"]
+        if reads > 1:
+            logger.info("Barre de statut : %s, %s après %d ms et %d lectures." % (
+                last["identity"]["identity"] or "aucun message identifié",
+                "attendu" if found else "délai écoulé",
+                round((time.monotonic() - started) * 1000), reads))
+        return last["identity"]
+
+    def get_status_message_identity(self, timeout=None):
         """L'IDENTITÉ du message de la barre de statut : dict JSON-safe
         ``{type, class, number, identity, text, parameters}`` où ``identity``
         vaut ``MO/E/402`` (classe/type/numéro, la forme du canal RFC) et reste
@@ -64,31 +104,48 @@ class StatusBarKeywords:
         n'est là que pour le lecteur. C'est l'ancre locale-safe d'un refus
         EXACT, là où `Get Status Message` ne donne que le type.
 
+        ``timeout`` (``10s``) relit la barre tant qu'aucun message n'y est,
+        au plus ce délai : à donner après un geste qui DOIT répondre par un
+        message (une sauvegarde), la barre pouvant être lue vide alors que
+        SAP a déjà fait le travail (mesuré le 2026-12-24 sur OB08). Sans
+        ``timeout``, une seule lecture. Au délai, la dernière lecture est
+        rendue, identité vide, jamais une erreur : l'appelant juge. Un message
+        resté du geste PRÉCÉDENT est rendu aussitôt : quand le message attendu
+        est connu, préférer `Status Message Should Be` avec ``timeout``.
+
         Exemple :
-        | ${message}=    `Get Status Message Identity`
+        | ${message}=    `Get Status Message Identity`    timeout=5s
         | Should Be Equal    ${message}[identity]    MO/E/402
         | Should Be Equal    ${message}[parameters][0]    ZZ_NO_SUCH_TABLE
         """
-        status = self.session.findById(_STATUSBAR)
-        return message_identity(
-            getattr(status, "MessageType", ""), getattr(status, "MessageId", ""),
-            getattr(status, "MessageNumber", ""), getattr(status, "Text", ""),
-            self._statusbar_parameters(status))
+        if timeout is None:
+            return self._read_status_identity()
+        return self._wait_for_status_identity(lambda identity: bool(identity["identity"]), timeout)
 
-    def status_message_should_be(self, message_class, message_number, message_type=None):
+    def status_message_should_be(self, message_class, message_number, message_type=None,
+                                 timeout=None):
         """Échoue si la barre de statut ne porte pas le message de classe
         ``message_class`` et de numéro ``message_number`` (et du type
         ``message_type`` quand il est donné) : ``Status Message Should Be    MO
         402    E``. L'échec nomme l'attendu, l'identité lue et son texte, ou
         dit qu'aucun message n'est affiché. Retourne l'identité lue.
 
+        ``timeout`` (``10s``) relit la barre jusqu'à CE message, au plus ce
+        délai : à donner après une sauvegarde, dont le message peut n'arriver
+        qu'une fois le travail fait, ou quand le message du geste précédent
+        est encore affiché. Sans ``timeout``, une seule lecture.
+
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    ZZ_NO_SUCH_TABLE
         | `Send Vkey`    0
         | `Status Message Should Be`    MO    402    E
         """
-        identity = self.get_status_message_identity()
-        if not identity_matches(identity, message_class, message_number, message_type):
+        def expected(identity):
+            return identity_matches(identity, message_class, message_number, message_type)
+
+        identity = (self._read_status_identity() if timeout is None
+                    else self._wait_for_status_identity(expected, timeout))
+        if not expected(identity):
             self.take_screenshot()
             raise AssertionError(
                 format_identity_mismatch(identity, message_class, message_number, message_type))

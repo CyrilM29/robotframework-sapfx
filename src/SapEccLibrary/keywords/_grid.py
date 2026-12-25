@@ -510,8 +510,13 @@ class GridKeywords:
         if found is not None:
             # Jamais silencieux : la même règle que l'auto-réparation de
             # localisateurs. Un test qui passe grâce à une descente doit le
-            # dire, sinon le localisateur périmé survit indéfiniment.
-            logger.warn(
+            # dire, sinon le localisateur périmé survit indéfiniment. Une fois
+            # par grille : répété à chaque keyword (273 fois en 16 tests), il
+            # noyait les autres avertissements.
+            announced = self.__dict__.setdefault("_announced_grids", set())
+            announce = logger.info if (table_id, found_id) in announced else logger.warn
+            announced.add((table_id, found_id))
+            announce(
                 "Grid '%s' n'est pas la grille elle-même mais un conteneur : "
                 "grille trouvée à '%s' et utilisée. Les releases récentes "
                 "enveloppent l'ALV dans des GuiSplitterShell, à une profondeur "

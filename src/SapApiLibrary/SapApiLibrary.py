@@ -51,6 +51,7 @@ from sapfx_common.library_extension import extend_library
 from sapfx_common.robot_args import NameList
 from sapfx_common.secrets import reveal_secret
 from sapfx_common.session_context import current_execution_namespace
+from sapfx_common.transaction_code import TransactionCode
 
 from ._core import _ApiCore
 from ._discovery import DiscoveryKeywords
@@ -164,12 +165,13 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
     `Read Security Posture` relit un artefact de posture (JSON) tel quel.
     """
 
-    __version__ = "0.8.7"
+    __version__ = "0.8.8"
     ROBOT_LIBRARY_SCOPE = "SUITE"
     ROBOT_LIBRARY_DOC_FORMAT = "ROBOT"
     # Types métier d'arguments (backlog 2.75) : Robot convertit, Libdoc publie
     # le type avec sa documentation et les formes d'entrée acceptées.
-    ROBOT_LIBRARY_CONVERTERS = {NameList: NameList.from_value, **API_CONVERTERS}
+    ROBOT_LIBRARY_CONVERTERS = {NameList: NameList.from_value,
+                                TransactionCode: TransactionCode.from_value, **API_CONVERTERS}
 
     def __init__(self, default_timeout: str = "30s") -> None:
         """``default_timeout`` : délai réseau par défaut des sessions ouvertes
@@ -228,7 +230,8 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
         Exemple :
         | `Open Api Session`    http://localhost:50000    user=DEVELOPER    password=${SAP_PASSWORD}
         | ...    sap_client=001    alias=a4h
-        | `Open Api Session`    http://localhost:4004    user=alice    password=${EMPTY}    alias=cap
+        | ${products}=    `Get Odata Count`    /sap/opu/odata/sap/SEPMRA_SHOP/Products    alias=a4h
+        | Should Be True    ${products} > 0
         """
         alias = self._validate_alias(alias)
         secs = timestr_to_secs(timeout) if timeout else self.default_timeout

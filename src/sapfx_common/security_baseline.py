@@ -66,10 +66,17 @@ COMPARISONS = ("equals", "at_least", "at_most", "one_of", "enabled", "disabled")
 
 #: Bits du champ ``USR02-UFLAG``. Un verrou est un masque, pas une énumération :
 #: un utilisateur verrouillé par l'administration ET par des échecs de
-#: connexion porte 96, valeur qu'une table de correspondance plate ne connaît
-#: pas et rendrait « inconnu » sur un cas parfaitement normal.
-LOCK_FLAGS = ((32, "locked_by_admin"), (64, "locked_by_failed_logons"),
-              (128, "locked_globally"))
+#: connexion porte 192, valeur qu'une table de correspondance plate ne connaît
+#: pas et rendrait « inconnu » sur un cas parfaitement normal. Le sens de
+#: chaque bit est celui que le système déclare lui-même dans le programme
+#: standard RSUSR003 (include ``SR003TOP`` : ``gc_ugloc`` 20 hexa verrou global
+#: de l'administration centrale, ``gc_usloc`` 40 verrou de l'administrateur,
+#: ``gc_ulock`` 80 verrou par mots de passe faux), lu sur a4h le 2026-12-21 et
+#: confirmé le même jour par un utilisateur de test verrouillé par cinq échecs
+#: (``UFLAG`` 128). La table d'origine (2026-08-30, jamais mesurée) décalait
+#: les trois sens : 64 y passait pour un verrou par échecs.
+LOCK_FLAGS = ((32, "locked_globally"), (64, "locked_by_admin"),
+              (128, "locked_by_failed_logons"))
 
 _NUMERIC_COMPARISONS = ("at_least", "at_most")
 
@@ -133,7 +140,7 @@ def classify_user_lock(uflag: Any) -> dict[str, Any]:
     mention ``unmapped_bits`` plutôt que d'être pris pour un compte actif.
 
     Exemple :
-    | ${lock}=    `Classify User Lock`    96
+    | ${lock}=    `Classify User Lock`    128
     | Should Be True    ${lock}[locked]
     | Should Contain    ${lock}[reasons]    locked_by_failed_logons
     """

@@ -23,6 +23,10 @@ esquisse le chemin de migration.
 | Preuves (captures, journaux) | `log.html`/`report.html` Robot, screenshots inline, baselines visuelles |
 | Indications de couverture (TBOM) | tags de suite/test + la couche spec (`specs/` : chaque suite générée porte le hash de son plan, gardé par `check_spec_sync.py`) |
 
+Les recorders, les agents `sap-*`, la réparation des localisateurs, les baselines
+visuelles et la garde de spec sont des outils de l'atelier, hors de la
+bibliothèque libre, qui couvre les keywords, les attentes et les assertions.
+
 ## Chemin de migration
 
 1. **Inventorier** les scripts CBTA qui produisent encore de la valeur
@@ -46,12 +50,13 @@ La *gestion* de test (plans, validations, traçabilité des exigences) vivait
 dans Solution Manager lui-même : ce rôle part vers SAP Cloud ALM ou l'ALM de
 votre choix ; les résultats Robot Framework (`output.xml`) s'intègrent à la
 plupart d'entre eux. Les contrats Enterprise Support incluent aussi une
-licence Tricentis ; ce projet est l'alternative open-source, code-first et
-prête pour les agents ; les deux peuvent coexister pendant la transition.
+licence Tricentis ; ce projet est l'alternative open-source et code-first
+pour le code de test lui-même ; les deux peuvent coexister pendant la
+transition.
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

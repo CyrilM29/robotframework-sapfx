@@ -309,11 +309,13 @@ def user_state(usr02: Mapping[str, Any] | None, roles: Sequence[str],
                lock: Mapping[str, Any] | None, profiles: Sequence[str] = (),
                generated_profiles: Any = ()) -> dict[str, Any]:
     """L'état JSON-safe d'un utilisateur : existence, verrou (bits
-    ``UFLAG`` déjà classés), échecs de connexion, validité, type, rôles,
-    profils, et profils DIRECTS (ceux qu'aucun rôle n'a générés)."""
+    ``UFLAG`` déjà classés, et le masque brut ``uflag`` : deux bits non
+    cartographiés qui se remplacent ne changent pas les raisons, le masque
+    si), échecs de connexion, validité, type, rôles, profils, et profils
+    DIRECTS (ceux qu'aucun rôle n'a générés)."""
     direct = sorted(set(profiles) - set(generated_profiles))
     if not usr02:
-        return {"exists": False, "locked": False, "lock_reasons": [],
+        return {"exists": False, "locked": False, "lock_reasons": [], "uflag": None,
                 "failed_logons": 0, "valid_to": "", "user_type": "",
                 "roles": sorted(roles), "profiles": [], "direct_profiles": []}
     raw = str(usr02.get("LOCNT", "0")).strip() or "0"
@@ -326,6 +328,7 @@ def user_state(usr02: Mapping[str, Any] | None, roles: Sequence[str],
         "exists": True,
         "locked": bool((lock or {}).get("locked")),
         "lock_reasons": list((lock or {}).get("reasons", [])),
+        "uflag": (lock or {}).get("uflag"),
         "failed_logons": failed,
         "valid_to": "" if valid_to in ("", "00000000") else valid_to,
         "user_type": str(usr02.get("USTYP", "")).strip(),

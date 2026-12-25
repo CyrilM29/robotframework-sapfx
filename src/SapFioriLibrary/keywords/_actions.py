@@ -20,7 +20,6 @@ from robot.api import logger
 from robot.utils import timestr_to_secs
 
 from sapfx_common.polling import poll_until
-from sapfx_common.secrets import reveal_secret
 from sapfx_common.ui5_dates import (
     date_not_retained_message,
     date_retained,
@@ -105,17 +104,13 @@ class ActionKeywords:
         cas d'échec transitoire (*stale element* après re-rendu).
 
         ``text`` accepte le type ``Secret`` de Robot Framework 7.4
-        (``-v "PASSWORD: Secret:…"``) : il est déballé ICI, à la frontière du
-        navigateur, jamais dans la couche Robot appelante (où un
-        ``getattr(value, 'value', value)`` sortait le secret dans l'espace des
-        variables de la suite). Baisser le niveau de log autour de l'appel
-        reste à la charge de l'appelant, comme pour toute saisie sensible.
+        (``-v "PASSWORD: Secret:…"``) : sa valeur n'est écrite dans aucun
+        journal de Robot, l'appelant n'a rien à baisser autour de l'appel. Une
+        chaîne ordinaire, elle, est journalisée en clair par Browser.
 
         Exemple :
         | `Fill Ui5 Input`    Aussie    idSuffix=fe::FilterBar::Travel::BasicSearchField-inner
         """
-        text = reveal_secret(text)
-
         def _fill():
             selector = build_control_selector(**selector_parts)
             ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
@@ -125,8 +120,7 @@ class ActionKeywords:
                     % (selector, self._relaxed_hint(selector_parts)))
             dom_id = self._pick_id(ids, int(index), selector)
             attr = '[id="%s"]' % dom_id
-            self._browser().fill_text(
-                self._scoped_selector("css=%s input, %s textarea" % (attr, attr)), text)
+            self._type_into(self._scoped_selector("css=%s input, %s textarea" % (attr, attr)), text)
         self._act_with_retry(_fill, "fill %s" % (selector_parts or "index %s" % index))
 
     def fill_ui5_date(self, date, index: int = 0, commit="Tab", **selector_parts):
@@ -256,7 +250,9 @@ class ActionKeywords:
         directement `Upload File By Selector` avec ``<chemin> input[type=file]``.
 
         Exemple :
-        | `Upload File Via Ui5`    ${CURDIR}/travels.xlsx    controlType=sap.ui.unified.FileUploader
+        | `Upload File Via Ui5`    ${OUTPUT DIR}/travels.csv    controlType=sap.ui.unified.FileUploader
+        | ${name}=    `Get Ui5 Property`    value    controlType=sap.ui.unified.FileUploader
+        | Should Be Equal    ${name}    travels.csv
         """
         def _upload():
             selector = build_control_selector(**selector_parts)

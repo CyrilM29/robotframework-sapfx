@@ -14,10 +14,6 @@ resources et les campagnes (fin des trois copies divergentes) :
   table, verdict structure ``reached`` / ``rejected`` / ``dialog`` / ``modal``,
   modales de generation absorbees (popup « choix des champs », dialogue de
   message SAPMSDYP detecte STRUCTURELLEMENT, jamais par son texte localise) ;
-- `Fill Multiple Selection` : une liste de valeurs dans tout critere d'ecran
-  de selection, dialogue standard SAPLALDB DEFILE fenetre par fenetre,
-  position atteinte RELUE (scrollbar plafonnee = ecriture a l'index local
-  decale, lecon ``window_plan`` de ``sapfx_common.table_control``) ;
 - `Get Se16 Selection Criteria` : la carte ``{CHAMP: localisateur}`` DERIVEE
   de la perception semantique (les criteres ``I<n>`` sont positionnels et le
   choix des champs persiste par utilisateur : une carte ecrite a la main
@@ -39,7 +35,6 @@ from sapfx_common.polling import poll_until
 from sapfx_common.robot_args import displayed_count
 from sapfx_common.semantic import screen_affordances
 from sapfx_common.argument_types import TableNameInput
-from sapfx_common.gui_element_id import GuiElementIdInput
 from typing import TYPE_CHECKING, Literal, Any
 
 # Ecrans standard pilotes par ce mixin. Le Data Browser et le dialogue de
@@ -65,11 +60,6 @@ _SE16_OUTPUT_RADIOS = {
     "alv_list": _SE16_OUTPUT_TAB + "radRSEUMOD-TBALV_STAN",
     "standard_list": _SE16_OUTPUT_TAB + "radTB_DUMMY",
 }
-_DD02L_MULTI_BUTTON = "wnd[0]/usr/btn%_I1_%_APP_%-VALU_PUSH"
-_MULTI_TABLE = ("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/"
-                "ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE")
-_MULTI_CELL = _MULTI_TABLE + "/ctxtRSCSEL_255-SLOW_I[1,{row}]"
-_MULTI_ACCEPT = "wnd[1]/tbar[0]/btn[8]"
 _DIALOG_TEXT = "wnd[1]/usr/txtMESSTXT{index}"
 
 
@@ -345,65 +335,6 @@ class Se16Keywords:
         self.wait_until_busy_done()
         return displayed_count(raw)
 
-    def fill_multiple_selection(self, values, button_id: GuiElementIdInput = _DD02L_MULTI_BUTTON):
-        """Charge une LISTE de valeurs dans la sélection multiple d'un critère.
-
-        Ouvre le dialogue standard « Multiple Selection » par son bouton
-        (``${button_id}``, celui à droite du champ ; défaut : premier critère
-        ``I1``), remplit une valeur par ligne de l'onglet « Select Single
-        Values », puis reprend (F8) et vérifie le retour à l'écran de
-        sélection (aucune modale résiduelle).
-
-        Au-delà de la fenêtre VISIBLE du table control, le dialogue est
-        DÉFILÉ fenêtre par fenêtre (scrollbar verticale, objet ré-acquis
-        après chaque défilement, position RELUE : jamais des lignes réécrites
-        en silence). Comme pour tout GuiTableControl, la scrollbar PLAFONNE
-        (``sapfx_common.table_control.window_plan``) : la dernière fenêtre
-        chevauche alors la précédente et s'écrit à un index local DÉCALÉ, ce
-        que le décalage relu permet de faire au lieu d'échouer. Un défilement
-        qui ne couvre toujours pas les valeurs restantes reste un échec
-        actionnable invitant à traiter par lots. ``values`` accepte une liste
-        Robot ; une chaîne seule est refusée (elle serait itérée caractère par
-        caractère). La sélection chargée n'étant pas rémanente entre deux
-        passages SE16, les lots successifs ne se contaminent pas.
-
-        Exemple :
-        | `Reach Se16 Selection Screen`    SCARR
-        | @{carriers}=    Create List    AA    LH    UA
-        | `Fill Multiple Selection`    ${carriers}
-        | ${n}=    `Count Entries On Current Selection Screen`
-        | Should Be Equal As Integers    ${n}    3
-        """
-        if isinstance(values, str):
-            raise AssertionError(
-                "fill_multiple_selection: 'values' must be a LIST of values, "
-                "got the string %r. In Robot, build it with Create List (a "
-                "lone string would be iterated character by character)."
-                % values)
-        values = [str(v).strip() for v in values if str(v).strip()]
-        if not values:
-            raise AssertionError("fill_multiple_selection: no value provided.")
-        self.click_element(button_id)
-        self.wait_until_busy_done()
-        self.wait_until_element_present(_MULTI_TABLE)
-        table = self.session.findById(_MULTI_TABLE)
-        capacity = int(getattr(table, "VisibleRowCount", 0) or 0) or 1
-        for start in range(0, len(values), capacity):
-            window = values[start:start + capacity]
-            offset = 0
-            if start:
-                offset = self._scroll_multi_selection(
-                    start, capacity, len(values), len(window))
-            for local, value in enumerate(window):
-                self.input_text(_MULTI_CELL.format(row=offset + local), value)
-        self.click_element(_MULTI_ACCEPT)
-        self.wait_until_busy_done()
-        if self.session.findById("wnd[1]", False) is not None:
-            raise AssertionError(
-                "fill_multiple_selection: a modal window is still open after "
-                "taking over the selection; perceive it with "
-                "Get Screen Signature before retrying.")
-
     def get_se16_selection_criteria(self):
         """Carte ``{CHAMP: localisateur}`` de l'écran de sélection SE16 COURANT.
 
@@ -477,67 +408,6 @@ class Se16Keywords:
             "classic list mode (no scriptable grid object). Run 'Use ALV "
             "Grid In Data Browser' once (persistent per user), or perceive "
             "the screen with Get Screen Signature." % context)
-
-    def _scroll_multi_selection(self, position, capacity, total, needed):
-        """Fait défiler le table control du dialogue jusqu'à la ligne absolue
-        ``position`` et retourne l'index LOCAL où commencer à écrire.
-
-        La position atteinte est RELUE, jamais supposée. Comme toute scrollbar
-        de GuiTableControl, celle-ci PLAFONNE (leçon ``window_plan`` de
-        ``sapfx_common.table_control``, relevée live sur SE11) : la dernière
-        fenêtre chevauche alors la précédente, et les ``needed`` valeurs
-        restantes s'écrivent à partir de l'index local ``position - atteinte``,
-        qui les remet en face des bonnes lignes. Un défilement qui laisse ces
-        valeurs hors de la fenêtre visible (dialogue verrouillé, décalage
-        négatif) reste un échec actionnable : rejouer les mêmes lignes
-        visibles corromprait la sélection en silence."""
-        table = self.session.findById(_MULTI_TABLE)
-        scrollbar = getattr(table, "VerticalScrollbar", None)
-        error = None
-        offset = 0
-        if scrollbar is None:
-            error = "the dialog table has no vertical scrollbar"
-        else:
-            try:
-                scrollbar.Position = self._scroll_target(scrollbar, position)
-                self.wait_until_busy_done()
-                table = self.session.findById(_MULTI_TABLE)
-                actual = int(getattr(
-                    getattr(table, "VerticalScrollbar", None),
-                    "Position", -1))
-                offset = int(position) - actual
-                if offset < 0 or offset + int(needed) > int(capacity):
-                    error = ("the dialog refused to scroll to row %s "
-                             "(stayed at %s)" % (position, actual))
-                elif offset:
-                    logger.info(
-                        "Sélection multiple : défilement plafonné à la ligne "
-                        "%s (demandée : %s), les %s valeur(s) restantes "
-                        "s'écrivent à partir de l'index local %s de la "
-                        "fenêtre." % (actual, position, needed, offset))
-            except com_error as failure:
-                error = "scrolling raised %s" % failure
-        if error:
-            self.send_vkey(12, window=1)
-            raise AssertionError(
-                "fill_multiple_selection: %s values need scrolling beyond "
-                "the visible window (%s rows) but %s. Split the list into "
-                "batches of at most %s." % (total, capacity, error, capacity))
-        return offset
-
-    @staticmethod
-    def _scroll_target(scrollbar, position):
-        """Position de défilement à DEMANDER : bornée au ``Maximum`` de la
-        scrollbar quand il est exposé. Demander au-delà lève un ``com_error``
-        « invalid argument » sur un vrai table control (constaté live sur
-        SE11) : le plafond se demande, il ne se découvre pas par l'exception."""
-        maximum = getattr(scrollbar, "Maximum", None)
-        try:
-            if maximum is not None:
-                return min(int(position), int(maximum))
-        except (TypeError, ValueError):
-            pass
-        return int(position)
 
     def _probe_selection_screen(self, timeout):
         """Présence de l'écran de sélection SE16 (sonde bornée, sans échec)."""

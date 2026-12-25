@@ -258,9 +258,7 @@ class ScreenshotKeywords:
 
         Exemple :
         | ${captures}=    `Get Error Screenshots`
-        | IF    '${SUITE STATUS}' == 'PASS'
-        |     Should Be Empty    ${captures}
-        | END
+        | Should Be Empty    ${captures}
         """
         return list(self._error_screenshot_paths())
 

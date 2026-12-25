@@ -23,14 +23,14 @@ ne plus adresser le **DOM** mais à adresser directement le **contrôle UI5**.
 ```
 
 - **Browser library** (Playwright) gère la page, les clics et la saisie.
-- **`SapFioriLibrary`** transforme un *sélecteur de contrôle UI5* en un sélecteur utilisable par Browser,
-  via un bundle JS injecté (`src/SapFioriLibrary/_ui5_js.py`) proposant trois
-  moteurs. Le bundle est idempotent **par version** (empreinte dérivée de son
-  contenu, exposée en `window.__SAPFX.__v`) : une page déjà à la version
-  courante ne réinstalle rien, et une version plus récente remplace l'ancienne
-  au prochain appel de keyword sans recharger la page, en préservant les hooks
-  posés à l'injection (instrumentation réseau, capture des MessageToast) au
-  lieu de les empiler ou de les perdre. Les moteurs :
+- **`SapFioriLibrary`** transforme un *sélecteur de contrôle UI5* en un sélecteur utilisable par
+  Browser, via un bundle JS injecté (`src/SapFioriLibrary/_ui5_js.py`) proposant quatre moteurs (un
+  cinquième, `sid`, adresse les pages SAP GUI for HTML, voir plus bas). Le bundle est idempotent
+  **par version** (empreinte dérivée de son contenu, exposée en `window.__SAPFX.__v`) : une page
+  déjà à la version courante ne réinstalle rien, et une version plus récente remplace l'ancienne au
+  prochain appel de keyword sans recharger la page, en préservant les hooks posés à l'injection
+  (instrumentation réseau, capture des MessageToast) au lieu de les empiler ou de les perdre. Les
+  moteurs :
   - **role** : parcourt le registre des contrôles en faisant correspondre `controlType` (nom court *ou* complet),
     `properties` (sous-chaîne insensible à la casse, ou `/regex/`), `id`,
     `bindingPath`, `viewId`. → `Resolve Ui5 Control`. Retourne
@@ -47,9 +47,13 @@ ne plus adresser le **DOM** mais à adresser directement le **contrôle UI5**.
     accessible, attributs) pour
     les **régions non-SAP** d'une page hybride (voir plus bas).
     → `Resolve Dom Element`.
-- Les applications rendent les vues de manière asynchrone ; la résolution **interroge en boucle** jusqu'à ce qu'un contrôle apparaisse
-  ou que `ui5_timeout` soit dépassé, jamais une attente fixe (l'équivalent web du
-  `Wait Until Element Present` côté ECC).
+- Les applications rendent les vues de manière asynchrone ; la résolution
+  **interroge en boucle** jusqu'à ce qu'un contrôle apparaisse ou que
+  `ui5_timeout` soit dépassé, jamais une attente fixe (l'équivalent web du
+  `Wait Until Element Present` côté ECC). Juste après un chargement,
+  `Wait For Ui5 Idle    load_state=networkidle` attend aussi les requêtes parties
+  avant l'injection du bundle ; un repos qui ne vient pas nomme les requêtes
+  encore en vol.
 
 ```robotframework
 Click Ui5 Control    controlType=Button    properties={'text': 'Create'}
@@ -67,32 +71,30 @@ hiérarchique stable et lisible.
 
 ### SAP WebGUI / SAP GUI for HTML : le moteur `sid`
 
-Les pages WebGUI ABAP classiques (SAP GUI for HTML) ne sont **pas** en UI5. Leurs éléments portent un
-attribut ``lsdata`` dont le JSON contient un ``"SID"`` stable : le même espace d'id que le
-scripting SAP GUI (``wnd[0]/usr/ctxtVBAK-VBELN``). `Resolve Sid` le fait correspondre via
-un XPath ``contains()`` sur ``@lsdata`` et retourne un sélecteur ``xpath=`` ; `Click Sid` /
-`Fill Sid Input` / `Sid Should Be Visible` s'appuient dessus. Le Spy capture également les SIDs
-(en analysant ``lsdata``). Ceci complète les moteurs UI5 pour les environnements hybrides. Il n'est
-pas exercé par le smoke de l'OpenUI5 Demo Kit (pas de WebGUI là) ; le constructeur SID-XPath
-et la logique de capture sont testés par des tests unitaires à la place.
+Les pages WebGUI ABAP classiques (SAP GUI for HTML) ne sont **pas** en UI5. Leurs éléments portent
+un attribut ``lsdata`` dont le JSON contient un ``"SID"`` stable : le même espace d'id que le
+scripting SAP GUI (``wnd[0]/usr/ctxtVBAK-VBELN``). `Resolve Sid` le fait correspondre via un XPath
+``contains()`` sur ``@lsdata`` et retourne un sélecteur ``xpath=`` ; `Click Sid` / `Fill Sid Input`
+/ `Sid Should Be Visible` s'appuient dessus. Le Spy capture également les SIDs (en analysant
+``lsdata``). Ceci complète les moteurs UI5 pour les environnements hybrides. L'OpenUI5 Demo Kit n'a
+pas de WebGUI : ce moteur est donc prouvé en live sur un système ABAP ; le constructeur SID-XPath et
+la logique de capture ont aussi leurs tests unitaires.
 
-Le canal sait aussi **lire des tableaux** : `Read Webgui Grid` /
-`Get Webgui Grid Info` transforment une ALV rendue en HTML en lignes clées par
-les identifiants TECHNIQUES des colonnes, et `Get Webgui Session Identity` lit
-le système derrière la session (le miroir WebGUI de `Get System Identity` et
-`Read System Identity`). Deux faits de rendu commandent le lecteur de grille.
-Le DOM ÉCLATE une grille à colonnes figées en deux tables HTML
-(`<id>-mrss-cont-left-content` et `-none-content`) alors que le SID de chaque
-cellule la ré-unifie (`.../row[N]/cell[M]`, M étant l'index dans les
-``ColumnIDs`` que la grille publie), donc le lecteur adresse par SID et jamais
-par la structure du DOM. Et la grille PUBLIE son contrat dans son ``lsdata`` :
-identifiants de colonnes, ``totalRows``, ``visibleRows``, ``scrolling``,
-``clientCellThreshold``. Ce dernier point compte plus qu'il n'y paraît : le
-serveur n'envoie qu'une PAGE de lignes (200 mesurées pour 2000 déclarées) et
-les RENUMÉROTE à partir de 1, donc une lecture de grille est souvent partielle
-et rien dans les lignes ne le montre. `declared_rows` est rendu pour cela, et
-`Table Extract Should Be Complete` (`sapfx_common.table_extract`) est la règle
-de refus que les trois canaux partagent.
+Le canal sait aussi **lire des tableaux** : `Read Webgui Grid` / `Get Webgui Grid Info` transforment
+une ALV rendue en HTML en lignes clées par les identifiants TECHNIQUES des colonnes, et
+`Get Webgui Session Identity` lit le système derrière la session (le miroir WebGUI de
+`Get System Identity` et `Get Rfc Connection Attributes`) ; juste après une connexion ou une
+navigation, lui donner un `timeout=`, parce que le bandeau se rend après les premiers éléments de la
+page. Deux faits de rendu commandent le lecteur de grille. Le DOM ÉCLATE une grille à colonnes
+figées en deux tables HTML (`<id>-mrss-cont-left-content` et `-none-content`) alors que le SID de
+chaque cellule la ré-unifie (`.../row[N]/cell[M]`, M étant l'index dans les ``ColumnIDs`` que la
+grille publie), donc le lecteur adresse par SID et jamais par la structure du DOM. Et la grille
+PUBLIE son contrat dans son ``lsdata`` : identifiants de colonnes, ``totalRows``, ``visibleRows``,
+``scrolling``, ``clientCellThreshold``. Ce dernier point compte plus qu'il n'y paraît : le serveur
+n'envoie qu'une PAGE de lignes (200 mesurées pour 2000 déclarées) et les RENUMÉROTE à partir de 1,
+donc une lecture de grille est souvent partielle et rien dans les lignes ne le montre.
+`declared_rows` est rendu pour cela, et `Table Extract Should Be Complete`
+(`sapfx_common.table_extract`) est la règle de refus que les trois canaux partagent.
 
 ### UI5 Web Components : le moteur `wc`
 
@@ -266,8 +268,8 @@ Couverture de versions au-delà du runtime courant :
 ## Pourquoi pas Selenium / CSS brut / wdi5
 
 - **CSS/XPath brut** : cassé par le changement d'ids. C'est exactement le problème que l'on évite.
-- **wdi5** : excellent et natif UI5, mais basé sur WebdriverIO et extérieur à
-  Robot Framework. Notre stack est Robot, donc Browser + `RecordReplay` garde tout
+- **wdi5** : excellent et natif UI5, mais basé sur WebdriverIO et extérieur à Robot Framework.
+  Notre stack est Robot, donc la bibliothèque Browser et le bundle injecté `__SAPFX` gardent tout
   dans un seul runner et un seul rapport aux côtés des suites ECC.
 
 ## Tests sans SAP
@@ -333,7 +335,7 @@ option complémentaire plus lourde.
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

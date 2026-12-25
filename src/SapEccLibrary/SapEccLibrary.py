@@ -48,6 +48,7 @@ from .keywords import (
     GridKeywords,
     InputKeywords,
     MenuKeywords,
+    MultipleSelectionKeywords,
     PerceptionKeywords,
     PointerKeywords,
     ScreenshotKeywords,
@@ -76,7 +77,7 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
                     PerceptionKeywords, ScreenshotKeywords, DiagnosticsKeywords,
                     SemanticKeywords, EmbeddedBrowserKeywords, PointerKeywords,
                     SessionKeywords, DdicFieldKeywords, Se16Keywords,
-                    GridCellKeywords, ElementKeywords, InputKeywords,
+                    MultipleSelectionKeywords, GridCellKeywords, ElementKeywords, InputKeywords,
                     ValueCheckKeywords):
     """Bibliothèque Robot Framework pour automatiser le client bureau SAP GUI (ECC,
     backend S/4HANA GUI).
@@ -112,7 +113,7 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
     bibliothèque Browser (``Library    Browser`` requise dans la suite).
     """
 
-    __version__ = "0.8.7"
+    __version__ = "0.8.8"
     ROBOT_LIBRARY_SCOPE = "SUITE"
     ROBOT_LIBRARY_DOC_FORMAT = "ROBOT"
     # Types métier d'arguments (backlog 2.75) : Robot convertit, Libdoc publie

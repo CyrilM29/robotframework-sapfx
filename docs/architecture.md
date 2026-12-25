@@ -41,7 +41,8 @@ and a lowest-common-denominator locator, the displayed label, would change with
 the logon language. What is shared below are contracts, in `sapfx_common`: one
 completeness rule for extracting a table whatever the channel, one message
 identity (`MO/E/402`) on the screen and over RFC, and, for the two screen
-channels, the same perception → action loop and one locator-repair log.
+channels, the same differential perception (`mode=diff` returns only what
+changed).
 
 The channel then becomes a choice of business keyword. In this cross-channel
 test, each keyword is written in a resource file on top of one library (SE16
@@ -90,15 +91,14 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     `mode=diff` returns only what changed since the previous perception;
     `pair_renames=True` upgrades it to the **smart diff**: removed/added lines
     whose ids score close on the healing similarity are paired into a single
-    `~ old -> new` rename line, so a renumbered subscreen reads as a rename,
-    not forty changes; `mode=semantic` returns the **form view**: one line
-    per actionable target with its *verified* human label next to the
-    technical id, the perception an agent can replay directly as
-    `Fill Field By Label`; optional geometry column). Uses the `GetObjectTree`
-    **fast path** (one COM call for the whole subtree) with automatic fallback
-    to the node-by-node COM walk. Also the in-memory screenshots
-    (`Get Screenshot As Base64`, `Log Screenshot`: data-URI inline in the
-    Robot log).
+    `~ old -> new` rename line, so a renumbered subscreen reads as a rename, not
+    forty changes; `mode=semantic` returns the **form view**: one line per
+    actionable target with its *verified* human label next to the technical id,
+    the perception an agent can replay directly as `Fill Field By Label`; optional
+    geometry column). Uses the `GetObjectTree` **fast path** (one COM call for the
+    whole subtree) with automatic fallback to the node-by-node COM walk. The
+    in-memory screenshots (`Get Screenshot As Base64`, `Log Screenshot`: data-URI
+    inline in the Robot log) live beside it, in `_screenshots`.
   - `_diagnostics`: scripting **preflight** (`Get Scripting Status`,
     `Scripting Should Be Fully Enabled`, which fails early with the exact RZ11
     parameter to fix), `Enable Test Tool Mode`.
@@ -150,9 +150,9 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     `menu_path`, `combo_box`, `user_formats`.
   - `_identity` (same evening): **the system identity read on screen**
     (`Get System Identity`, `System Identity Should Be`), the SAP GUI mirror
-    of the RFC channel's `Read System Identity`: "System: Status" opened BY
-    POSITION (the System menu is the second-to-last one, "Status..." its
-    entry 11 on the six screens measured) and verified structurally, then
+    of the RFC channel's `Get Rfc Connection Attributes`: "System: Status"
+    opened BY POSITION (the System menu is the second-to-last one, "Status..."
+    its entry 11 on the six screens measured) and verified structurally, then
     the kernel popup and the "Installed Software" grid whose `SAP_BASIS` row
     carries THE ABAP release. Two lab systems share a SID and a host; only
     release and kernel tell them apart. Sections that could not be read are
@@ -181,23 +181,25 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     scope, hash recomputed on read (an artifact edited afterwards is refused),
     path-named differences on comparison; first consumer: the capability
     register.
-  - The Business Partner role campaign (2026-09-26 to 28, transaction BP on
-    A4H) closed seven gaps in the library itself: combo selection read back
-    on the element RE-ACQUIRED by its id (a combo with a function code
-    rebuilds the screen while selecting, and the old proxy raises);
-    `Element Is Changeable` and its two assertions (a screen's MODE read from
-    a field, since the title is translated and F6 is a toggle);
-    `Element Is Present` (a presence probe that never takes a screenshot);
-    a CLOSED session recognised by `Wait Until Busy Done`, which fails at once
-    with `SessionDisconnectedError`, and taken by `Run Transaction    /nex` as
-    its success; `field:<NAME>` for table control columns; the human-locator
-    row fallback (nearest field on the same row when a short label leaves a
-    gap, nothing in between, 100 px scaled); and `Open Sap Logon` without a
-    screenshot per premature probe. On the RFC side, the BAPI pattern moved to
-    its own mixin `_bapi.py` (`accept=` to tolerate a refusal named by message
-    id, `Bapi Should Fail With Message Id` to assert one), `Read Rfc Table`
-    refuses a RAW field (returned truncated to half), and `Filter Change
-    Documents` / `Latest Change Number` state an audit claim offline.
+  - The Business Partner role campaign (2026-09-26 to 28, transaction BP on A4H)
+    closed seven gaps in the library itself: combo selection read back on the
+    element RE-ACQUIRED by its id (a combo with a function code rebuilds the
+    screen while selecting, and the old proxy raises); `Element Is Changeable`
+    and its two assertions (a screen's MODE read from a field, since the title
+    is translated and F6 is a toggle); `Element Is Present` (a presence probe
+    that never takes a screenshot); a CLOSED session recognised by
+    `Wait Until Busy Done`, which fails at once with `SessionDisconnectedError`,
+    and taken by `Run Transaction    /nex` as its success; `field:<NAME>` for
+    table control columns; the human-locator row fallback (nearest field on the
+    same row when a short label leaves a gap, nothing in between, 100 px
+    scaled); and `Open Sap Logon` without a screenshot per premature probe. On
+    the RFC side, the BAPI pattern moved to its own mixin `_bapi.py` (`accept=`
+    to tolerate a refusal named by message id,
+    `Bapi Should Fail With Message Id` to assert one), `Read Rfc Table` refuses
+    a RAW field (returned truncated to half) unless `raw_as_hex=True` asks for
+    its full hexadecimal value, and a value longer than the field it is compared
+    with (it would leave a dump), and `Filter Change Documents` /
+    `Latest Change Number` state an audit claim offline.
 - **`SapEccLibrary.py`** wires them together and overrides `run_transaction` for
   locale-independent error detection. `ROBOT_LIBRARY_SCOPE = SUITE`: tests in
   one suite share their COM connection, while distinct normal Robot suites
@@ -279,14 +281,14 @@ shell. Those embedded pages are ordinary Chromium targets: the
 `EmbeddedBrowserKeywords` mixin enables their remote debugging
 (`Enable Embedded Browser Debugging`, which must run **before** the SAP client
 starts: WebView2 reads the environment variable at control creation) and then
-`Switch To Embedded Browser Page` locates the hosted page by title in the
-Browser library's catalog over **CDP** and makes it the active page: every
-subsequent Browser keyword (`Click`, `Fill Text`, `Get Text`…) drives the
-embedded content without ever leaving the ECC suite. The CDP path (connect,
-catalog polling, page switch, round-trip click) is live-validated against a
-real Edge DevTools endpoint; the remaining prerequisite on a real SAP GUI is
-the workstation option *Browser Control = Edge*. RoboSAPiens documents the
-same route (see `NOTICE`).
+`Switch To Embedded Browser Page` locates the hosted page by title, or by an
+element it contains (`element=`), in the Browser library's catalog over
+**CDP** and makes it the active page: every subsequent Browser keyword
+(`Click`, `Fill Text`, `Get Text`…) drives the embedded content without ever
+leaving the ECC suite. The CDP path (connect, catalog polling, page switch,
+round-trip click) is validated live on an SAP GUI 8.00 dialog that hosts a
+WebView2 control; the workstation option *Browser Control = Edge* is required.
+RoboSAPiens documents the same route (see `NOTICE`).
 
 ## Design rules
 
@@ -301,7 +303,7 @@ same route (see `NOTICE`).
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

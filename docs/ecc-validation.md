@@ -5,24 +5,20 @@
 End-to-end procedure for running `tests/robot/ecc_smoke.robot` against a real
 SAP system (A4H system), using the **SAP GUI for Windows** client.
 
-> 🚧 **Docker image availability (2026)**: as of today, the image
-> `sapse/abap-cloud-developer-trial` is **not found / 404 on Docker Hub**
-> based on multiple community reports: SAP appears to have withdrawn it (at least
-> temporarily). The older `sapse/abap-platform-trial` is also withdrawn and
-> *AS ABAP 7.xx Developer Edition* is **EOL (May 2026)**.
->
-> ➡️ **Recommended path today: SAP Cloud Appliance Library (CAL)**; see
-> **§ A**. **§ B (Docker)** remains valid *if/when* the image becomes available
-> again on Docker Hub. Once a system is reachable (CAL or Docker), **§ 5 → § 10**
-> (SAP GUI connection, scripting, execution) are common to both options.
+> 🚧 **Availability**: SAP has discontinued the
+> `sapse/abap-cloud-developer-trial` image (checked on 2026-08-23, see
+> [testing-without-sap.md](testing-without-sap.md)). **§ B (Docker)** applies to
+> an image you already hold; for **§ A (CAL)**, check first that the catalog
+> still offers an ABAP edition. **§ 5 → § 10** (SAP GUI connection, scripting,
+> execution) apply to any reachable ABAP system.
 
 > Code-level validation is already covered offline by `tests/unit`
 > (in particular `test_ecc_flow.py`, simulated COM session). This document covers
 > real navigation, which requires a live system.
 
-## 0. Prerequisites (state on this machine)
+## 0. Prerequisites (checked on the maintainer's workstation)
 
-| Item | Required | This machine |
+| Item | Required | Workstation used here |
 |---|---|---|
 | RAM | 16 GB min (32+ recommended) | **128 GB ✓** |
 | Free disk | ~170 GB recommended (image >53 GB uncompressed) | **C: 241 GB ✓** |
@@ -30,17 +26,18 @@ SAP system (A4H system), using the **SAP GUI for Windows** client.
 | SAP GUI for Windows | yes | **8.00 64-bit ✓** (`C:\Program Files\SAP\FrontEnd\SAPgui\saplogon.exe`) |
 | `pywin32` | yes | **✓** |
 
-> ✅ **Client + scripting check (no server)**: already validated live on this
-> machine. Reproducible anytime: `python tests/manual/check_sap_gui_connection.py`.
-> It launches SAP Logon, attaches to the scripting engine (COM) and reads the
-> `GuiApplication` (here SAP GUI 8.00, scripting active). **Screen manipulation**
-> additionally needs a connected session (option A or B).
+> ✅ **Client + scripting check (no server)**: already validated live on that
+> workstation. Reproducible anytime:
+> `python tests/manual/check_sap_gui_connection.py`. It launches SAP Logon,
+> attaches to the scripting engine (COM) and reads the `GuiApplication` (here SAP
+> GUI 8.00, scripting active). **Screen manipulation** additionally needs a
+> connected session (option A or B).
 
 > The **Docker / RAM / disk** rows in the §0 table apply only to **option B**
 > (local container). For **option A (CAL)**, the system runs in the cloud; you
-> mainly need the local **SAP GUI** client + `pywin32` (already ✓).
+> mainly need the local **SAP GUI** client + `pywin32`.
 
-## A. Recommended Option: SAP Cloud Appliance Library (CAL)
+## A. Hosted Option: SAP Cloud Appliance Library (CAL)
 
 Same product (ABAP/ECC Developer Edition), but as a **hosted appliance**: the
 SAP software is free, you only pay for **cloud hosting** (AWS/Azure/GCP) while
@@ -63,10 +60,11 @@ the instance is running (and you can *suspend* it to reduce costs).
 > Cost tip: **suspend** the instance in CAL as soon as you are not using it; you
 > then pay almost only for storage.
 
-## B. Docker Option: Manual Prerequisites (if the image is available)
+## B. Docker Option: Manual Prerequisites (for an image you already hold)
 
-> Only applies if `sapse/abap-cloud-developer-trial` is once again **present
-> on Docker Hub** (see the availability note at the top). Otherwise, use **option A**.
+> With an image you already hold (`docker load` from your own backup), skip to
+> **§ 3**. The login and the pull below only work if SAP publishes
+> `sapse/abap-cloud-developer-trial` again (see the availability note at the top).
 
 The SAP image is **protected**: a direct `docker pull` returns
 `denied: requested access to the resource is denied`. Before anything:
@@ -335,20 +333,12 @@ Docker Desktop/Windows:
    - Caveat while doing it: `Run Transaction` on a generated IMG tcode fails as
      a **false negative**: the transaction *did* start, but under its internal
      name (`active='/IWFND/IWF_ACTIVATE'`). Perceive the screen before
-     concluding (see `memory/run-transaction-tcodes-parametres.md`).
+     concluding.
 
 > Real-world note: on this system, a non-existent transaction returns a status of type
 > **`S`** (not `E`); `Run Transaction` was therefore corrected to compare the
 > **active transaction** (`session.Info.Transaction`), the only criterion that is truly
 > language-independent.
-
----
-
-- **Option A (CAL)**: once the instance is created and reachable, provide the
-  public hostname + credentials, and I will guide you through §5→§8 (SAP GUI
-  connection, scripting, running `ecc_smoke`).
-- **Option B (Docker)**: if the image becomes available again, after `docker login` +
-  accepting the terms, I will walk through §2→§3 (pull + run) then §4→§8.
 
 ## Sources
 
@@ -360,7 +350,7 @@ Docker Desktop/Windows:
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

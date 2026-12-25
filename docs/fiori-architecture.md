@@ -24,13 +24,14 @@ addressing the **DOM** and address the **UI5 control** instead.
 
 - **Browser library** (Playwright) owns the page, the clicking and the typing.
 - **`SapFioriLibrary`** turns a *UI5 control selector* into a selector Browser can
-  use, via an injected JS bundle (`src/SapFioriLibrary/_ui5_js.py`) offering three
-  engines. The bundle is idempotent **per version** (a fingerprint derived from
-  its content, exposed as `window.__SAPFX.__v`): a page already carrying the
-  current version reinstalls nothing, and a newer version replaces an older one
-  at the next keyword call without a page reload, preserving the hooks posed at
-  injection (network instrumentation, MessageToast capture) instead of stacking
-  or losing them. The engines:
+  use, via an injected JS bundle (`src/SapFioriLibrary/_ui5_js.py`) offering four
+  engines (a fifth, `sid`, addresses SAP GUI for HTML pages, see below). The
+  bundle is idempotent **per version** (a fingerprint derived from its content,
+  exposed as `window.__SAPFX.__v`): a page already carrying the current version
+  reinstalls nothing, and a newer version replaces an older one at the next
+  keyword call without a page reload, preserving the hooks posed at injection
+  (network instrumentation, MessageToast capture) instead of stacking or losing
+  them. The engines:
   - **role**: scan the control registry, matching `controlType` (short *or* full
     name), `properties` (case-insensitive substring, or `/regex/`), `id`,
     `bindingPath`, `viewId`. → `Resolve Ui5 Control`. Returns
@@ -47,7 +48,10 @@ addressing the **DOM** and address the **UI5 control** instead.
     (see below). → `Resolve Dom Element`.
 - Apps render views asynchronously, so resolution **polls** until a control appears
   or `ui5_timeout` elapses, never a fixed sleep (the web twin of the ECC
-  `Wait Until Element Present`).
+  `Wait Until Element Present`). Right after a load,
+  `Wait For Ui5 Idle    load_state=networkidle` also waits for the requests started
+  before the bundle was injected; a rest that does not come names the requests
+  still in flight.
 
 ```robotframework
 Click Ui5 Control    controlType=Button    properties={'text': 'Create'}
@@ -70,25 +74,26 @@ Classic ABAP WebGUI (SAP GUI for HTML) pages are **not** UI5. Their elements car
 GUI scripting (``wnd[0]/usr/ctxtVBAK-VBELN``). `Resolve Sid` matches it with a
 ``contains()`` XPath on ``@lsdata`` and returns an ``xpath=`` selector; `Click Sid` /
 `Fill Sid Input` / `Sid Should Be Visible` build on it. The Spy captures SIDs too
-(parsing ``lsdata``). This complements the UI5 engines for hybrid landscapes. It is
-not exercised by the OpenUI5 Demo Kit smoke (no WebGUI there); the SID-XPath builder
-and capture logic are unit-tested instead.
+(parsing ``lsdata``). This complements the UI5 engines for hybrid landscapes. The
+OpenUI5 Demo Kit has no WebGUI, so this engine is proven live on an ABAP system; the
+SID-XPath builder and the capture logic are also unit-tested.
 
-The channel also **reads tables**: `Read Webgui Grid` / `Get Webgui Grid Info`
-turn an ALV rendered as HTML into rows keyed by the TECHNICAL column ids, and
-`Get Webgui Session Identity` reads the system behind the session (the WebGUI
-mirror of `Get System Identity` and `Read System Identity`). Two rendering
-facts drive the grid reader. The DOM SPLITS a frozen-column grid into two HTML
-tables (`<id>-mrss-cont-left-content` and `-none-content`) while each cell's
-SID reunifies it (`.../row[N]/cell[M]`, M indexing the grid's own
-``ColumnIDs``), so the reader addresses by SID and never by DOM structure. And
-the grid PUBLISHES its contract in its ``lsdata``: column ids, ``totalRows``,
-``visibleRows``, ``scrolling``, ``clientCellThreshold``. That last point
-matters more than it looks: the server sends only one PAGE of rows (200
-measured against 2000 declared) and RENUMBERS them from 1, so a grid reading
-is often partial and nothing in the rows shows it. `declared_rows` is returned
-for exactly that, and `Table Extract Should Be Complete`
-(`sapfx_common.table_extract`) is the refusal rule the three channels share.
+The channel also **reads tables**: `Read Webgui Grid` / `Get Webgui Grid Info` turn
+an ALV rendered as HTML into rows keyed by the TECHNICAL column ids, and
+`Get Webgui Session Identity` reads the system behind the session (the WebGUI mirror
+of `Get System Identity` and `Get Rfc Connection Attributes`); right after a logon
+or a navigation, give it a `timeout=`, because the header renders after the first
+elements of the page. Two rendering facts drive the grid reader. The DOM SPLITS a
+frozen-column grid into two HTML tables (`<id>-mrss-cont-left-content` and
+`-none-content`) while each cell's SID reunifies it (`.../row[N]/cell[M]`, M
+indexing the grid's own ``ColumnIDs``), so the reader addresses by SID and never by
+DOM structure. And the grid PUBLISHES its contract in its ``lsdata``: column ids,
+``totalRows``, ``visibleRows``, ``scrolling``, ``clientCellThreshold``. That last
+point matters more than it looks: the server sends only one PAGE of rows (200
+measured against 2000 declared) and RENUMBERS them from 1, so a grid reading is
+often partial and nothing in the rows shows it. `declared_rows` is returned for
+exactly that, and `Table Extract Should Be Complete` (`sapfx_common.table_extract`)
+is the refusal rule the three channels share.
 
 ### UI5 Web Components: the `wc` engine
 
@@ -251,8 +256,9 @@ Version coverage beyond the current runtime:
 
 - **Raw CSS/XPath**: breaks on id churn, the exact problem we're avoiding.
 - **wdi5**: excellent and UI5-native, but it is WebdriverIO-based and lives outside
-  Robot Framework. Our stack is Robot, so Browser + `RecordReplay` keeps everything
-  in one runner and one report alongside the ECC suites.
+  Robot Framework. Our stack is Robot, so the Browser library plus the injected
+  `__SAPFX` bundle keeps everything in one runner and one report alongside the ECC
+  suites.
 
 ## Testing without SAP
 
@@ -316,7 +322,7 @@ resolution; a unit test guards the sync. SAP's built-in **UI5 Test Recorder**
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

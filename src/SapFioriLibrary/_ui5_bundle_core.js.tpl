@@ -83,14 +83,45 @@
   // rien. Réinstaller sans la marque empilerait une enveloppe par passage, et
   // chaque requête serait comptée autant de fois.
   const NET = STATE.net;
+  if (!NET.inflight) NET.inflight = {};
   function netDone() { NET.pending = NET.pending > 0 ? NET.pending - 1 : 0; NET.last = Date.now(); }
+  // Chaque requête en vol est NOMMÉE (méthode et chemin, jamais la chaîne de
+  // requête ni le fragment, qui peuvent porter un jeton) : un repos qui ne vient
+  // pas dit alors QUELLE requête l'empêche, sans sonde à côté.
+  function requestName(method, url) {
+    let path = String(url || '');
+    try {
+      const u = new URL(path, location.href);
+      path = (u.origin === location.origin ? '' : u.origin) + u.pathname;
+    } catch (e) { path = path.split(/[?#]/)[0]; }
+    return (String(method || 'GET').toUpperCase() + ' ' + path).slice(0, 200);
+  }
+  function netStart(name) {
+    const net = window.__SAPFX_STATE.net;
+    if (!net.inflight) net.inflight = {};
+    net.seq = (net.seq || 0) + 1;
+    const id = net.seq;
+    net.inflight[id] = { request: name, since: Date.now() };
+    net.pending += 1; net.last = Date.now();
+    return function () { delete net.inflight[id]; netDone(); };
+  }
+  try {
+    const xhrOpen = XMLHttpRequest.prototype.open;
+    if (!xhrOpen.__sapfxHook) {
+      const openHook = function (method, url) {
+        try { this.__sapfxRequest = requestName(method, url); } catch (e) {}
+        return xhrOpen.apply(this, arguments);
+      };
+      openHook.__sapfxHook = true;
+      XMLHttpRequest.prototype.open = openHook;
+    }
+  } catch (e) {}
   try {
     const xhrSend = XMLHttpRequest.prototype.send;
     if (!xhrSend.__sapfxHook) {
       const xhrHook = function () {
-        const net = window.__SAPFX_STATE.net;
-        net.pending += 1; net.last = Date.now();
-        try { this.addEventListener('loadend', netDone); } catch (e) { netDone(); }
+        const done = netStart(this.__sapfxRequest || 'XHR (adresse inconnue)');
+        try { this.addEventListener('loadend', done); } catch (e) { done(); }
         return xhrSend.apply(this, arguments);
       };
       xhrHook.__sapfxHook = true;
@@ -100,11 +131,16 @@
   try {
     if (window.fetch && !window.fetch.__sapfxHook) {
       const realFetch = window.fetch;
-      const fetchHook = function () {
-        const net = window.__SAPFX_STATE.net;
-        net.pending += 1; net.last = Date.now();
+      const fetchHook = function (input, init) {
+        let name = 'fetch (adresse inconnue)';
+        try {
+          const isRequest = input && typeof input === 'object' && 'url' in input;
+          name = requestName((init && init.method) || (isRequest && input.method) || 'GET',
+                             isRequest ? input.url : input);
+        } catch (e) {}
+        const done = netStart(name);
         const p = realFetch.apply(this, arguments);
-        try { p.then(netDone, netDone); } catch (e) { netDone(); }
+        try { p.then(done, done); } catch (e) { done(); }
         return p;
       };
       fetchHook.__sapfxHook = true;
@@ -125,7 +161,14 @@
   function idleState() {
     const busy = busyVisible();
     if (busy || NET.pending > 0) NET.last = Date.now();
-    return { pending: NET.pending, busy: busy, quiet_ms: Date.now() - NET.last };
+    // Les cinq requêtes en vol les plus anciennes ; une enveloppe posée par une
+    // version antérieure du bundle compte sans nommer (liste vide, pending > 0).
+    const now = Date.now();
+    const requests = Object.keys(NET.inflight || {}).map(function (id) {
+      const r = NET.inflight[id];
+      return { request: r.request, since_ms: now - r.since };
+    }).sort(function (a, b) { return b.since_ms - a.since_ms; }).slice(0, 5);
+    return { pending: NET.pending, busy: busy, quiet_ms: now - NET.last, requests: requests };
   }
 
   // ---- Messages UI5 (MessageManager/Messaging) et MessageToast ---------------

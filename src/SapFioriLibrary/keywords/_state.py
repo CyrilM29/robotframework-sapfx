@@ -18,6 +18,7 @@ Extrait de ``SapFioriLibrary.py`` (convention #13).
 
 import time
 
+from robot.libraries.BuiltIn import BuiltIn
 from robot.utils import secs_to_timestr, timestr_to_secs
 
 from sapfx_common.polling import poll_until
@@ -35,6 +36,52 @@ from .._ui5_theme import applied_theme_from
 from typing import TYPE_CHECKING, Literal, Any
 
 
+
+def _describe_idle_state(state):
+    """L'état d'inactivité lisible : les compteurs, puis les requêtes en vol
+    nommées avec leur âge (la plus ancienne d'abord)."""
+    summary = {key: state.get(key) for key in ("pending", "busy", "quiet_ms")}
+    requests = state.get("requests") or []
+    if requests:
+        named = ", ".join("%s (depuis %.1f s)" % (item.get("request"),
+                                                  float(item.get("since_ms") or 0) / 1000.0)
+                          for item in requests)
+        return "%s ; en vol : %s" % (summary, named)
+    if int(state.get("pending") or 0) > 0:
+        return ("%s ; requêtes en vol non nommées (instrumentation posée par une "
+                "version antérieure du bundle : recharger la page)" % summary)
+    return str(summary)
+
+
+#: Les états de chargement de PAGE que la bibliothèque Browser sait attendre.
+LOAD_STATES = ("load", "domcontentloaded", "networkidle")
+
+
+def _wait_for_page_load_state(load_state, budget):
+    """Attend l'état de chargement de la page dans ``budget`` secondes et rend
+    ce qu'il reste du budget, pour que les deux attentes n'en fassent qu'une.
+
+    L'état ``networkidle`` de Playwright compte TOUTES les requêtes depuis la
+    navigation, celles parties avant l'injection du bundle comprises : la
+    moitié du repos que l'instrumentation XHR/fetch ne voit pas."""
+    state = str(load_state).strip().lower()
+    if state not in LOAD_STATES:
+        raise ValueError("load_state=%r inconnu : %s, ou rien pour ne pas "
+                         "l'attendre." % (load_state, ", ".join(LOAD_STATES)))
+    started = time.monotonic()
+    try:
+        BuiltIn().run_keyword("Wait For Load State", state,
+                              "timeout=%s" % secs_to_timestr(budget))
+    except Exception as exc:      # noqa: BLE001 (Browser lève sa propre erreur)
+        raise AssertionError(
+            "La page n'a pas atteint l'état de chargement « %s » en %s : une "
+            "requête partie pendant le chargement n'a pas répondu (un service "
+            "lent appelé au démarrage de l'application), ou la page garde une "
+            "connexion ouverte en permanence, que « networkidle » n'attendra "
+            "jamais (alors ne pas passer load_state). Cause : %s"
+            % (state, secs_to_timestr(budget), exc)) from exc
+    return max(0.0, budget - (time.monotonic() - started))
+
 class StateKeywords:
     """Mixin compose dans :class:`SapFioriLibrary` (voir ce module).
     Suppose la page active de Browser accessible via ``self._browser()``
@@ -45,7 +92,7 @@ class StateKeywords:
         # keywords annotés font vérifier leurs corps.
         def _evaluate(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    def wait_for_ui5_idle(self, timeout=None, settle="300 ms"):
+    def wait_for_ui5_idle(self, timeout=None, settle="300 ms", load_state=None):
         """Attend que la page soit *réellement au repos* : plus aucune
         requête réseau en vol (XHR et fetch, instrumentés par le bundle à son
         injection), aucun indicateur busy UI5 visible, et un calme continu
@@ -59,13 +106,37 @@ class StateKeywords:
         PAS du runtime UI5, les pages Web Components et hybrides en profitent
         aussi (dans la portée de frame courante). Ne compte que les requêtes
         lancées APRÈS la première injection du bundle : exactement le besoin
-        (agir, puis attendre). ``timeout`` et ``settle`` sont des temps
+        (agir, puis attendre). Juste après un chargement ou un rechargement,
+        une requête partie AVANT l'injection lui échappe : passer
+        ``load_state=networkidle``, qui attend d'abord, dans le MÊME budget
+        ``timeout``, l'état de chargement de la page (``networkidle`` : plus
+        aucune requête réseau depuis 500 ms, comptées depuis la navigation ;
+        état Playwright lu par la bibliothèque Browser, page entière, hors
+        portée de frame), puis le repos ci-dessous. Mesuré le 2026-12-22
+        sur le launchpad d'abap2023, dont le service de recherche, appelé au
+        démarrage, enchaîne quatre requêtes pendant une minute : sans ce
+        paramètre (deux chargements), le repos était déclaré à 3,2 s, la
+        première requête, partie avant l'injection, n'étant pas vue et les
+        trois suivantes partant APRÈS le retour (fin de la chaîne à 61 s) ;
+        avec ``load_state=networkidle`` (un rechargement), le retour vient à
+        63 s, chaîne finie. L'état atteint une
+        fois reste atteint jusqu'à la navigation suivante : après une action,
+        ce paramètre n'attend plus rien, et une page qui garde une connexion
+        ouverte en permanence ne l'atteint jamais (échec nommé).
+        ``load_state`` vaut ``networkidle``, ``load`` ou ``domcontentloaded``.
+        ``timeout`` et ``settle`` sont des temps
         Robot : un nombre NU est en secondes (``settle=2000`` = 2 000 s, pas
         2 s), écrire ``settle=2 s`` ; le message d'échec affiche le calme
         exigé en ms pour rendre une mauvaise unité visible.
         ``timeout`` défaut = ``ui5_timeout``. Retourne
-        l'état final ``{"pending", "busy", "quiet_ms"}`` (JSON-safe). Jamais
-        une pause fixe : convention n°2.
+        l'état final ``{"pending", "busy", "quiet_ms", "requests"}``
+        (JSON-safe) ; ``requests`` liste les cinq requêtes en vol les plus
+        anciennes, ``{request, since_ms}``, ``request`` valant la méthode et le
+        chemin (jamais la chaîne de requête ni le fragment, qui peuvent porter
+        un jeton). Un repos qui ne vient pas NOMME ces requêtes et leur âge :
+        sur un launchpad dont le service de recherche répond en 30 s, l'échec
+        désigne ce service au lieu d'un compteur. Jamais une pause fixe :
+        convention n°2.
 
         *Portée exacte* (vérifiée live sur cap-sflight) : ce keyword attend
         le repos des requêtes DÉJÀ parties ; il ne devine pas qu'une requête
@@ -81,9 +152,14 @@ class StateKeywords:
         | `Click Ui5 Control`    idSuffix=fe::FilterBar::Travel-btnSearch
         | ${idle}=    `Wait For Ui5 Idle`    settle=400 ms
         | Should Be Equal As Integers    ${idle}[pending]    0
+        | Should Be Empty    ${idle}[requests]
+        | ${idle}=    `Wait For Ui5 Idle`    timeout=180 s    settle=2 s    load_state=networkidle    # right after Reload
+        | Should Be Empty    ${idle}[requests]
         """
         budget = timestr_to_secs(timeout if timeout is not None else self.ui5_timeout)
         settle_ms = timestr_to_secs(settle) * 1000.0
+        if load_state:
+            budget = _wait_for_page_load_state(load_state, budget)
         state = {}
         last_error = {}
 
@@ -106,7 +182,7 @@ class StateKeywords:
             # final (quiet_ms confortable, pending=0) semble contredire
             # l'échec au lieu de dénoncer l'unité.
             if state:
-                detail = "dernier état : %s" % state
+                detail = "dernier état : %s" % _describe_idle_state(state)
             elif "error" in last_error:
                 exc = last_error["error"]
                 detail = (
@@ -263,7 +339,7 @@ class StateKeywords:
 
         Exemple :
         | ${languages}=    `Get Page Languages`
-        | Should Be Equal    ${languages}[document]    en-US
+        | Should Be Equal    ${languages}[document]    en
         """
         result = self._evaluate(PAGE_LANGUAGES_PROBE_JS)
         return result if isinstance(result, dict) else {"document": "",

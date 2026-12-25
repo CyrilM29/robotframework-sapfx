@@ -20,6 +20,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from robot.api import logger
+
 from sapfx_common.robot_args import NameListInput
 from sapfx_common.argument_types import RfcFunctionNameInput, TableNameInput
 from sapfx_common import touch_log
@@ -27,14 +29,14 @@ from sapfx_common.policy_gate import gate_for
 from sapfx_common import rfc_channel, rfc_tables
 from sapfx_common.secrets import reveal_secret
 
-from ._core import _ApiCore
+from ._rfc_clause_guard import RfcClauseGuard
 
 #: Les systèmes joints par ce PROCESSUS, par identifiant système : le cache des
 #: descriptions du SDK NW RFC est propre au processus, la garde aussi.
 _DESCRIPTION_CACHE = rfc_channel.DescriptionCacheGuard()
 
 
-class RfcKeywords(_ApiCore):
+class RfcKeywords(RfcClauseGuard):
     """Mixin de :class:`SapApiLibrary` : le canal RFC/BAPI optionnel."""
 
     #: Les appels dont un refus peut être ATTENDU par `Rfc Should Fail With
@@ -100,16 +102,44 @@ class RfcKeywords(_ApiCore):
         """Ouvre une connexion RFC via `pyrfc` (``ashost=``, ``sysnr=``,
         ``client=``, ``user=``, ``passwd=``...). Échec explicite avec la marche
         à suivre si `pyrfc`/le SDK NW RFC ne sont pas installés : le RFC reste
-        *optionnel*, rien d'autre dans la bibliothèque n'en dépend.
+        *optionnel*, rien d'autre dans la bibliothèque n'en dépend. Une cible
+        injoignable (connexion refusée, délai dépassé, hôte inconnu) échoue
+        avec l'erreur `pyrfc` d'origine, même classe et même code
+        ``RFC_COMMUNICATION_FAILURE``, suivie de sa cause et de son remède
+        (« l'instance SAP ou son conteneur est-il démarré ? ») : le rouge reste
+        un rouge, jamais un saut.
+
+        Le mot de passe se passe en ``passwd=``, le nom du runtime NW RFC ;
+        ``password=``, le nom des autres canaux de la bibliothèque, est accepté
+        et transmis comme ``passwd=`` (le runtime l'ignorait en silence et la
+        connexion partait sans mot de passe) ; les deux à la fois échouent.
+        Une ouverture refusée alors qu'aucun mot de passe n'a été transmis
+        (``passwd`` absent ou vide, ni SSO, ni certificat, ni SNC) nomme cette
+        cause et son remède à la suite de l'erreur d'origine ; de même sans
+        utilisateur (``user``). Un ``client=`` vide n'est pas refusé par le
+        serveur, qui ouvre son mandant par défaut : un avertissement le nomme.
 
         Exemple :
         | `Open Rfc Connection`    alias=a4h    ashost=localhost    sysnr=00    client=001
         | ...    user=DEVELOPER    passwd=${RFC_PASSWORD}    lang=EN
         """
         pyrfc = self._require_pyrfc()
-        connection = pyrfc.Connection(
-            **{name: reveal_secret(value) for name, value in params.items()})
+        params = rfc_channel.normalize_connection_params(params)
+        revealed = {name: reveal_secret(value) for name, value in params.items()}
+        password = next((value for name, value in revealed.items()
+                         if str(name).lower() == rfc_channel.PASSWORD_PARAMETER), None)
+        try:
+            connection = pyrfc.Connection(**revealed)
+        except Exception as err:
+            hints = (rfc_channel.missing_user_hint(err, params),
+                     rfc_channel.missing_password_hint(err, params, bool(password)))
+            rfc_channel.add_connection_hint(err, "\n".join(hint for hint in hints if hint))
+            raise
         self._rfc_connections()[alias] = connection
+        if rfc_channel.empty_client_notice(params, ""):
+            read = getattr(connection, "get_connection_attributes", None)
+            opened: dict[str, Any] = read() if read else {}
+            logger.warn(rfc_channel.empty_client_notice(params, str(opened.get("client", ""))))
         self._record_rfc_partner(alias, connection)
         return alias
 
@@ -200,6 +230,17 @@ class RfcKeywords(_ApiCore):
         limite vérifiée AVANT tout appel réseau (au-delà, découper en clauses
         ``AND``).
 
+        Une valeur PLUS LONGUE que le champ qu'elle compare est REFUSÉE avant
+        l'appel, en nommant le champ et sa longueur : SAP ne répondrait pas
+        « aucune ligne », il s'arrêterait par ``SAPSQL_DATA_LOSS`` en laissant un
+        dump (754) ou refuserait la clause sans dire quel champ (758,
+        ``OPTION_NOT_VALID``). Mesuré le 2026-12-25 : texte, NUMC, RAW, date
+        écrite ``2016-11-18`` au lieu de ``20161118``, heure écrite ``12:00:00``.
+        Contrôlés : les comparaisons, ``IN`` et ``BETWEEN`` ; ``LIKE`` n'en a pas
+        besoin. Une clause d'une autre forme et un champ numérique décimal ou
+        entier sont transmis sans contrôle. Coût : une lecture de métadonnées
+        (environ 1,5 ms) par champ comparé et par connexion.
+
         Piège de diagnostic du canal, mesuré : un nom de champ inexistant sort
         en ``TABLE_WITHOUT_DATA``, un code qui accuse la TABLE d'être vide
         alors qu'elle est pleine et que le fautif est le champ. Vérifier
@@ -228,14 +269,18 @@ class RfcKeywords(_ApiCore):
         | ${lufthansa}=    `Read Rfc Table`    SCARR    CARRID,CARRNAME,CURRCODE    alias=a4h
         | ...    options=CARRID = 'LH'
         | Should Be Equal    ${lufthansa}[0][CURRCODE]    EUR
+        | Run Keyword And Expect Error    GLOB:*TSTC-TCODE (CHAR 20)*
+        | ...    `Read Rfc Table`    TSTC    TCODE    alias=a4h
+        | ...    options=TCODE = '/IWXBE/R_EVENT_MONITOR'
         | ${partners}=    `Read Rfc Table`    BUT000    PARTNER,PARTNER_GUID    alias=a4h
         | ...    rowcount=1    raw_as_hex=True
         | Length Should Be    ${partners}[0][PARTNER_GUID]    32
         """
+        clauses = rfc_tables.as_clause_list(options)
         params = rfc_tables.read_table_params(
-            table, rfc_tables.as_field_list(fields),
-            rfc_tables.as_clause_list(options),
+            table, rfc_tables.as_field_list(fields), clauses,
             delimiter=delimiter, rowcount=int(rowcount))
+        self._refuse_overlong_literals(table, clauses, alias)
         if raw_as_hex:
             params["USE_ET_DATA_4_RETURN"] = "X"
         result = self.call_rfc("RFC_READ_TABLE", alias=alias, **params)
@@ -394,7 +439,7 @@ class RfcKeywords(_ApiCore):
         | Should Be Equal    ${echo}[ECHOTEXT]    hello
         """
         connection = self._require_rfc_connection(alias, "Call Rfc")
-        gate_for(self, "SapApiLibrary", "Approve Next Api Write").check_rfc(function_name)
+        gate_for(self, "SapApiLibrary", "Approve Next Api Write").check_rfc(function_name, params)
         touch_log.record_rfc("SapApiLibrary", function_name, params)
         parameters = rfc_channel.plain_rfc_parameters(params)
         self._purge_shared_description(alias, connection, str(function_name))

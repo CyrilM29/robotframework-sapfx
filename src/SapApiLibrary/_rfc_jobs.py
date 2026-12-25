@@ -225,6 +225,8 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
         if jobcount:
             options.append("AND JOBCOUNT EQ %s" % rfc_tables.abap_quote(jobcount))
         params = rfc_tables.read_table_params("TBTCO", ["STATUS"], options)
+        # Avant d'attendre : un nom trop long laisserait un dump à CHAQUE sondage.
+        self._refuse_overlong_literals("TBTCO", options, alias)
         started = time.monotonic()
         state: dict[str, Any] = {
             "verdict": {"state": "missing", "detail": "aucune sonde encore"},

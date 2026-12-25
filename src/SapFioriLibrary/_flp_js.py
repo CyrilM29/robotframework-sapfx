@@ -19,7 +19,11 @@ Mesuré sur les deux launchpads ABAP du banc avant d'écrire une ligne :
 * le service ``LaunchPage`` rend, pour chaque tuile d'un groupe, son instance
   de chip, dont le paramètre ``tileConfiguration`` est une chaîne JSON portant
   ``service_url`` et ``navigation_target_url`` ; ``getTileTarget`` y rend une
-  chaîne VIDE sur l'adaptateur ABAP, d'où la lecture de la configuration.
+  chaîne VIDE sur l'adaptateur ABAP, d'où la lecture de la configuration ;
+* en mode Espaces et Pages (fiche scénario 172, lot L2, 2026-11-23, 1.120), une
+  tuile d'une page d'espace est un ``sap.ushell.ui.launchpad.VizInstanceCdm``
+  (aucun ``Tile`` rendu) dont la propriété ``targetURL`` porte l'intent : la
+  sonde retient les deux familles.
 
 Les parcours de registre suivent la même chaîne de repli que le bundle
 (module ``ElementRegistry`` en 2.x, ``Element.registry`` depuis 1.67, balayage
@@ -42,10 +46,10 @@ FLP_TILE_COUNTERS_PROBE_JS = (
     "const tiles = [], numeric = []; "
     "each(c => { if (!c || typeof c.getMetadata !== 'function' || !c.getDomRef || !c.getDomRef()) return; "
     "const n = c.getMetadata().getName(); "
-    "if (n === 'sap.ushell.ui.launchpad.Tile') tiles.push(c); "
+    "if (n === 'sap.ushell.ui.launchpad.Tile' || n.indexOf('sap.ushell.ui.launchpad.VizInstance') === 0) tiles.push(c); "
     "else if (n === 'sap.m.NumericContent') numeric.push(c); }); "
     "return tiles.map(t => { const dom = t.getDomRef(); "
-    "let target = ''; try { target = String((t.getTarget && t.getTarget()) || ''); } catch (e) {} "
+    "let target = ''; try { target = String((t.getTarget && t.getTarget()) || (t.getTargetURL && t.getTargetURL()) || ''); } catch (e) {} "
     "let href = ''; const a = dom.querySelector('a[href]'); if (a) href = String(a.getAttribute('href') || ''); "
     "const contents = numeric.filter(nc => dom.contains(nc.getDomRef())).map(nc => ({ "
     "value: String(nc.getValue ? (nc.getValue() == null ? '' : nc.getValue()) : ''), "

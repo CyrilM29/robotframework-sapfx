@@ -17,6 +17,7 @@ from robot.libraries.BuiltIn import BuiltIn
 from robot.utils import secs_to_timestr, timestr_to_secs
 
 from sapfx_common.polling import poll_until, retry_until
+from sapfx_common.secrets import Secret
 
 from .._ui5_js import (
     RESOLVE_ROLE_JS,
@@ -250,6 +251,18 @@ class FioriBase:
             from datetime import timedelta
             kwargs["timeout"] = timedelta(seconds=timestr_to_secs(timeout))
         self._browser().wait_for_elements_state(selector, state, **kwargs)
+
+    def _type_into(self, selector, text):
+        """Remplit le champ ``selector`` ; un ``Secret`` passe par ``Fill Secret``.
+
+        ``Fill Text`` de Browser écrit « Fills the text '...' » au niveau INFO :
+        déballer un secret avant de l'appeler le mettait en clair dans
+        ``output.xml``. ``Fill Secret`` ne journalise rien et masque la valeur
+        dans l'erreur de Playwright."""
+        if isinstance(text, Secret):
+            self._browser().fill_secret(selector, text)
+        else:
+            self._browser().fill_text(selector, text)
 
     def _browser(self):
         """Retourne l'instance active de la bibliothèque Browser, avec un message d'erreur

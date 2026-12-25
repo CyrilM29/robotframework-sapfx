@@ -240,8 +240,8 @@ class TlsPostureKeywords(RfcGatewayKeywords):
         délai dépassé et port sans TLS échouent chacun en le nommant.
 
         Exemple :
-        | ${served}=    `Get Served Tls Certificate`    localhost    50101
-        | ${cert}=    `Get Strust Own Certificate`    SSLS/DFAULT    alias=tls12
+        | ${served}=    `Get Served Tls Certificate`    localhost    50001
+        | ${cert}=    `Get Strust Own Certificate`    SSLS/DFAULT    alias=a4h
         | Should Be Equal    ${served}[der_sha256]    ${cert}[der_sha256]
         """
         number = int(str(port).strip())

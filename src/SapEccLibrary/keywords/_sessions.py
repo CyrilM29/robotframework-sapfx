@@ -41,7 +41,7 @@ from robot.api import logger
 from robot.api.types import Secret
 from robot.utils import timestr_to_secs
 
-from sapfx_common.com_safety import is_dead_server_error
+from sapfx_common.com_safety import is_dead_server_error, is_wrong_thread_error
 from sapfx_common.polling import poll_until
 from sapfx_common.secrets import reveal_secret
 
@@ -80,6 +80,9 @@ class SessionKeywords:
         (système sans entrée Logon préenregistrée : image Docker, serveur
         local) ou ``connection_name=`` (description d'une entrée SAP Logon).
 
+        Un ``alias`` dont la session vit encore est refusé ; un alias dont la
+        session n'existe plus (fermée, ou SAP Logon arrêté) est repris.
+
         ``user=`` (avec ``password=``, ``client=``, ``language=`` optionnels)
         déroule aussi l'écran de connexion SAP standard (champs ``RSYST-*``).
         ``password`` accepte le type ``Secret`` de Robot Framework 7.4 ;
@@ -88,7 +91,8 @@ class SessionKeywords:
         masquée partout, même en TRACE ; ce keyword ne la journalise jamais,
         y compris pour une chaîne ordinaire. Un login qui ne se
         termine pas (mauvais identifiants, popup multi-logon ``wnd[1]``, mot
-        de passe expiré) échoue en le nommant. Les dialogues d'INFORMATION qui
+        de passe expiré) échoue en le nommant, écran capturé, et la connexion
+        ouverte par ce keyword est refermée. Les dialogues d'INFORMATION qui
         suivent la connexion (`Dismiss Information Dialogs` : l'avis
         d'expiration de licence d'a4h, par exemple) sont refermés et leur
         texte journalisé ; tout autre dialogue reste ouvert. Pour une 2e
@@ -96,6 +100,7 @@ class SessionKeywords:
         re-login, donc aucun popup multi-logon.
 
         Exemple :
+        | `Open Sap Logon`
         | `Open Sap Session`    erp    connection_string=/H/vhcala4hci/S/3200
         | ...    user=DEVELOPER    password=${SAP_PASSWORD}    client=001
         | ${transaction}=    `Get Current Transaction`
@@ -103,10 +108,7 @@ class SessionKeywords:
         """
         alias = self._validate_session_alias(alias)
         registry = self._session_registry()
-        if self._slot_bound(registry.get(alias)):
-            raise ValueError(
-                "SAP session alias '%s' is already connected. Close it first "
-                "(Close Sap Session) or pick another alias." % alias)
+        self._require_free_alias(alias)
         if bool(connection_string) == bool(connection_name):
             raise ValueError(
                 "Provide exactly one of connection_string= (/H/host/S/32NN) or "
@@ -121,8 +123,9 @@ class SessionKeywords:
             if user is not None:
                 self._log_in_on_active_session(user, password, client, language)
         except Exception:
-            # rollback : jamais d'alias fantôme ni de bascule silencieuse.
-            registry.pop(alias, None)
+            # rollback : jamais d'alias fantôme, de bascule silencieuse, ni de
+            # fenêtre orpheline que plus aucun alias n'atteint.
+            self._close_unreachable_connection(registry.pop(alias, None))
             self._set_active_alias(previous)
             raise
         logger.info("SAP session '%s' opened and active." % alias)
@@ -148,10 +151,13 @@ class SessionKeywords:
         """
         alias = self._validate_session_alias(alias)
         registry = self._session_registry()
-        if self._slot_bound(registry.get(alias)):
-            raise ValueError(
-                "SAP session alias '%s' is already connected. Close it first "
-                "(Close Sap Session) or pick another alias." % alias)
+        active = registry.get(self._active_alias())
+        if self._slot_bound(active) and self._session_is_lost(active):
+            raise AssertionError(
+                "The active SAP session '%s' no longer exists, nothing to branch from: "
+                "reopen it first (Open Sap Session, after Open Sap Logon and Connect To "
+                "Session if SAP Logon was closed)." % self._active_alias())
+        self._require_free_alias(alias)
         connection = self.connection
         base_session = self.session
         if self._is_unbound(connection) or self._is_unbound(base_session):
@@ -255,9 +261,10 @@ class SessionKeywords:
                     entry["user"] = str(info.User)
                     entry["transaction"] = str(info.Transaction)
                 except Exception as exc:
-                    # Serveur disparu : la session n'est plus connectée. Toute
+                    # Serveur disparu : la session n'est plus connectée (relu : la
+                    # première panne après l'arrêt ne le dit pas encore). Toute
                     # autre panne (Info partiel, occupé) : best-effort.
-                    if is_dead_server_error(exc):
+                    if is_dead_server_error(exc) or self._session_is_lost(slot):
                         entry["connected"] = False
                         for key in ("system", "client", "user", "transaction"):
                             entry.pop(key, None)
@@ -350,6 +357,90 @@ class SessionKeywords:
     @classmethod
     def _slot_bound(cls, slot):
         return bool(slot) and not cls._is_unbound(slot.get("session"))
+
+    @staticmethod
+    def _session_server_is_gone(session):
+        """Vrai si la lecture de ``session`` prouve que son SAP Logon a disparu.
+        Lue DEUX fois : mesuré le 2026-12-23 sur a4h, le premier appel après
+        l'arrêt peut rendre « échec de l'appel de procédure distante », qui ne
+        le prouve pas, et le suivant « serveur RPC non disponible »."""
+        for _ in range(2):
+            try:
+                str(session.Id)
+            except Exception as exc:    # noqa: BLE001 (occupée, autre thread : pas une preuve)
+                if is_dead_server_error(exc):
+                    return True
+            else:
+                return False
+        return False
+
+    def _close_unreachable_connection(self, slot):
+        """Ferme la connexion de ``slot``, déjà hors du registre : laissée ouverte,
+        elle restait dans SAP Logon et faisait rougir la suite suivante."""
+        connection = (slot or {}).get("connection")
+        if self._is_unbound(connection):
+            return
+        try:
+            connection.CloseConnection()
+        except Exception as exc:    # noqa: BLE001 (l'échec d'origine prime)
+            logger.warn("Could not close the connection of the failed session: %s" % exc)
+
+    def _session_is_lost(self, slot, lost_without_engine=False):
+        """Vrai si la session de ``slot`` n'existe plus, PREUVE à l'appui : son
+        SAP Logon a disparu, ou le moteur de scripting ne trouve plus son id
+        (fermée par ``/nex``, ou lue depuis un autre thread, deux pannes de la
+        même forme). Une session occupée ou illisible n'est pas perdue.
+        ``lost_without_engine`` : notre Logon vient d'être arrêté et plus aucun
+        moteur ne répond, rien ne peut donc vivre encore."""
+        session, session_id = slot["session"], slot.get("session_id")
+        if self._session_server_is_gone(session):
+            return True
+        try:
+            str(session.Id)
+            return False
+        except Exception as exc:    # noqa: BLE001 (jugée ci-dessous)
+            if not is_wrong_thread_error(exc) or not session_id:
+                return False
+        try:
+            engine = self._acquire_scripting_engine()
+        except Exception:    # noqa: BLE001 (aucun moteur ne répond)
+            return lost_without_engine
+        try:
+            return engine.FindById(session_id, False) is None
+        except Exception as exc:    # noqa: BLE001
+            return is_dead_server_error(exc)
+
+    def _require_free_alias(self, alias):
+        """Échoue si ``alias`` porte une session ; un alias dont la session
+        n'existe plus est libre (il restait pris jusqu'à `Close Sap Logon`)."""
+        registry = self._session_registry()
+        slot = registry.get(alias)
+        if not self._slot_bound(slot):
+            return
+        if not self._session_is_lost(slot):
+            raise ValueError(
+                "SAP session alias '%s' is already connected. Close it first "
+                "(Close Sap Session) or pick another alias." % alias)
+        del registry[alias]
+        logger.info("SAP session alias '%s' was dead (its session no longer exists): reused." % alias)
+
+    def _forget_dead_sap_sessions(self, own_logon_stopped=False):
+        """Retire du registre les alias dont la session n'existe plus, et eux
+        seulement : une session vivante, occupée ou illisible est gardée.
+        ``own_logon_stopped`` : notre Logon vient d'être arrêté. Si l'alias
+        actif en faisait partie, une session encore liée prend sa place, sinon
+        ``default``. Rend les alias retirés."""
+        registry = self._session_registry()
+        dead = [alias for alias in sorted(registry) if self._slot_bound(registry[alias])
+                and self._session_is_lost(registry[alias], own_logon_stopped)]
+        for alias in dead:
+            del registry[alias]
+        if dead:
+            logger.info("SAP sessions that no longer exist, forgotten: %s." % ", ".join(dead))
+        if self._active_alias() in dead:
+            remaining = sorted(a for a in registry if self._slot_bound(registry[a]))
+            self._set_active_alias(remaining[0] if remaining else self._DEFAULT_ALIAS)
+        return dead
 
     def _log_in_on_active_session(self, user, password, client, language):
         """Déroule l'écran de login SAP standard (champs ``RSYST-*``) sur la

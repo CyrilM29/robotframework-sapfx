@@ -66,6 +66,10 @@ class ConnectionKeywords:
         def _explicit_pause(self, *args: Any, **kwargs: Any) -> Any: ...
         def set_explicit_wait(self, *args: Any, **kwargs: Any) -> Any: ...
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
+        _DEFAULT_ALIAS: str
+        def _session_registry(self) -> dict: ...
+        def _set_active_alias(self, alias: str) -> None: ...
+        def _forget_dead_sap_sessions(self, own_logon_stopped: bool = False) -> list: ...
 
     def connect_to_session(self, explicit_wait: int = 0):
         """Se connecte au moteur de scripting du SAP Logon Pad en cours
@@ -272,6 +276,14 @@ class ConnectionKeywords:
         | `Element Should Be Present`    wnd[0]/usr/txtRSYST-BNAME
         """
         exe = self._resolve_saplogon_path(path)
+        own = getattr(self, "_saplogon_proc", None)
+        if own is not None and own.poll() is None:
+            # SAP Logon n'a qu'une instance : un second lancement passe la main
+            # à la première et sort aussitôt. Garder SA poignée ferait perdre
+            # celle du Logon vivant, que `Close Sap Logon` n'arrêterait plus.
+            logger.info("SAP Logon Pad already started by this library (pid %s)." % own.pid)
+            self._wait_for_scripting_engine(timeout)
+            return
         logger.info("Launching SAP Logon Pad: %s" % exe)
         # Processus enfant ordinaire (Windows ne le tue pas avec le parent) ;
         # close_fds évite seulement d'hériter nos descripteurs. `Close Sap
@@ -283,6 +295,10 @@ class ConnectionKeywords:
         """Arrête le SAP Logon Pad démarré par `Open Sap Logon`.
 
         Ne fait rien si cette bibliothèque ne l'a pas démarré (ex. il était déjà ouvert).
+        Les sessions mortes avec lui sont oubliées : leurs alias redeviennent libres
+        pour `Open Sap Session`. Si ce Logon avait déjà disparu, seules les sessions
+        qui ne répondent plus le sont : une session ouverte dans un autre SAP Logon
+        reste utilisable.
 
         Exemple :
         | `Close Sap Logon`
@@ -297,10 +313,19 @@ class ConnectionKeywords:
             except subprocess.TimeoutExpired:
                 logger.warn("SAP Logon Pad (pid %s) did not exit within 5s of terminate()."
                            % proc.pid)
+            # Ses sessions sont mortes avec lui : un alias resté « lié »
+            # redeviendrait l'actif à la prochaine fermeture d'un autre alias.
+            # Celle qui vit dans un Logon étranger, même occupée, est gardée.
+            self._forget_dead_sap_sessions(own_logon_stopped=True)
+        elif proc is not None:
+            # Déjà sorti : arrêté sans ce keyword (ses sessions sont mortes), ou
+            # sorti aussitôt en passant la main à un Logon étranger, qui
+            # porte alors des sessions VIVANTES. Seule leur réponse tranche.
+            self._forget_dead_sap_sessions()
         self._saplogon_proc = None
-        # Le moteur obtenu auprès de ce Logon est mort avec lui : le garder
-        # ferait réutiliser un proxy COM sans serveur à la prochaine ouverture.
-        if proc is not None:
+        # Un moteur mort avec ce Logon ferait réutiliser un proxy COM sans
+        # serveur à la prochaine ouverture ; celui d'un Logon étranger reste bon.
+        if proc is not None and not _engine_is_alive(self.sapapp):
             self.sapapp = -1
 
     def connect_to_session_with_retry(self, retries: int = 3, retry_interval="2s", explicit_wait: int = 0):
@@ -343,9 +368,11 @@ class ConnectionKeywords:
         le port étant ``32<n° instance>``, p.ex. ``3200`` pour l'instance ``00``).
 
         La session étant créée de façon asynchrone, on attend qu'elle apparaisse
-        (jusqu'à ``default_timeout``) avant de rendre la main.
+        (jusqu'à ``default_timeout``) avant de rendre la main. SAP Logon doit
+        déjà tourner : `Open Sap Logon` une fois, avant la première connexion.
 
         Exemple :
+        | `Open Sap Logon`
         | `Open Connection By String`    /H/vhcala4hci/S/3200
         | ${screen}=    `Get Current Screen`
         | Should Be Equal    ${screen}[program]    SAPMSYST

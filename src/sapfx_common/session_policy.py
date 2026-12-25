@@ -91,7 +91,10 @@ READ_HTTP_METHODS = frozenset({"GET", "HEAD"})
 #: les messages d'un journal d'application (fiche 54). ``SCWB_RFC_PING``
 #: teste une destination en appelant ``RFC_SYSTEM_INFO`` à travers elle,
 #: source lue sur 754 et 758, sans écrire (fiche 57). ``ENQUEUE_READ`` lit la
-#: table des verrous que SM12 affiche (fiche 169).
+#: table des verrous que SM12 affiche (fiche 169). ``BAPI_XBP_READ_SELSCREEN``,
+#: ``BAPI_XBP_GET_VARS_OF_PROG`` et ``BAPI_XBP_VARIANT_CONTENTS_255`` lisent
+#: l'écran de sélection d'un programme et ses variantes ;
+#: ``BAPI_MESSAGE_GETDETAIL`` rend le texte d'un message.
 READ_FUNCTIONS = frozenset({
     "RFC_READ_TABLE", "RFC_SYSTEM_INFO", "RFC_PING", "STFC_CONNECTION",
     "TH_GET_PARAMETER", "EM_GET_NUMBER_OF_ENTRIES", "DDIF_FIELDINFO_GET",
@@ -110,7 +113,9 @@ READ_FUNCTIONS = frozenset({
     "ESH_DB_OVERVIEW", "RFC_GET_FUNCTION_INTERFACE",
     "BAPI_EXCHANGERATE_GETDETAIL", "BAPI_EXCHANGERATE_GETFACTORS",
     "MSS_GET_SY_DATE_TIME", "BAPI_APPLICATIONLOG_GETDETAIL", "SCWB_RFC_PING",
-    "ENQUEUE_READ",
+    "ENQUEUE_READ", "BAPI_XBP_READ_SELSCREEN", "BAPI_XBP_GET_VARS_OF_PROG",
+    "BAPI_XBP_VARIANT_CONTENTS_255", "BAPI_MESSAGE_GETDETAIL",
+    "ITS_GENERATE_HTML_FROM_DYNPRO",
 })
 
 

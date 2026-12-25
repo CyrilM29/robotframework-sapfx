@@ -91,12 +91,13 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
 - Le journal des touches (`SAPFX_TOUCH_LOG`, inactif tant que la variable ne
   nomme pas un fichier) consigne ce qu'un run a touché : la transaction
   démarrée, le chemin HTTP sans sa requête (service et entity set OData, ou la
-  ressource elle-même quand ce n'est pas de l'OData), le module
-  fonction RFC et la table que `RFC_READ_TABLE` lit. Il **ne journalise jamais
-  une valeur** : ni requête, ni corps, ni paramètre RFC hors le nom de cette
-  table, ni hôte, ni identifiant. Il ne fait jamais échouer un geste : un
-  fichier impossible à écrire est signalé une fois en avertissement. C'est un
-  journal de couverture, distinct du journal d'audit, qui consigne les
+  ressource elle-même quand ce n'est pas de l'OData), le module fonction RFC,
+  la table que `RFC_READ_TABLE` lit et la transaction qu'un appel RFC joue
+  (`ABAP4_CALL_TRANSACTION`). Il **ne journalise jamais une valeur** : ni
+  requête, ni corps, ni paramètre RFC hors le nom de cette table ou ce code de
+  transaction, ni hôte, ni identifiant. Il ne fait jamais échouer un geste :
+  un fichier impossible à écrire est signalé une fois en avertissement. C'est
+  un journal de couverture, distinct du journal d'audit, qui consigne les
   décisions de gouvernance et laisse les lectures de côté.
 - Le mode accessibilité (réglage du poste) est requis pour lire les listes
   ABAP classiques, voir `Abap List Should Be Readable` (préflight
@@ -111,13 +112,17 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
   TRACE n'affiche que `<secret>`) et tous les keywords des trois
   bibliothèques qui acceptent un mot de passe le prennent (`Input Password`,
   `Open Sap Session`, `Open Api Session`, `Open Rfc Connection`,
-  `Log In Via Identity Provider`), en ne le déballant qu'à la frontière
-  COM/HTTP.
+  `Log In Via Identity Provider`, `Fill Ui5 Input`, `Fill Dom Input`,
+  `Fill Wc Input`, `Fill Sid Input`), en ne le déballant qu'à la frontière
+  COM/HTTP, ou en le passant à `Fill Secret` de la bibliothèque Browser côté
+  web.
 - Une chaîne ordinaire `-v SAP_PASSWORD:…` fonctionne toujours partout, mais
   sa valeur brute affleure dans les logs TRACE quand les keywords répètent
-  leurs arguments : la forme typée `Secret` est le réglage recommandé. Dans
-  les deux cas, garder les keywords type `Input Password` (qui ne
-  journalisent jamais la valeur) pour les champs mot de passe.
+  leurs arguments, et dès le niveau INFO quand l'un des quatre keywords
+  `Fill ... Input` ci-dessus la saisit (la bibliothèque Browser journalise
+  le texte qu'elle remplit) : la forme typée `Secret` est le réglage
+  recommandé. Dans les deux cas, garder les keywords type `Input Password`
+  (qui ne journalisent jamais la valeur) pour les champs mot de passe.
 - Préférer SNC/SSO quand le paysage le permet (plus de mot de passe en jeu).
 
 ## 4. Versant web (Fiori / bibliothèque Browser)
@@ -134,6 +139,10 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
   (CDP), que la CSP de la page ne bloque pas : aucun assouplissement CSP n'est
   requis sur le système testé (prouvé en live sur la page de connexion du
   launchpad ABAP, qui sert `default-src 'self'` : `fiori_csp_smoke.robot`).
+- **Journal propre à Browser** : le journal du processus Node de la bibliothèque
+  Browser (`playwright-log.txt`) écrit les valeurs en clair, identifiants passés
+  à `New Context` compris : importer la bibliothèque avec
+  `enable_playwright_debug=disabled`.
 
 ## 5. Versant agents IA / MCP
 
@@ -148,26 +157,29 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
 - Contenir l'injection de prompt : un agent agit avec les droits de
   l'utilisateur de test : le compte de test à moindre privilège du §1 est
   aussi votre limiteur de rayon d'explosion.
-- **Politique d'écriture (depuis le 2026-10-08) : un garde-fou
-  d'exploitation, pas un contrôle de sécurité.** Un fichier de politique
-  désigné par la variable d'environnement `SAPFX_SESSION_POLICY` (JSON : mode,
-  transactions et modules fonction permis ou bloqués) est appliqué par les
-  trois bibliothèques AVANT le geste, donc un refus n'envoie rien à SAP :
-  `read_only` refuse toute écriture, `full` (le défaut) laisse passer les
-  écritures et les journalise. Une écriture est le geste d'enregistrement à
-  l'écran (touche virtuelle 11, bouton `tbar[0]/btn[11]`), une méthode HTTP
-  autre que `GET`/`HEAD`, ou un module RFC hors de la liste blanche de lecture
-  (un appel RFC synchrone valide en base à son retour, donc refuser le seul
-  commit ne protégerait rien). La politique lue dans l'environnement est
-  verrouillée, et son empreinte SHA-256 accompagne chaque entrée du journal
-  d'audit (fichier JSONL cumulatif avec `SAPFX_AUDIT_LOG`, décisions et cibles
-  nommées seulement, jamais une valeur). Qui tient le poste peut le
-  contourner, et un bouton qui valide sans le geste d'enregistrement n'est pas
-  reconnu : la barrière reste l'autorisation SAP de l'utilisateur de test, que
-  ce garde-fou complète sans jamais la remplacer. Poser une politique depuis
-  une suite, approuver une écriture (par un agent ou par une personne, ce que
-  le mode `explore` exige) et lire la piste d'audit sont des keywords des
-  outils de l'atelier, pas de la bibliothèque libre.
+- **Politique d'écriture (depuis le 2026-10-08) : un garde-fou d'exploitation,
+  pas un contrôle de sécurité.** Un fichier de politique désigné par la
+  variable d'environnement `SAPFX_SESSION_POLICY` (JSON : mode, transactions
+  et modules fonction permis ou bloqués) est appliqué par `SapEccLibrary` et
+  `SapApiLibrary` AVANT le geste, donc un refus n'envoie rien à SAP
+  (`SapFioriLibrary` ne le lit pas : un clic dans le navigateur n'est pas
+  couvert) : `read_only` refuse toute écriture, `full` (le défaut) laisse
+  passer les écritures et les journalise. Une écriture est le geste
+  d'enregistrement à l'écran (touche virtuelle 11, bouton `tbar[0]/btn[11]`),
+  une méthode HTTP autre que `GET`/`HEAD`, ou un module RFC hors de la liste
+  blanche de lecture (un appel RFC synchrone valide en base à son retour, donc
+  refuser le seul commit ne protégerait rien). La politique lue dans
+  l'environnement est verrouillée, et son empreinte SHA-256 accompagne chaque
+  entrée du journal d'audit (fichier JSONL cumulatif avec `SAPFX_AUDIT_LOG`,
+  décisions et cibles nommées seulement, jamais une valeur). Qui tient le
+  poste peut le contourner, et un bouton qui valide sans le geste
+  d'enregistrement n'est pas reconnu : la barrière reste l'autorisation SAP de
+  l'utilisateur de test, que ce garde-fou complète sans jamais la remplacer.
+  Les listes de transactions valent aussi pour une transaction jouée par RFC
+  (`Call Rfc` sur `ABAP4_CALL_TRANSACTION`). Poser une politique depuis une
+  suite, approuver une écriture (par un agent ou par une personne, ce que le
+  mode `explore` exige) et lire la piste d'audit sont des keywords des outils
+  de l'atelier, pas de la bibliothèque libre.
 
 ## 6. Chaîne d'approvisionnement
 
@@ -192,8 +204,9 @@ Suite Setup    Preflight
 
 *** Keywords ***
 Preflight
-    Open Sap Logon    ${SAP_CONNECTION}
-    Connect To Session
+    Open Sap Logon
+    Connect To Session With Retry
+    Open Connection    ${SAP_CONNECTION}
     Scripting Should Be Fully Enabled
     Client Security Should Be Hardened
 ```
@@ -203,7 +216,7 @@ Les deux préflights sont en lecture seule, indépendants de la locale, et
 
 ## Marques
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP et les autres produits et services SAP cités sont des marques
 commerciales ou des marques déposées de SAP SE ou de ses sociétés affiliées en
 Allemagne et dans d'autres pays. SAPFX est un projet open source indépendant,

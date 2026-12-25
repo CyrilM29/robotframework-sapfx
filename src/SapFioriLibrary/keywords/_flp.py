@@ -18,7 +18,6 @@ from robot.utils import timestr_to_secs
 
 from sapfx_common.auth_flows import resolve_preset
 from sapfx_common.polling import poll_until
-from sapfx_common.secrets import reveal_secret
 from sapfx_common.vocabulary import lookup_as_dict
 
 from .._ui5_js import (
@@ -182,7 +181,7 @@ class FlpKeywords(FioriBase):
         bloque (formulaire jamais apparu / mot de passe jamais proposé /
         formulaire toujours là après soumission = identifiants refusés ?).
 
-        La valeur du mot de passe n'est pas journalisée par ce keyword ;
+        Le mot de passe n'est journalisé ni par ce keyword ni par Browser.
         ``password`` accepte aussi le type ``Secret`` de Robot Framework 7.4
         (``-v "IDP_PASSWORD: Secret:<motdepasse>"`` en ligne de commande) :
         la valeur est alors masquée partout, même en TRACE. À appeler après
@@ -198,6 +197,7 @@ class FlpKeywords(FioriBase):
         idp = resolve_preset(preset, username_selector, password_selector,
                              submit_selector)
         browser = self._browser()
+        secret = password if isinstance(password, Secret) else Secret(str(password))
         budget = timestr_to_secs(timeout if timeout is not None else self.ui5_timeout)
 
         def _count(selector):
@@ -219,7 +219,7 @@ class FlpKeywords(FioriBase):
                 "vers l'IDP." % (idp.username_selector, idp.name))
         browser.fill_text(idp.username_selector, username)
         if _count(idp.password_selector):
-            browser.fill_text(idp.password_selector, reveal_secret(password))
+            browser.fill_secret(idp.password_selector, secret)
             browser.click(idp.submit_selector)
         else:
             # déroulé en deux étapes : utilisateur → « Suivant » → mot de passe
@@ -231,7 +231,7 @@ class FlpKeywords(FioriBase):
                     "l'étape utilisateur (preset %s) : utilisateur inconnu de "
                     "l'IDP, ou sélecteur à surcharger."
                     % (idp.password_selector, idp.name))
-            browser.fill_text(idp.password_selector, reveal_secret(password))
+            browser.fill_secret(idp.password_selector, secret)
             browser.click(idp.submit_selector)
         if not poll_until(lambda: _count(idp.username_selector) == 0,
                           budget, step=self.poll_interval):

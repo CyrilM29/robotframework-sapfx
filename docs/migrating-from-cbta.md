@@ -23,6 +23,10 @@ migration path.
 | Evidence (screenshots, logs) | Robot `log.html`/`report.html`, inline screenshots, visual baselines |
 | Coverage hints (TBOM) | suite/test tags + the spec layer (`specs/`: each generated suite carries its plan's hash, enforced by `check_spec_sync.py`) |
 
+The recorders, the `sap-*` agents, locator repair, visual baselines and the spec
+guard are workshop tools, not part of the open library, which covers the
+keywords, the waits and the assertions.
+
 ## Migration path
 
 1. **Inventory** the CBTA scripts that still deliver value (many estates
@@ -46,12 +50,12 @@ Test *management* (plans, approvals, requirement traceability) lived in
 Solution Manager itself: that role moves to SAP Cloud ALM or your ALM of
 choice, and Robot Framework results (`output.xml`) integrate with most of them.
 CBTA licenses bundled with Enterprise Support also cover Tricentis tooling;
-this project is the open-source, code-first, agent-ready alternative; the
-two can coexist during the transition.
+this project is the open-source, code-first alternative for the test code
+itself; the two can coexist during the transition.
 
 ## Trademarks
 
-SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP HANA, SAP NetWeaver, SAP
+SAP, SAP ECC, SAP S/4HANA, SAP Fiori, SAP BTP, SAP Business AI Platform, SAP HANA, SAP NetWeaver, SAP
 GUI, SAPUI5, ABAP and the other SAP products and services mentioned are
 trademarks or registered trademarks of SAP SE or its affiliates in Germany and
 in other countries. SAPFX is an independent open-source project, not affiliated

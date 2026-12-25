@@ -212,6 +212,134 @@ def rfc_message_identity(error: BaseException) -> dict[str, str]:
     return parts
 
 
+# Les causes d'un refus de connexion que le runtime NW RFC écrit dans le bloc
+# NI de son message, mesurées en direct le 2026-12-20 (Windows, SDK du poste) :
+# « WSAECONNREFUSED: Connection refused » sur un port où rien n'écoute,
+# « WSAETIMEDOUT: Connection timed out » sur une adresse qui ne répond pas
+# (26 s), « NiHLGetNodeAddr: hostname cached as unknown » sur un hôte
+# inconnu. Sous Linux le bloc NI dit ECONNREFUSED et ETIMEDOUT (non mesuré).
+_CONNECTION_CAUSES = (
+    (("ECONNREFUSED",),
+     "Cause : cible injoignable, rien n'écoute à l'adresse de sa passerelle (connexion refusée). "
+     "Remède : l'instance SAP ou son conteneur est-il démarré, et le port 33<sysnr> est-il le bon ?"),
+    (("ETIMEDOUT",),
+     "Cause : la cible ne répond pas (délai dépassé). Remède : l'hôte est-il joignable depuis ce "
+     "poste (réseau, pare-feu, VPN) ?"),
+    (("NiHLGetNodeAddr",),
+     "Cause : nom d'hôte inconnu. Remède : vérifier ashost et la résolution du nom (DNS, fichier hosts)."),
+)
+
+
+def connection_failure_hint(error: BaseException) -> str:
+    """La cause et le remède d'un refus de CONNEXION RFC (code
+    ``RFC_COMMUNICATION_FAILURE``) lus dans le message du runtime, ou la chaîne
+    vide : un autre refus (logon, autorisation) n'en reçoit jamais, et une
+    cause non reconnue non plus, plutôt qu'un diagnostic inventé."""
+    if rfc_error_code(error) != "RFC_COMMUNICATION_FAILURE":
+        return ""
+    text = str(getattr(error, "message", None) or error)
+    for markers, hint in _CONNECTION_CAUSES:
+        if any(marker in text for marker in markers):
+            return hint
+    return ""
+
+
+#: Le nom du mot de passe que `pyrfc` transmet au runtime NW RFC.
+PASSWORD_PARAMETER = "passwd"
+
+#: Le nom que portent les autres canaux de la bibliothèque (`Open Api Session`,
+#: `Open Sap Session`) : écrit tel quel, le runtime l'ignore en silence et la
+#: connexion part SANS mot de passe (mesuré sur la 758 le 2026-12-22).
+PASSWORD_ALIASES = ("password",)
+
+#: Les paramètres qui authentifient sans mot de passe (SSO, certificat, SNC).
+_PASSWORDLESS_CREDENTIALS = ("mysapsso2", "x509cert", "snc_partnername", "snc_myname")
+
+
+def normalize_connection_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Les paramètres de connexion tels que `pyrfc` les attend : un mot de
+    passe nommé ``password`` (quelle que soit la casse) est transmis comme
+    ``passwd``. Le donner sous les DEUX noms est refusé, plutôt que de choisir
+    en silence. Les autres paramètres passent tels quels."""
+    normalized: dict[str, Any] = {}
+    aliases: list[str] = []
+    for name, value in params.items():
+        if str(name).lower() in PASSWORD_ALIASES:
+            aliases.append(str(name))
+            continue
+        normalized[name] = value
+    if not aliases:
+        return normalized
+    given = [name for name in normalized if str(name).lower() == PASSWORD_PARAMETER]
+    if given or len(aliases) > 1:
+        raise ValueError(
+            "Mot de passe RFC donné deux fois (%s) : ne passer que %s=."
+            % (", ".join(sorted(given + aliases)), PASSWORD_PARAMETER))
+    normalized[PASSWORD_PARAMETER] = params[aliases[0]]
+    return normalized
+
+
+def missing_password_hint(error: BaseException, params: Mapping[str, Any],
+                          password_given: bool) -> str:
+    """La cause et le remède d'une ouverture RFC refusée SANS mot de passe
+    transmis (``passwd`` absent ou vide, aucun SSO, certificat ni SNC), ou la
+    chaîne vide. Un refus de communication n'en reçoit jamais : la cible n'a
+    pas encore vu les identifiants."""
+    if password_given or rfc_error_code(error) == "RFC_COMMUNICATION_FAILURE":
+        return ""
+    names = {str(name).lower() for name in params}
+    if names & set(_PASSWORDLESS_CREDENTIALS):
+        return ""
+    return ("Cause probable : aucun mot de passe transmis (%s= absent ou vide), le serveur "
+            "refuse l'ouverture. Remède : passer %s=${...} (variable Secret), ou vérifier "
+            "que la variable qui le porte n'est pas vide." % (PASSWORD_PARAMETER, PASSWORD_PARAMETER))
+
+
+def missing_user_hint(error: BaseException, params: Mapping[str, Any]) -> str:
+    """La cause et le remède d'une ouverture RFC refusée SANS utilisateur transmis
+    (``user`` absent ou vide, aucun SSO, certificat ni SNC), ou la chaîne vide. Le
+    serveur répond alors « error during logon », sans clé ni identité de message
+    (mesuré sur a4h le 2026-12-24)."""
+    given = {str(name).lower(): value for name, value in params.items()}
+    if str(given.get("user") or "").strip() or rfc_error_code(error) == "RFC_COMMUNICATION_FAILURE":
+        return ""
+    if set(given) & set(_PASSWORDLESS_CREDENTIALS):
+        return ""
+    return ("Cause probable : aucun utilisateur transmis (user= absent ou vide), le serveur refuse "
+            "l'ouverture. Remède : passer user=<utilisateur>, ou vérifier que la variable qui le "
+            "porte n'est pas vide.")
+
+
+def empty_client_notice(params: Mapping[str, Any], opened_client: str) -> str:
+    """L'avertissement d'une connexion ouverte avec ``client=`` VIDE, ou la chaîne vide :
+    le serveur ne refuse pas, il ouvre son mandant par défaut (mesuré sur a4h le
+    2026-12-24), donc une variable oubliée viserait un autre mandant sans le dire."""
+    given = {str(name).lower(): value for name, value in params.items()}
+    if "client" not in given or str(given["client"] or "").strip():
+        return ""
+    return ("client= est vide : le serveur a ouvert son mandant par défaut (%s). Passer client=<mandant>, "
+            "ou vérifier que la variable qui le porte n'est pas vide." % (opened_client or "non lu"))
+
+
+def add_connection_hint(error: BaseException, extra_hint: str = "") -> bool:
+    """Ajoute à ``error.message`` (exception `pyrfc`) la cause et le remède de
+    `connection_failure_hint`, ou ``extra_hint`` quand il n'y en a pas, une
+    fois, et rend vrai si elle a été enrichie.
+    L'exception garde sa classe, son code et sa clé : l'appelant la relève
+    telle quelle, un ``Run Keyword And Expect Error`` qui en attendait le texte
+    d'origine la reconnaît toujours."""
+    hint = connection_failure_hint(error) or extra_hint
+    message = getattr(error, "message", None)
+    if not hint or not isinstance(message, str) or hint in message:
+        return False
+    try:
+        # setattr : BaseException ne déclare pas ``message`` (attribut de pyrfc).
+        setattr(error, "message", "%s\n%s" % (message, hint))  # noqa: B010
+    except AttributeError:
+        return False
+    return True
+
+
 def describe_rfc_error(error: BaseException) -> dict[str, Any]:
     """Fiche JSON-safe d'un refus RFC : classe pyrfc, code technique, code
     numérique, **identifiant de message** (`rfc_message_identity`) et message.

@@ -189,6 +189,10 @@ class _ApiSession:
                  extra_headers: Optional[dict] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.sap_client = sap_client
+        # Le compte de l'authentification de base (jamais son mot de passe) :
+        # une sonde de refus de connexion ne le vise pas, ses échecs
+        # compteraient sur lui (le compteur est commun à RFC et HTTP).
+        self.user = user
         self.timeout = timeout
         self.headers: dict[str, str] = {"Accept": "application/json"}
         if user is not None:

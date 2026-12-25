@@ -39,6 +39,33 @@ from ._http import (
 )
 
 
+def _timeout_failure(method: str, shown: str, alias: str, timeout: float,
+                     elapsed: float) -> AssertionError:
+    """Le délai d'une requête dépassé, nommé : méthode, URL montrée, session,
+    délai appliqué et temps écoulé, puis le remède. Sans lui, ``urllib`` sort
+    un « TimeoutError: timed out » qui ne dit ni quelle requête ni quel délai
+    (2026-12-22, huit tests rouges sur abap2023 qu'il a fallu une sonde pour
+    attribuer au service de recherche)."""
+    return AssertionError(
+        "%s %s : aucune réponse dans le délai de la session '%s' (%.0f s ; "
+        "%.1f s écoulées). Un serveur lent, ou qui attend lui-même une "
+        "ressource : mesurer cette requête seule, puis élargir le délai par "
+        "le timeout= de Open Api Session (ou default_timeout à l'import)."
+        % (method.upper(), shown, alias, timeout, elapsed))
+
+
+# Le corps d'une erreur peut recopier la requête (un filtre SCIM, donc un nom) : sous
+# ``redact_query``, le message n'en reprend rien.
+_REDACTED_BODY = "<corps masqué : la requête porte une donnée personnelle>"
+
+
+def _redacted_url(url: str) -> str:
+    """L'URL sans sa requête, remplacée par une mention : ce qui s'affiche quand la
+    requête porte une donnée personnelle."""
+    base, separator, _ = url.partition("?")
+    return base + "?<requête masquée>" if separator else base
+
+
 class _ApiCore:
     """Socle des mixins : etat commun et plomberie HTTP. ``_api_sessions`` /
     ``_rfc_connections`` (partition par namespace rf-mcp) sont fournis par
@@ -168,7 +195,8 @@ class _ApiCore:
                  allowed_errors: tuple = (),
                  _retried_auth: bool = False,
                  _policy_checked: bool = False,
-                 full_error_body: bool = False) -> tuple[int, dict, bytes]:
+                 full_error_body: bool = False,
+                 redact_query: bool = False) -> tuple[int, dict, bytes]:
         """Requête HTTP d'une session : retourne (statut, en-têtes, corps).
         >= 400 → AssertionError auto-corrigible (statut, URL, extrait du
         corps), SAUF les statuts listés dans ``allowed_errors`` (retournés
@@ -195,8 +223,12 @@ class _ApiCore:
         request = urllib.request.Request(url, data=data, headers=merged,
                                          method=method.upper())
         telemetry = session.telemetry
+        # ``redact_query`` : la requête porte une donnée personnelle (le nom
+        # d'un utilisateur dans un filtre SCIM) ; ni la télémétrie ni un message
+        # d'erreur, qu'un journal de run garde, ne la portent alors.
+        shown = _redacted_url(url) if redact_query else url
         telemetry["requests"] += 1
-        telemetry["last_url"] = url
+        telemetry["last_url"] = shown
         # perf_counter et non monotonic : sous Windows et Python 3.12 ou plus
         # ancien, monotonic n'avance que par pas de 15,625 ms (mesuré le
         # 2026-10-25), et un appel court y durait zéro.
@@ -210,7 +242,8 @@ class _ApiCore:
                 session.access_token = None
                 return self._request(alias, method, path, query, headers, body,
                                      allowed_errors, _retried_auth=True,
-                                     full_error_body=full_error_body)
+                                     full_error_body=full_error_body,
+                                     redact_query=redact_query)
             raw = _decompress(err.headers, err.read())
             excerpt = raw[:_BODY_EXCERPT].decode("utf-8", errors="replace")
             if err.code in allowed_errors:
@@ -220,17 +253,34 @@ class _ApiCore:
             telemetry["last_error"] = "HTTP %d %s" % (err.code, err.reason)
             raise _RequestError(
                 "%s %s -> HTTP %d %s.\nDébut de la réponse : %s"
-                % (method.upper(), url, err.code, err.reason, excerpt),
+                % (method.upper(), shown, err.code, err.reason,
+                   _REDACTED_BODY if redact_query else excerpt),
                 err.code, dict(err.headers or {}))
         except urllib.error.URLError as err:
             telemetry["seconds"] += time.perf_counter() - started
             telemetry["errors"] += 1
             telemetry["last_error"] = str(err.reason)
+            if isinstance(err.reason, TimeoutError):
+                raise _timeout_failure(method, shown, alias, session.timeout,
+                                       time.perf_counter() - started) from err
             raise AssertionError(
                 "%s %s injoignable : %s (système démarré ? port ouvert ? "
-                "vérifier base_url/verify_tls)." % (method.upper(), url, err.reason))
+                "vérifier base_url/verify_tls)." % (method.upper(), shown, err.reason))
+        except TimeoutError as err:   # en-têtes de réponse non reçus à temps
+            telemetry["seconds"] += time.perf_counter() - started
+            telemetry["errors"] += 1
+            telemetry["last_error"] = "timeout"
+            raise _timeout_failure(method, shown, alias, session.timeout,
+                                   time.perf_counter() - started) from err
         with response:
-            payload = _decompress(response.headers, response.read())
+            try:
+                raw_body = response.read()
+            except TimeoutError as err:   # corps interrompu au-delà du délai
+                telemetry["errors"] += 1
+                telemetry["last_error"] = "timeout"
+                raise _timeout_failure(method, shown, alias, session.timeout,
+                                       time.perf_counter() - started) from err
+            payload = _decompress(response.headers, raw_body)
             telemetry["seconds"] += time.perf_counter() - started
             telemetry["last_status"] = response.status
             return (response.status, dict(response.headers), payload)

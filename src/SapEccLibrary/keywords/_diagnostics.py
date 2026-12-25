@@ -125,7 +125,8 @@ class DiagnosticsKeywords:
         est silencieux à la connexion et ne se manifeste que par des échecs
         étranges plus tard. ``allow_recording_disabled=True`` tolère le mode
         « événements coupés » (les tests purs marchent, seuls le record natif du
-        recorder et les spys événementiels sont inopérants).
+        recorder et les spys événementiels sont inopérants). Sans session ouverte,
+        ou si elle ne répond plus, rien n'est lisible : le keyword échoue aussi.
 
         Exemple :
         | `Scripting Should Be Fully Enabled`
@@ -156,6 +157,13 @@ class DiagnosticsKeywords:
             raise AssertionError(
                 "SAP GUI Scripting dégradé (%s) : %s"
                 % (status.get("system") or "système inconnu", " ; ".join(problems)))
+        if _read(getattr(self, "session", None), "Info") is None:
+            # Sans session, get_scripting_status rend None partout : aucun
+            # problème VU n'est pas aucun problème.
+            raise AssertionError(
+                "L'état du scripting n'a pas pu être lu : aucune session SAP GUI "
+                "n'est ouverte, ou elle ne répond plus. Ouvrir la session d'abord "
+                "(Open Connection ou Open Sap Session), puis appeler ce keyword.")
 
     def enable_test_tool_mode(self, enabled: bool = True):
         """Active le mode outil de test de la session (``session.TestToolMode``).

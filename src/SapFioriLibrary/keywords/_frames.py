@@ -58,7 +58,7 @@ class FrameKeywords:
         Exemple :
         | ${frame}=    `Get Ui5 App Frame`
         | `Set Ui5 Frame`    ${frame}
-        | `Ui5 Control Should Be Visible`    controlType=sap.m.Table
+        | `Ui5 Control Should Be Visible`    controlType=sap.m.Button    properties={'text': 'Dialog'}
         | `Set Ui5 Frame`    ${EMPTY}
         """
         self._ui5_frame = str(frame_selector).strip() if frame_selector else None
@@ -73,11 +73,8 @@ class FrameKeywords:
         ``niveau1 >>> niveau2`` de Browser. Dépiler avec `Pop Ui5 Frame`.
 
         Exemple :
-        | `Push Ui5 Frame`    iframe[id="level1"]
-        | `Sid Should Be Visible`    wnd[0]/tbar[1]/btn[8]
-        | `Push Ui5 Frame`    iframe[id="level2"]
-        | `Dom Element Should Be Visible`    role=button    text=Deep action
-        | `Pop Ui5 Frame`
+        | `Push Ui5 Frame`    iframe[id="sampleFrame"]
+        | `Ui5 Control Should Be Visible`    controlType=sap.m.Button    properties={'text': 'Dialog'}
         | `Pop Ui5 Frame`
         """
         selector = str(frame_selector).strip() if frame_selector else ""
@@ -139,7 +136,7 @@ class FrameKeywords:
 
         Exemple :
         | `Push Ui5 App Frame`
-        | `Ui5 Control Should Be Visible`    controlType=sap.m.Table
+        | `Ui5 Control Should Be Visible`    controlType=sap.m.Button    properties={'text': 'Dialog'}
         | `Pop Ui5 Frame`
         """
         selector = self.get_ui5_app_frame()

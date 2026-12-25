@@ -101,7 +101,9 @@ class FlpTileKeywords:
         La tuile se désigne par son intent (``SemanticObject-action``), jamais
         par son titre (traduit) ni par son identifiant (généré, ``__tile7``).
         L'intent se lit dans la propriété ``target`` de la tuile (SAPUI5 1.71)
-        ou, quand elle est vide (1.120), dans l'ancre HTML de la tuile ;
+        ou, quand elle est vide (1.120), dans l'ancre HTML de la tuile ; sur une
+        page d'espace (mode Espaces et Pages, mesuré en 1.120), la tuile est un
+        ``VizInstanceCdm`` dont la propriété ``targetURL`` porte l'intent ;
         ``intent_source`` dit laquelle a servi. Les PARAMÈTRES de l'intent
         comptent : ``X-y`` ne désigne pas la tuile ``X-y?p=1``, qui ouvre la
         même application sur un autre jeu de données ; ``ignore_parameters=True``

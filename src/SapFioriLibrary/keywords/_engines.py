@@ -15,7 +15,10 @@ Extrait de ``SapFioriLibrary.py`` (convention #13).
 
 from typing import TYPE_CHECKING, Any
 
-from sapfx_common.secrets import reveal_secret
+from robot.api import logger
+from robot.utils import timestr_to_secs
+
+from sapfx_common.polling import poll_until
 from sapfx_common.system_identity import webgui_identity
 from sapfx_common.webgui_selection import selection_criteria
 
@@ -36,7 +39,7 @@ from .._ui5_runtime import (
 )
 from sapfx_common.gui_element_id import GuiElementIdInput
 
-
+_MENU_BUTTON_SUFFIX = "-BtnChoiceMenu"      # le bouton rendu d'un menu de la barre WebGUI
 
 
 class EngineKeywords:
@@ -50,9 +53,12 @@ class EngineKeywords:
         def _act_with_retry(self, *args: Any, **kwargs: Any) -> Any: ...
         def _browser(self, *args: Any, **kwargs: Any) -> Any: ...
         def _evaluate(self, *args: Any, **kwargs: Any) -> Any: ...
+        poll_interval: float
+        ui5_timeout: Any
         def _pick_wc(self, *args: Any, **kwargs: Any) -> Any: ...
         def _resolve(self, *args: Any, **kwargs: Any) -> Any: ...
         def _scoped_selector(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _type_into(self, *args: Any, **kwargs: Any) -> Any: ...
         def _wait_visible(self, *args: Any, **kwargs: Any) -> Any: ...
 
     # -- moteur 'sid' SAP WebGUI (SAP GUI for HTML) ---------------------------
@@ -85,13 +91,14 @@ class EngineKeywords:
         self._browser().click(self.resolve_sid(sid))
 
     def fill_sid_input(self, sid: GuiElementIdInput, text):
-        """Remplit un champ de saisie SAP WebGUI (par SID) avec ``text``.
+        """Remplit un champ de saisie SAP WebGUI (par SID) avec ``text``, qui
+        accepte le type ``Secret`` : sa valeur n'est jamais journalisée.
 
         Exemple :
         | `Fill Sid Input`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
         """
         base = self.resolve_sid(sid)
-        self._browser().fill_text(base, text)
+        self._type_into(base, text)
 
     def sid_should_be_visible(self, sid: GuiElementIdInput):
         """Vérifie qu'un élément SAP WebGUI avec le SID donné est visible.
@@ -138,11 +145,11 @@ class EngineKeywords:
             else str(int(window))
         return int(self._evaluate(WEBGUI_COUNT_PROBE_JS, arg=arg) or 0)
 
-    def get_webgui_session_identity(self):
+    def get_webgui_session_identity(self, timeout=None):
         """L'identité du système derrière une session *WebGUI*.
 
         Le miroir WebGUI de `Get System Identity` (canal écran) et de
-        `Read System Identity` (canal RFC) : ``{system_id, client, user,
+        `Get Rfc Connection Attributes` (canal RFC) : ``{system_id, client, user,
         transaction, program, screen}``, lu dans la zone info système du
         bandeau. Lecture PURE, sans injection ni navigation.
 
@@ -153,19 +160,49 @@ class EngineKeywords:
         fonctionnelle sur l'autre système, et tout ce qu'on en extrait est
         lisible et faux.
 
+        Le bandeau se rend APRÈS les premiers éléments de l'écran : juste après
+        une connexion ou une navigation, donner ``timeout`` (``30s``). La
+        lecture attend alors l'identifiant système et ÉCHOUE s'il ne vient pas.
+        Sans ``timeout``, une seule lecture : un bandeau absent ou pas encore
+        rendu donne des clés vides, sans erreur ni moyen de distinguer les deux
+        cas (le journal le dit) ; une page illisible (navigation en cours, page
+        fermée) échoue.
+
         Les valeurs se reconnaissent à leur FORME et non au libellé qui les
-        précède, lequel est traduit (convention 3). Une clé non lue reste vide
-        plutôt que devinée ; zone info absente = toutes les clés vides, jamais
-        une erreur, parce que ce keyword sert aussi à CONSTATER qu'aucune
-        session n'est ouverte.
+        précède, lequel est traduit (convention 3) ; rien n'est deviné.
 
         Exemple :
-        | ${identity}=    `Get Webgui Session Identity`
+        | ${identity}=    `Get Webgui Session Identity`    timeout=30s
         | Should Be Equal    ${identity}[system_id]    A4H
         | Should Be Equal    ${identity}[client]    001
         """
-        brut = self._evaluate(WEBGUI_IDENTITY_PROBE_JS)
-        return webgui_identity(brut if isinstance(brut, dict) else {})
+        def read():
+            brut = self._evaluate(WEBGUI_IDENTITY_PROBE_JS)
+            return webgui_identity(brut if isinstance(brut, dict) else {})
+
+        if timeout is None:
+            identity = read()
+            if not identity["system_id"]:
+                logger.info("Aucun identifiant système dans le bandeau WebGUI : page sans session, "
+                            "ou bandeau pas encore rendu. Pour l'attendre : timeout=30s.")
+            return identity
+        last: dict = {"identity": {}, "error": None}
+
+        def rendered():
+            try:
+                last.update(identity=read(), error=None)
+            except Exception as exc:    # noqa: BLE001 (page qui navigue : on re-sonde)
+                last["error"] = exc
+                return False
+            return bool(last["identity"]["system_id"])
+
+        if not poll_until(rendered, timestr_to_secs(timeout), step=self.poll_interval):
+            raise AssertionError(
+                "Aucun identifiant système dans le bandeau WebGUI après %s (lu : %s ; "
+                "dernière erreur : %s). La connexion est-elle passée ? Si le WebGUI est "
+                "dans une iframe, Set Ui5 Frame d'abord."
+                % (timeout, last["identity"], last["error"]))
+        return last["identity"]
 
     def list_webgui_menus(self, window: int = 0):
         """Ids DOM *visibles* des menus de la barre de menus WebGUI de la
@@ -186,7 +223,7 @@ class EngineKeywords:
         return list(self._evaluate(WEBGUI_MENUS_PROBE_JS,
                                    arg=str(int(window))) or [])
 
-    def list_webgui_menu_items(self, menu_id):
+    def list_webgui_menu_items(self, menu_id, open_menu: bool = False):
         """Items *directs et visibles* d'un menu WebGUI ouvert : ``menu_id``
         est l'id rendu par `List Webgui Menus` (le suffixe ``-BtnChoiceMenu``
         est accepté et retiré). Un item direct n'a plus aucun ``/`` après le
@@ -194,13 +231,45 @@ class EngineKeywords:
         menu System (convention SAP, à la charge de l'appelant). Liste vide =
         menu pas (encore) ouvert.
 
+        ``open_menu=True`` ouvre le menu s'il est fermé, attend ses items (au
+        plus ``ui5_timeout``) et échoue s'ils ne viennent pas. Un menu déjà
+        ouvert n'est pas recliqué, ce qui le refermerait : ne pas le cliquer
+        soi-même juste avant. Le bandeau de la release 758 rassemble ces menus
+        sous un seul bouton « Menu », sans ces ids : `List Webgui Menus` y rend
+        une liste vide.
+
         Exemple :
         | ${menus}=    `List Webgui Menus`
-        | ${items}=    `List Webgui Menu Items`    ${menus}[-2]
+        | ${items}=    `List Webgui Menu Items`    ${menus}[-2]    open_menu=True
         | Should Not Be Empty    ${items}
         """
-        return list(self._evaluate(WEBGUI_MENU_ITEMS_PROBE_JS,
-                                   arg=str(menu_id)) or [])
+        def read():
+            return list(self._evaluate(WEBGUI_MENU_ITEMS_PROBE_JS, arg=str(menu_id)) or [])
+
+        items = read()
+        if items or not open_menu:
+            return items
+        button = str(menu_id)
+        if not button.endswith(_MENU_BUTTON_SUFFIX):
+            button += _MENU_BUTTON_SUFFIX
+        self.click_dom_element(id=button)
+        failure = ""
+
+        def rendered():
+            nonlocal failure
+            try:
+                return read()
+            except Exception as error:  # noqa: BLE001 - page en cours de rendu, dite à l'échec
+                failure = " Dernière erreur : %s" % error
+                return []
+
+        items = poll_until(rendered, timestr_to_secs(self.ui5_timeout), step=self.poll_interval)
+        if not items:
+            raise AssertionError(
+                "Le menu WebGUI %s, cliqué, n'a montré aucun item en %s. Est-ce bien un id "
+                "rendu par List Webgui Menus sur l'écran courant ? Un menu cliqué juste avant "
+                "l'appel a pu être refermé par ce clic.%s" % (menu_id, self.ui5_timeout, failure))
+        return items
 
     def get_webgui_selection_criteria(self):
         """Carte ``{CHAMP: SID}`` des critères de l'écran de sélection SE16
@@ -289,7 +358,7 @@ class EngineKeywords:
         et est rendu (rect non nul). Pendant WC de `Ui5 Control Should Be Visible`.
 
         Exemple :
-        | `Wc Control Should Be Visible`    tag=Input    name=Customer name
+        | `Wc Control Should Be Visible`    tag=Button    text=Button Text
         """
         selector = build_wc_selector(**selector_parts)
         paths = self._resolve(RESOLVE_WC_JS, selector_to_json(selector), "wc %s" % selector)
@@ -303,7 +372,7 @@ class EngineKeywords:
 
         Exemple :
         | ${buttons}=    `Get Wc Match Count`    tag=Button
-        | Should Be Equal As Integers    ${buttons}    4
+        | Should Be Equal As Integers    ${buttons}    1
         """
         selector = build_wc_selector(**selector_parts)
         paths = self._evaluate(RESOLVE_WC_JS, arg=selector_to_json(selector)) or []
@@ -329,22 +398,19 @@ class EngineKeywords:
         Le champ ``<input>`` réel vit dans le *shadow root* (ouvert) de l'hôte : le
         sélecteur descend dedans via le CSS de Playwright, qui perce les shadow
         roots ouverts. Re-résout puis ré-essaie en cas d'échec transitoire.
-        ``text`` accepte le type ``Secret``, déballé à la frontière.
+        ``text`` accepte le type ``Secret`` : sa valeur n'est jamais journalisée.
 
         Exemple :
         | `Fill Wc Input`    ElementRegistry    tag=ShellBarSearch
         | `Fill Wc Input`    ${EMPTY}    tag=ShellBarSearch
         """
-        text = reveal_secret(text)
-
         def _fill():
             selector = build_wc_selector(**selector_parts)
             paths = self._resolve(RESOLVE_WC_JS, selector_to_json(selector),
                                   "wc %s" % selector)
             path = self._pick_id(paths, int(index), "wc %s" % selector,
                                  noun="web component")
-            self._browser().fill_text(
-                self._scoped_selector("css=%s input, %s textarea" % (path, path)), text)
+            self._type_into(self._scoped_selector("css=%s input, %s textarea" % (path, path)), text)
         self._act_with_retry(_fill, "fill wc %s" % (selector_parts or "index %s" % index))
 
     def get_wc_text(self, index: int = 0, **selector_parts):
@@ -449,23 +515,22 @@ class EngineKeywords:
         saisissable, sinon descend vers son premier champ interne. Re-résout
         puis ré-essaie en cas d'échec transitoire.
 
-        ``text`` accepte le type ``Secret`` de Robot Framework 7.4, déballé
-        ICI à la frontière du navigateur : c'est par ce moteur que se remplit
-        le mot de passe d'une page de connexion ICF, qui n'est pas du UI5.
+        ``text`` accepte le type ``Secret`` de Robot Framework 7.4, dont la
+        valeur n'est jamais journalisée : c'est par ce moteur que se remplit
+        le mot de passe d'une page de connexion ICF, qui n'est pas du UI5. Une
+        chaîne ordinaire est journalisée en clair par Browser.
 
         Exemple :
         | `Fill Dom Input`    DEVELOPER    role=textbox    name=User
         | `Fill Dom Input`    ${SAP_PASSWORD}    role=textbox    name=Password
         """
-        text = reveal_secret(text)
-
         def _fill():
             selector = build_dom_selector(**selector_parts)
             paths = self._resolve(RESOLVE_DOM_JS, selector_to_json(selector),
                                   "dom %s" % selector)
             path = self._pick_id(paths, int(index), "dom %s" % selector,
                                  noun="DOM element")
-            self._browser().fill_text(
+            self._type_into(
                 self._scoped_selector(
                     "css=%s:is(input, textarea), %s input, %s textarea"
                     % (path, path, path)), text)
