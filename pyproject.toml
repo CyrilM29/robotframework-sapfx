@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robotframework-sapfx"
-version = "0.8.8"
+version = "0.8.9"
 description = "SAPFX - SAP test automation for Robot Framework: SAP GUI (ECC / S4 backend), Fiori/UI5, OData API."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -94,6 +94,7 @@ dev =["pytest>=7.0", "pytest-cov>=5.0", "ruff>=0.4", "pre-commit>=3.0", "mypy>=1
 Homepage = "https://github.com/CyrilM29/robotframework-sapfx"
 # Les pages Libdoc (une par bibliothèque) : PyPI l'affiche en barre latérale.
 Documentation = "https://cyrilm29.github.io/robotframework-sapfx/"
+"Project page" = "https://www.aicabra.com/sapfx-en.html"
 
 [tool.setuptools.packages.find]
 where = ["src"]

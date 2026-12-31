@@ -33,14 +33,22 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
 
     def get_idoc_partner_profiles(self, direction: Literal["outbound", "inbound"] = "outbound",
                                   alias: str = "default") -> list[dict[str, str]]:
-        """Lit les profils partenaire ``outbound`` (``EDP13``) ou ``inbound``
-        (``EDP21``) du mandant de la connexion, en clés parlantes
-        (``partner``, ``partner_type``, ``message_type``, puis ``idoc_type``,
-        ``port``, ``output_mode``, ``package_size`` côté sortant ou
-        ``process_code``, ``processing`` côté entrant), triés. C'est
-        l'INSTANTANÉ qui permet de prouver qu'une suite rend la configuration
-        qu'elle a trouvée : l'utilisateur de service n'y figure pas, il
-        dépend de qui a créé la ligne.
+        """Liste les profils partenaires d'IDoc du système, sortants ou entrants.
+
+        Un profil partenaire dit, pour un partenaire et un type de message, comment envoyer un IDoc
+        ou quoi faire de celui qu'on reçoit. La transaction WE20 les montre. Lire la liste avant et
+        après une suite prouve que la configuration est revenue à son état de départ.
+
+        Arguments :
+        - ``direction`` : ``outbound`` pour les profils d'envoi (par défaut), ``inbound`` pour ceux
+          de réception.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend une liste triée de dictionnaires, vide quand il n'y en a aucun dans le mandant de la
+        connexion. Tous portent ``partner``, ``partner_type``, ``message_type``,
+        ``partner_function``, ``message_code``, ``message_function`` et ``test``. S'y ajoutent :
+        - à l'envoi : ``idoc_type``, ``port``, ``output_mode`` et ``package_size`` ;
+        - à la réception : ``process_code`` et ``processing``.
 
         Exemple :
         | ${profiles}=    `Get Idoc Partner Profiles`    outbound    alias=a4h
@@ -66,18 +74,35 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
                                      output_mode: str = "2",
                                      package_size: Any = "1",
                                      alias: str = "default") -> dict[str, Any]:
-        """Garantit un profil SORTANT (``EDP13``) pour (partenaire, type de
-        message), de façon idempotente. Absent : créé (``EDI_AGREE_OUT_MESSTYPE
-        _INSERT`` puis commit), rend ``{"state": "created", "key": {...}}``.
-        Présent et identique sur le type d'IDoc, le port, le mode de sortie et
-        la taille de paquet : laissé, rend ``{"state": "present"}`` (la suite
-        ne le retire alors PAS). Présent mais différent : REFUSÉ en listant les
-        écarts champ par champ, jamais écrasé.
+        """Crée le profil qui autorise l'envoi d'un type de message à un partenaire, s'il n'existe pas
+        encore.
 
-        ``allowed_message_types`` est OBLIGATOIRE (liste blanche, une liste
-        vide refuse tout) et les profils livrés avec l'image (``RSRQST``,
-        ``RSINFO``, ``RSSEND``) sont refusés même listés. ``output_mode`` :
-        ``2`` transfert immédiat (défaut), ``1`` et ``4`` collecte.
+        Sans ce profil (transaction WE20), `Create Outbound Idoc` refuse de préparer un IDoc à
+        l'envoi. Le keyword modifie la configuration du système, et l'enregistre aussitôt.
+
+        Arguments :
+        - ``partner``, ``partner_type`` : le destinataire et son genre, ``LS`` (système logique) par
+          défaut.
+        - ``message_type`` : le type de message, ``TXTRAW`` par exemple.
+        - ``idoc_type`` : le type d'IDoc qui le transporte, ``TXTRAW01`` par exemple.
+        - ``port`` : le port de sortie, tel que la transaction WE21 le nomme.
+        - ``allowed_message_types`` : les types de message pour lesquels on accepte de créer un
+          profil, en liste ou séparés par des virgules. Une liste vide refuse tout.
+        - ``output_mode`` : quand SAP envoie les IDocs de ce profil : ``2``, par défaut, aussitôt ;
+          ``4``, en les rassemblant pour un envoi groupé. ``1`` et ``3`` font la même chose que
+          ``2`` et ``4``, et lancent en plus le programme externe attaché au port. Un IDoc de
+          `Create Outbound Idoc` attend la transaction WE14 dans tous les cas.
+        - ``package_size`` : combien d'IDocs par envoi, de 1 (par défaut) à 9999.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``state``, qui vaut ``created`` ou ``present`` (un profil identique
+        existait, rien n'est écrit), et ``key``, la clé du profil.
+
+        Échoue quand un profil différent existe déjà, en donnant les écarts : il n'est jamais
+        remplacé. Les types livrés ``RSRQST``, ``RSINFO`` et ``RSSEND`` sont toujours refusés.
+
+        Pour revenir en arrière, `Remove Idoc Outbound Profile`, seulement si ``state`` valait
+        ``created``.
 
         Exemple :
         | ${outbound}=    `Ensure Idoc Outbound Profile`    A4HCLNT001    TXTRAW    TXTRAW01    A000000001
@@ -92,8 +117,7 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
             attributes.get("user", ""), attributes.get("language", "E"))
         existing = self._read_profile(
             "EDI_AGREE_OUT_MESSTYPE_READ", "REC_EDK13", "REC_EDD13", key, alias)
-        label = {"partner": str(partner).strip(), "partner_type": str(partner_type).strip(),
-                 "message_type": wanted_type}
+        label = idoc_profiles.profile_label(partner, partner_type, wanted_type)
         if existing is None:
             self.call_rfc("EDI_AGREE_OUT_MESSTYPE_INSERT", alias=alias, REC_EDP13=record)
             self.commit_bapi_transaction(alias)
@@ -112,17 +136,33 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
                                     process_code: str, allowed_message_types: NameListInput,
                                     partner_type: str = "LS", processing: str = "1",
                                     alias: str = "default") -> dict[str, Any]:
-        """Garantit un profil ENTRANT (``EDP21``) pour (partenaire émetteur,
-        type de message) : sans lui, le sortant reste vert à 03 pendant que
-        l'entrant naît en 56 (mesuré sur A4H). Mêmes règles que
-        `Ensure Idoc Outbound Profile` : idempotent, liste blanche obligatoire, profils
-        livrés refusés, profil différent refusé champ par champ.
+        """Crée le profil qui dit quoi faire d'un type de message reçu d'un partenaire, s'il n'existe
+        pas encore.
 
-        ``process_code`` est celui du traitement entrant (``BAPI`` pour le
-        modèle de vol, qui poste vraiment ; ``TXT1`` pour un texte, envoyé à la
-        boîte de l'utilisateur). ``processing`` : ``1`` tout de suite (défaut),
-        ``3`` par programme d'arrière-plan : l'entrant reste alors à 64 (prêt à
-        être passé à l'application) tant qu'aucun programme ne le traite.
+        Sans ce profil (transaction WE20), l'IDoc arrive en erreur, au statut 56, alors que l'envoi
+        paraît réussi du côté de l'émetteur. Le keyword modifie la configuration du système, et
+        l'enregistre aussitôt.
+
+        Arguments :
+        - ``partner``, ``partner_type`` : l'émetteur et son genre, ``LS`` (système logique) par
+          défaut.
+        - ``message_type`` : le type de message, ``TXTRAW`` par exemple.
+        - ``process_code`` : le code du traitement à lancer à la réception : ``BAPI`` appelle une
+          BAPI, ``TXT1`` envoie le texte à la boîte de l'utilisateur.
+        - ``allowed_message_types`` : les types de message pour lesquels on accepte de créer un
+          profil, en liste ou séparés par des virgules. Une liste vide refuse tout.
+        - ``processing`` : ``1``, par défaut, traite l'IDoc dès son arrivée. ``3`` attend un
+          programme de fond : l'IDoc reste au statut 64 jusque-là.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``state``, qui vaut ``created`` ou ``present`` (un profil identique
+        existait, rien n'est écrit), et ``key``, la clé du profil.
+
+        Échoue quand un profil différent existe déjà, en donnant les écarts : il n'est jamais
+        remplacé. Les types livrés ``RSRQST``, ``RSINFO`` et ``RSSEND`` sont toujours refusés.
+
+        Pour revenir en arrière, `Remove Idoc Inbound Profile`, seulement si ``state`` valait
+        ``created``.
 
         Exemple :
         | ${inbound}=    `Ensure Idoc Inbound Profile`    A4HCLNT001    TXTRAW    TXT1
@@ -137,8 +177,7 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
             attributes.get("language", "E"))
         existing = self._read_profile(
             "EDI_AGREE_IN_MESSTYPE_READ", "REC_EDK21", "REC_EDD21", key, alias)
-        label = {"partner": str(partner).strip(), "partner_type": str(partner_type).strip(),
-                 "message_type": wanted_type}
+        label = idoc_profiles.profile_label(partner, partner_type, wanted_type)
         if existing is None:
             self.call_rfc("EDI_AGREE_IN_MESSTYPE_INSERT", alias=alias, REC_EDP21=record)
             self.commit_bapi_transaction(alias)
@@ -155,10 +194,27 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
                                      allowed_message_types: NameListInput,
                                      partner_type: str = "LS",
                                      alias: str = "default") -> dict[str, Any]:
-        """Retire un profil sortant PAR SA CLÉ, seulement pour un type de
-        message de la liste blanche et jamais pour un profil livré. Un profil
-        déjà absent rend ``{"removed": False}`` (le nettoyage est idempotent) ;
-        retiré, ``{"removed": True}``.
+        """Supprime un profil partenaire d'envoi d'IDoc.
+
+        À mettre dans le teardown, pour retirer ce que `Ensure Idoc Outbound Profile` a créé. Le
+        profil (transaction WE20) est retiré de la configuration du système, et la suppression est
+        enregistrée aussitôt.
+
+        Arguments :
+        - ``partner``, ``partner_type`` : le destinataire et son genre, ``LS`` (système logique) par
+          défaut.
+        - ``message_type`` : le type de message.
+        - ``allowed_message_types`` : les types de message qu'on accepte de retirer, en liste ou
+          séparés par des virgules. Une liste vide refuse tout.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``removed``, faux quand le profil n'existait déjà plus (sans échec),
+        et ``key``, la clé du profil.
+
+        Le keyword ne sait pas qui a créé le profil. Ne l'appeler que si ``state`` valait
+        ``created``, sinon il retire la configuration de quelqu'un d'autre. Pour le remettre,
+        rappeler `Ensure Idoc Outbound Profile` avec les mêmes valeurs. Les types livrés ``RSRQST``,
+        ``RSINFO`` et ``RSSEND`` sont toujours refusés.
 
         Exemple :
         | `Remove Idoc Outbound Profile`    A4HCLNT001    TXTRAW    allowed_message_types=TXTRAW    alias=a4h
@@ -173,8 +229,26 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
                                     allowed_message_types: NameListInput,
                                     partner_type: str = "LS",
                                     alias: str = "default") -> dict[str, Any]:
-        """Retire un profil entrant PAR SA CLÉ, mêmes garde-fous
-        que `Remove Idoc Outbound Profile`.
+        """Supprime un profil partenaire de réception d'IDoc.
+
+        À mettre dans le teardown, pour retirer ce que `Ensure Idoc Inbound Profile` a créé. Le
+        profil (transaction WE20) est retiré de la configuration du système, et la suppression est
+        enregistrée aussitôt. Les IDocs de ce type reçus ensuite arrivent en erreur.
+
+        Arguments :
+        - ``partner``, ``partner_type`` : l'émetteur et son genre, ``LS`` (système logique) par
+          défaut.
+        - ``message_type`` : le type de message.
+        - ``allowed_message_types`` : les types de message qu'on accepte de retirer, en liste ou
+          séparés par des virgules. Une liste vide refuse tout.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``removed``, faux quand le profil n'existait déjà plus (sans échec),
+        et ``key``, la clé du profil.
+
+        Le keyword ne sait pas qui a créé le profil. Ne l'appeler que si ``state`` valait
+        ``created``. Pour le remettre, rappeler `Ensure Idoc Inbound Profile` avec les mêmes
+        valeurs. Les types livrés ``RSRQST``, ``RSINFO`` et ``RSSEND`` sont toujours refusés.
 
         Exemple :
         | `Remove Idoc Inbound Profile`    A4HCLNT001    TXTRAW    allowed_message_types=TXTRAW    alias=a4h
@@ -200,8 +274,7 @@ class RfcIdocProfileKeywords(RfcReadKeywords):
     def _delete_profile(self, function: str, key_param: str, key: dict[str, str],
                         partner: str, partner_type: str, message_type: str,
                         alias: str) -> dict[str, Any]:
-        label = {"partner": str(partner).strip(), "partner_type": str(partner_type).strip(),
-                 "message_type": message_type}
+        label = idoc_profiles.profile_label(partner, partner_type, message_type)
         try:
             self.call_rfc(function, alias=alias, **{key_param: key})
         except Exception as err:

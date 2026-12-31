@@ -172,11 +172,12 @@ class PolicyGate:
 
     def check_save_gesture(self, vkey: Optional[int] = None,
                            element_id: Optional[str] = None,
-                           transaction: str = "") -> None:
+                           transaction: str = "", icon: str = "") -> None:
         """Le geste d'enregistrement de l'écran ; ``transaction`` (celle de
         l'écran, lue par l'appelant) préfixe la cible, ce qui permet de lier
-        une approbation à une transaction (``SE16 *``)."""
-        if session_policy.is_save_gesture(vkey=vkey, element_id=element_id):
+        une approbation à une transaction (``SE16 *``) ; ``icon`` est l'icône du
+        bouton pressé, ou de celui que la touche presse."""
+        if session_policy.is_save_gesture(vkey=vkey, element_id=element_id, icon=icon):
             gesture = element_id if element_id else "vkey %s" % vkey
             code = str(transaction or "").strip().upper()
             target = "%s %s" % (code, gesture) if code else str(gesture)

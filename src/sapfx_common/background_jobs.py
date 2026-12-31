@@ -39,6 +39,13 @@ JOB_RUN_FIELDS = ("JOBNAME", "JOBCOUNT", "STATUS", "SDLUNAME", "SDLDATE",
 #: Les cinq issues d'un constat ponctuel.
 JOB_STATES = ("done", "aborted", "pipeline", "unmapped", "missing")
 
+#: Ce qu'un constat lit de chaque run. Le mandant n'est pas dans la clé de
+#: ``TBTCO`` (``JOBNAME``, ``JOBCOUNT``) : le même nom vit dans plusieurs.
+JOB_STATUS_FIELDS = ("JOBCOUNT", "STATUS", "AUTHCKMAN")
+
+#: ``client=*`` : juger les runs de tous les mandants.
+ALL_CLIENTS = "*"
+
 #: Statuts qu'un job doit porter pour être supprimé par défaut : NON démarré.
 DELETABLE_BY_DEFAULT = ("P", "S")
 
@@ -72,6 +79,51 @@ def normalize_timestamp(value: Any, argument: str = "scheduled_after") -> str:
     return digits.ljust(14, "0")
 
 
+def job_name(value: Any) -> str:
+    """Le nom d'un job comme SAP l'écrit : en majuscules. Tapé autrement, il ne
+    désignerait aucun run, et un job bien présent passerait pour absent."""
+    return str(value or "").strip().upper()
+
+
+def judged_client(client: Any, connected: Any) -> str:
+    """Le mandant dont les runs comptent : celui demandé, sinon celui de la
+    connexion. Vide quand tous comptent (``*``, ou une connexion muette)."""
+    if client is None or not str(client).strip():
+        return str(connected or "").strip()
+    text = str(client).strip()
+    if text == ALL_CLIENTS:
+        return ""
+    if not text.isdigit() or len(text) > 3:
+        raise ValueError("client=%r : un mandant de trois chiffres est attendu (001), ou * pour "
+                         "tous." % (client,))
+    return text.zfill(3)
+
+
+def client_clauses(client: str) -> list[str]:
+    """La clause ``OPTIONS`` des runs d'un mandant ; un run sans mandant en est,
+    rien ne disant qu'il appartient à un autre."""
+    if not client:
+        return []
+    return ["AUTHCKMAN EQ '%s'" % client, "OR AUTHCKMAN EQ ' '"]
+
+
+def split_by_client(rows: Iterable[Mapping[str, Any]],
+                    client: str) -> tuple[list[Mapping[str, Any]], str]:
+    """Les runs du mandant ``client`` (tous s'il est vide), et une phrase sur ceux
+    des autres : un job absent ici mais présent ailleurs se dit."""
+    kept: list[Mapping[str, Any]] = []
+    others: dict[str, int] = {}
+    for row in rows:
+        owner = str(row.get("AUTHCKMAN", "")).strip()
+        if not client or owner in ("", client):
+            kept.append(row)
+        else:
+            others[owner] = others.get(owner, 0) + 1
+    elsewhere = " ".join("%d run(s) dans le mandant %s, non comptés (client=%s les juge)."
+                         % (count, owner, owner) for owner, count in sorted(others.items()))
+    return kept, elsewhere
+
+
 def describe_job_run(row: Mapping[str, Any]) -> dict[str, Any]:
     """Un run ``TBTCO`` en dict JSON-safe : ``jobname``, ``jobcount``,
     ``status``, ``status_label`` (``"?"`` hors carte), ``scheduled_by``,
@@ -98,25 +150,27 @@ def describe_job_run(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _run_line(run: Mapping[str, Any]) -> str:
-    return "%s/%s (statut %s, par %s, planifié %s)" % (
+    return "%s/%s (statut %s, par %s, mandant %s, planifié %s)" % (
         run["jobname"], run["jobcount"], run["status"] or "?",
-        run["scheduled_by"] or "?", run["scheduled_at"] or "?")
+        run["scheduled_by"] or "?", run["client"] or "?", run["scheduled_at"] or "?")
 
 
 def select_job_run(rows: Iterable[Mapping[str, Any]], jobname: str,
                    owner: Optional[str] = None,
-                   scheduled_after: Optional[str] = None) -> dict[str, Any]:
-    """Le run UNIQUE d'un nom de job, après filtres facultatifs : ``owner``
-    (l'utilisateur qui l'a planifié, ``SDLUNAME``) et ``scheduled_after``
-    (planifié à cet instant ou après, horodatage technique).
+                   scheduled_after: Optional[str] = None, client: str = "") -> dict[str, Any]:
+    """Le run UNIQUE d'un nom de job dans le mandant ``client`` (tous s'il est
+    vide), après filtres facultatifs : ``owner`` (l'utilisateur qui l'a planifié,
+    ``SDLUNAME``) et ``scheduled_after`` (planifié à cet instant ou après,
+    horodatage technique).
 
     Zéro run = ``AssertionError`` qui dit si des runs existaient AVANT
     filtrage (et lesquels) ; plusieurs runs = ``AssertionError`` qui les
     liste : le premier venu n'est jamais pris, parce qu'un nom réutilisé
     ferait lire le run d'une autre exécution, parfaitement plausible."""
-    runs = [describe_job_run(row) for row in rows]
+    kept, elsewhere = split_by_client(rows, client)
+    runs = [describe_job_run(row) for row in kept]
     candidates = list(runs)
-    applied = []
+    applied = ["dans le mandant %s" % client] if client else []
     if owner:
         wanted = str(owner).strip().upper()
         candidates = [run for run in candidates if run["scheduled_by"].upper() == wanted]
@@ -131,11 +185,11 @@ def select_job_run(rows: Iterable[Mapping[str, Any]], jobname: str,
     seen = "; ".join(_run_line(run) for run in runs[:10]) or "aucun"
     if not candidates:
         raise AssertionError(
-            "Aucun run du job %r%s. Runs portant ce nom : %s. Un job sauvé "
+            "Aucun run du job %r%s. Runs portant ce nom : %s.%s Un job sauvé "
             "par SM36 apparaît dans TBTCO dès la sauvegarde : un nom absent "
             "veut dire que la sauvegarde n'a pas eu lieu (dialogue resté "
             "ouvert, refus)." % (jobname, (" " + ", ".join(applied)) if applied else "",
-                                 seen))
+                                 seen, " " + elsewhere if elsewhere else ""))
     raise AssertionError(
         "%d runs du job %r%s : %s. Le JOBCOUNT ne se devine pas, un nom "
         "réutilisé désigne plusieurs runs : planifier sous un nom UNIQUE "
@@ -174,20 +228,23 @@ def job_state(counts: Mapping[str, int]) -> dict[str, Any]:
     return {"state": "done", "detail": "Terminé : %s." % described}
 
 
-def job_status_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Le constat ponctuel complet depuis des lignes ``TBTCO`` (``JOBCOUNT``,
-    ``STATUS``) : ``{"state", "detail", "statuses", "runs"}``, chaque run
-    ``{jobcount, status, label}`` trié par ``JOBCOUNT``."""
+def job_status_report(rows: Sequence[Mapping[str, Any]], client: str = "") -> dict[str, Any]:
+    """Le constat ponctuel complet depuis des lignes ``TBTCO`` (`JOB_STATUS_FIELDS`),
+    celles du mandant ``client`` : ``{"state", "detail", "statuses", "runs",
+    "client"}``, chaque run ``{jobcount, status, label, client}`` trié par
+    ``JOBCOUNT``."""
+    rows, elsewhere = split_by_client(rows, client)
     counts = summarize_job_statuses(rows)
     verdict = job_state(counts)
     runs = sorted(
         ({"jobcount": str(row.get("JOBCOUNT", "")).strip(),
           "status": str(row.get("STATUS", "")).strip().upper(),
-          "label": JOB_STATUS_LABELS.get(str(row.get("STATUS", "")).strip().upper(), "?")}
+          "label": JOB_STATUS_LABELS.get(str(row.get("STATUS", "")).strip().upper(), "?"),
+          "client": str(row.get("AUTHCKMAN", "")).strip()}
          for row in rows),
         key=lambda run: run["jobcount"])
-    return {"state": verdict["state"], "detail": verdict["detail"],
-            "statuses": counts, "runs": runs}
+    return {"state": verdict["state"], "detail": " ".join(filter(None, (verdict["detail"], elsewhere))),
+            "statuses": counts, "runs": runs, "client": client}
 
 
 def expected_job_state(value: Any) -> str:

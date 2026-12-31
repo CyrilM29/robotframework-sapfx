@@ -132,6 +132,19 @@ def describe_com_failure(exc: BaseException) -> str:
     return text
 
 
+def raise_if_session_is_lost(exc: BaseException, doubt: str) -> None:
+    """Lève quand ``exc`` dit que la session SAP GUI ne répond plus : elle rend la même
+    ``com_error`` qu'un élément absent ou une ligne vide, au code près. ``doubt`` dit ce que
+    l'appelant ne peut plus conclure. Rend la main sur toute autre erreur."""
+    lost = is_dead_server_error(exc)
+    if not lost and not is_wrong_thread_error(exc):
+        return
+    raise (SessionDisconnectedError if lost else AssertionError)(
+        "La session SAP GUI ne répond plus : %s. Rouvrir une session avec Open Sap Session, ou "
+        "reprendre celle qui est ouverte avec Attach To Open Session. Cause : %s"
+        % (doubt, describe_com_failure(exc))) from exc
+
+
 def ensure_com_initialized() -> None:
     """Initialise COM sur le thread courant ; ne lève jamais.
 

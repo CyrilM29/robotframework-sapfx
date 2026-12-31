@@ -19,11 +19,12 @@ import os
 import threading
 from typing import TYPE_CHECKING
 
+from pythoncom import com_error
 from robot.api import logger
 from robot.utils import timestr_to_secs
 
 from sapfx_common import touch_log
-from sapfx_common.com_safety import ensure_com_initialized, is_disconnected_error
+from sapfx_common.com_safety import ensure_com_initialized, is_disconnected_error, raise_if_session_is_lost
 from sapfx_common.argument_types import ScreenRef, TableName
 from sapfx_common.gui_element_id import GuiElementId
 from sapfx_common.library_extension import extend_library
@@ -35,8 +36,10 @@ from sapfx_common.vkeys import VirtualKey
 
 from .keywords import (
     AbapListKeywords,
+    AbsenceKeywords,
     AuthorizationFailureKeywords,
     ComboBoxKeywords,
+    ConnectionCloseKeywords,
     ConnectionKeywords,
     ConnectionProbeKeywords,
     DdicFieldKeywords,
@@ -44,76 +47,134 @@ from .keywords import (
     ElementKeywords,
     EmbeddedBrowserKeywords,
     GridActionKeywords,
+    GridCellActionKeywords,
     GridCellKeywords,
+    GridFilterKeywords,
     GridKeywords,
     InputKeywords,
+    LoginKeywords,
+    LogonEntryKeywords,
     MenuKeywords,
     MultipleSelectionKeywords,
     PerceptionKeywords,
     PointerKeywords,
+    ScreenCheckKeywords,
     ScreenshotKeywords,
     Se16Keywords,
+    ScreenFieldKeywords,
     SemanticKeywords,
     SessionKeywords,
     StatusBarKeywords,
     SystemIdentityKeywords,
     TableControlKeywords,
+    TableControlRowsKeywords,
     TabStripKeywords,
     ToolbarKeywords,
+    TreeItemKeywords,
     TreeKeywords,
     ValueCheckKeywords,
+    ValueHelpKeywords,
     WaitKeywords,
     WindowKeywords,
 )
+from ._no_session import NO_SAP_SESSION
 from .keywords._screenshots import SapWindowScreenshot
 
 
-class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
-                    GridActionKeywords, GridKeywords, AbapListKeywords,
-                    TableControlKeywords, TreeKeywords, ComboBoxKeywords,
+class SapEccLibrary(ConnectionKeywords, LogonEntryKeywords, LoginKeywords, ConnectionProbeKeywords,
+                    ConnectionCloseKeywords, WaitKeywords, AbsenceKeywords, ScreenCheckKeywords,
+                    GridActionKeywords, GridCellActionKeywords, GridFilterKeywords, GridKeywords,
+                    AbapListKeywords, TableControlKeywords, TableControlRowsKeywords,
+                    TreeKeywords, TreeItemKeywords,
+                    ComboBoxKeywords,
                     MenuKeywords, WindowKeywords, SystemIdentityKeywords,
                     StatusBarKeywords, AuthorizationFailureKeywords,
                     TabStripKeywords, ToolbarKeywords,
                     PerceptionKeywords, ScreenshotKeywords, DiagnosticsKeywords,
-                    SemanticKeywords, EmbeddedBrowserKeywords, PointerKeywords,
+                    SemanticKeywords, ScreenFieldKeywords, ValueHelpKeywords, EmbeddedBrowserKeywords, PointerKeywords,
                     SessionKeywords, DdicFieldKeywords, Se16Keywords,
                     MultipleSelectionKeywords, GridCellKeywords, ElementKeywords, InputKeywords,
                     ValueCheckKeywords):
-    """Bibliothèque Robot Framework pour automatiser le client bureau SAP GUI (ECC,
-    backend S/4HANA GUI).
+    """Teste SAP par SAP GUI pour Windows, le client de bureau de SAP ECC et de SAP S/4HANA.
 
-    Remplace robotframework-sapguilibrary sans changer une suite : ses 37
-    keywords gardent leur nom et leur signature, leur code a été absorbé et
-    réécrit (les écritures sont relues, une vérification ne modifie rien, la
-    capture sur erreur photographie la fenêtre SAP et non l'écran entier ;
-    licence Apache 2.0, voir NOTICE).
+    La bibliothèque conduit SAP GUI comme le fait un utilisateur : ouvrir une transaction, remplir un champ, presser un
+    bouton, lire un tableau. Une suite écrite pour robotframework-sapguilibrary se joue sans changement : ses 37 keywords
+    gardent leur nom et leurs arguments.
 
     == Avant d'exécuter les tests ==
-    Le scripting doit être activé côté serveur (transaction ``RZ11`` ->
-    ``sapgui/user_scripting = TRUE``) et côté client (Options SAP GUI ->
-    Accessibilité & Scripting). Démarrez ensuite le Logon Pad manuellement et
-    appelez `Connect To Session`, ou laissez la bibliothèque le démarrer avec
-    `Open Sap Logon`.
+    SAP GUI n'accepte d'être conduit par un programme que si le *scripting* est activé, des deux côtés :
+    - sur le serveur SAP, par un administrateur : transaction ``RZ11``, paramètre ``sapgui/user_scripting``, valeur
+      ``TRUE`` ;
+    - sur le poste, dans les options de SAP GUI : _Accessibilité & Scripting_, puis _Scripting_.
 
-    == Localisateurs ==
-    Les éléments sont adressés par leur identifiant SAP depuis la fenêtre, ex.
-    ``wnd[0]/usr/txtRSYST-BNAME``. Capturez les identifiants avec l'outil Spy
-    du projet (``tools/recorder``) ou l'enregistreur de scripts intégré au SAP GUI.
+    `Scripting Should Be Fully Enabled` vérifie les deux une fois la session ouverte, et dit lequel manque.
 
-    En complément, les keywords `Find Element By Label`, `Fill Field By Label`,
-    `Read Field By Label` et `Click Button By Label` acceptent des localisateurs
-    *humains* (libellé visible, ``Gauche @ Haut``, ``N @ Libellé`` / ``Libellé
-    @ N`` pour une grille, ``Ancre >> Reste`` pour une portée, ``= contenu`` ;
-    voir `Find Element By Label`), résolus géométriquement sur l'écran réel.
+    == Premiers pas ==
+    | `Open Sap Logon`
+    | `Open Connection By String`    /H/my-sap-host/S/3200
+    | `Log In To Sap`    MYUSER    ${SAP_PASSWORD}    client=001
+    | `Run Transaction`    SE16
+    | `Fill Field By Label`    Table Name    T000
+    | `Send Vkey`    0
+    | `Close Sap Gui Connection`
+
+    `Open Sap Logon` démarre SAP Logon et s'y attache. Quand il est déjà ouvert, `Connect To Session` suffit. Une
+    connexion qui a son entrée dans SAP Logon s'ouvre par son nom, avec `Open Connection`. Pour un mot de passe, déclarer la variable en ``Secret`` sur la ligne de commande (``-v "SAP_PASSWORD: Secret:..."``) : Robot Framework le
+    masque alors dans tous les journaux.
+
+    == Trouver l'identifiant d'un élément ==
+    Chaque champ, bouton ou tableau d'un écran SAP GUI porte un identifiant, qui se lit comme un chemin depuis la fenêtre.
+    ``wnd[0]/usr/txtRSYST-BNAME`` est le champ ``RSYST-BNAME`` dans la zone de travail (``usr``) de la fenêtre principale
+    (``wnd[0]``). Une fenêtre ouverte par-dessus est ``wnd[1]``. Les arguments ``element_id``, ``table_id``, ``tree_id``,
+    ``tabstrip_id`` et ``toolbar_id`` attendent tous un tel identifiant. Il est le même dans toutes les langues de
+    connexion, ce qui en fait l'adresse la plus stable.
+
+    Deux façons de l'obtenir. `Get Screen Signature` liste les éléments de l'écran affiché, avec leur identifiant, leur type
+    et leur texte. L'enregistreur de scripts de SAP GUI (menu d'adaptation de la présentation locale, _Script Recording and
+    Playback_) écrit l'identifiant de tout ce qu'on clique.
+
+    == Désigner un élément par son libellé ==
+    Les keywords dont le nom finit par ``By Label`` prennent le texte qu'on lit à l'écran à la place d'un identifiant :
+    `Fill Field By Label`, `Read Field By Label`, `Click Button By Label`, `Select Checkbox By Label`... Ils trouvent
+    l'élément par sa position près de ce texte. Le texte dépend de la langue de connexion : ouvrir la session de test dans
+    une langue fixe, ou prendre l'identifiant.
+
+    Quand le même texte revient plusieurs fois, une forme plus longue dit lequel. ``Gauche @ Haut`` est le champ à droite
+    d'un libellé et sous un autre, ``Table @ 2`` le deuxième champ à droite de ``Table``, ``Cadre >> Libellé`` le champ de
+    ce libellé dans le cadre qui a pour titre ``Cadre``. ``Cadre`` peut aussi être un libellé, une case ou un bouton radio :
+    la recherche se fait alors autour de lui. `Find Element By Label` donne toutes les formes, et `Read Screen Fields` les
+    noms que les champs de l'écran affiché portent déjà.
+
+    Deux arguments reviennent partout. ``exact`` vaut ``False`` par défaut : le début du texte suffit, sans tenir compte des
+    majuscules ; ``True`` exige le texte entier. ``scope_radius`` ne sert qu'avec ``Cadre >> Libellé``, quand ``Cadre`` n'est
+    pas un cadre dessiné : jusqu'où chercher autour de lui, en pixels, 100 par défaut.
+
+    == Lire une grille ou un arbre ==
+    Une *grille ALV* est le tableau standard de SAP GUI, celui de SE16 et de la plupart des rapports. Les lignes se comptent
+    à partir de 0. Une colonne a un titre affiché, traduit, et un identifiant technique comme ``CARRID``, le même dans
+    toutes les langues : `Get Grid Column Ids` liste les identifiants, `Get Column Id By Title` passe du titre à
+    l'identifiant. SAP ne charge que les lignes qu'on a fait défiler : `Read Grid` convient à un tableau court, `Read Full
+    Grid` à un long.
+
+    Les transactions plus anciennes affichent souvent un *table control*, un autre objet qui lui ressemble : prendre `Read
+    Table Control`, `Get Table Control Cell` et `Set Table Control Cell`.
+
+    Dans un *arbre*, chaque nœud a une clé, donnée par SAP et rarement lisible. `Read Tree Nodes` liste les nœuds avec leur
+    clé, `Get Tree Node Key By Text` trouve une clé à partir du texte affiché.
+
+    == Attendre SAP ==
+    Un test n'a pas besoin de ``Sleep``. Après un geste qui appelle le serveur, `Wait Until Busy Done` attend que SAP GUI
+    soit de nouveau disponible ; `Wait Until Element Present` attend un élément. Les keywords qui attendent renoncent au
+    bout de ``timeout``, et sans lui au bout du délai par défaut : 30 secondes, réglées à l'import de la bibliothèque
+    (``default_timeout``) ou par `Set Default Timeout`. Un délai s'écrit comme partout dans Robot Framework : ``10s``,
+    ``500 ms``, ``2 min``.
 
     == Contrôles navigateur embarqués ==
-    Certains écrans embarquent un contrôle WebView2 (aide moderne, Business
-    Client) : `Enable Embedded Browser Debugging` (à appeler avant `Open Sap
-    Logon`) puis `Switch To Embedded Browser Page` le rendent pilotable par la
-    bibliothèque Browser (``Library    Browser`` requise dans la suite).
+    Certains écrans affichent une page web dans SAP GUI. `Enable Embedded Browser Debugging`, appelé avant `Open Sap Logon`,
+    puis `Switch To Embedded Browser Page`, confient cette page à la bibliothèque Browser, à importer dans la même suite.
     """
 
-    __version__ = "0.8.8"
+    __version__ = "0.8.9"
     ROBOT_LIBRARY_SCOPE = "SUITE"
     ROBOT_LIBRARY_DOC_FORMAT = "ROBOT"
     # Types métier d'arguments (backlog 2.75) : Robot convertit, Libdoc publie
@@ -235,17 +296,18 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
     def session(self):
         slot = self._active_slot()
         value = slot.get("session", -1)
-        if value is not None and not isinstance(value, int):
-            proxy = self._touch_com_thread(slot)
-            if proxy is not None:
-                return proxy
-        return value
+        if value is None or isinstance(value, int):
+            return NO_SAP_SESSION       # vaut -1, et nomme la cause dès qu'on s'en sert
+        proxy = self._touch_com_thread(slot)
+        return value if proxy is None else proxy
 
     @session.setter
     def session(self, value):
         slot = self._active_slot()
         slot["session"] = value
         slot.pop("thread_proxies", None)
+        slot.pop("user_formats", None)      # ceux de l'utilisateur d'avant (Get User Formats)
+        slot.pop("last_screen_signature", None)
         if value is not None and not isinstance(value, int):
             # binde le thread COM propriétaire ; un re-bind volontaire (Connect
             # To Session depuis un autre thread) reprend la propriété. L'id de
@@ -276,11 +338,13 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
 
     @property
     def _last_screen_signature(self):
-        return self._context_state().get("last_screen_signature")
+        """La référence de ``mode=diff``, propre à chaque session : comparer deux
+        fenêtres l'une à l'autre annonçait des changements qui n'en étaient pas."""
+        return self._active_slot().get("last_screen_signature")
 
     @_last_screen_signature.setter
     def _last_screen_signature(self, value):
-        self._context_state()["last_screen_signature"] = value
+        self._active_slot()["last_screen_signature"] = value
 
     @property
     def _object_tree_unsupported(self):
@@ -335,45 +399,56 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
         rest = transaction[2:]
         return not rest or rest.startswith("/") or "/" not in rest
 
+    def _refuse_other_window(self, transaction):
+        """``/o`` ouvre une AUTRE fenêtre et laisse la session courante, la seule que
+        `Run Transaction` sache juger, là où elle était."""
+        if transaction[:2].lower() == "/o" and self._has_nav_prefix(transaction):
+            raise ValueError(
+                "'%s' would open another window, and `Run Transaction` drives and checks the "
+                "current one only. Nothing was sent. Open the window with `Create Gui Session`, "
+                "then call `Run Transaction` with the code alone." % transaction)
+
     def run_transaction(self, transaction: TransactionCodeInput, skip_if_error: bool = False):
-        """Exécute une transaction SAP et vérifie qu'elle s'est bien ouverte.
+        """Lance une transaction SAP et vérifie qu'elle s'est vraiment ouverte.
 
-        Le keyword de robotframework-sapguilibrary détectait une transaction
-        inconnue en comparant le *texte* de la barre de statut en
-        néerlandais/anglais/allemand uniquement, fragile dans toute autre
-        langue SAP. Ici, on compare la
-        *transaction réellement active* (``session.Info.Transaction``) au code
-        demandé : c'est totalement indépendant de la locale et robuste (validé en
-        live, où une transaction inexistante renvoie un message de type ``S`` et non
-        ``E`` : l'ancienne hypothèse « type ``E`` » était donc fausse).
+        Une transaction est un écran ou un programme de SAP désigné par un code court, ``SE16`` par
+        exemple. Le keyword le saisit dans le champ de commande, comme un utilisateur, attend la
+        réponse, puis compare la transaction active à celle demandée. Il marche depuis n'importe
+        quel écran : la transaction en cours est quittée d'abord. Pour vérifier qu'un utilisateur
+        n'a pas le droit de la lancer, prendre `Transaction Start Should Be Refused`.
 
-        Préfixe automatiquement ``/n`` pour démarrer la transaction même depuis un
-        autre écran, y compris pour un tcode de *namespace* (``/BEV1/RCA01``),
-        dont le ``/`` initial fait partie du code et n'est pas un préfixe de
-        navigation : seul un vrai préfixe déjà présent (``/n``, ``/o``, ``/i``)
-        dispense d'en rajouter un, même quand le namespace commence par la même
-        lettre qu'un préfixe (``/IWFND/MAINT_SERVICE``), voir `_has_nav_prefix`.
-        Les OK-codes système sont jugés sur leur EFFET (mesuré le 2026-10-07 :
-        l'écran de sélection de SU25 Step 1 les ignore) : après ``/nex`` la
-        session doit avoir disparu, après ``/nend`` aussi ou montrer sa
-        confirmation de déconnexion (reconnue à sa structure), après ``/n``
-        elle doit avoir quitté le dynpro de départ, sauf depuis l'écran
-        d'accueil ou si un dialogue s'ouvre ; sinon l'échec nomme l'écran réel.
-        Définissez ``skip_if_error=True`` pour journaliser au lieu d'échouer
-        (étapes de navigation optionnelles).
+        Arguments :
+        - ``transaction`` : le code de la transaction. ``SESSION_MANAGER`` revient à l'accueil, d'où
+          que l'on parte ; ``/n`` aussi, sauf depuis l'accueil lui-même, qu'il ferme sur un écran
+          vide. ``/nex`` ferme la connexion. ``/o`` est refusé, parce qu'il ouvre une autre fenêtre :
+          la demander à `Create Gui Session`, puis lancer la transaction.
+        - ``skip_if_error`` : ``True`` remplace l'échec par un avertissement dans le journal, pour
+          une étape facultative. Par défaut, l'échec arrête le test.
+
+        Échoue quand une autre transaction est active au bout du compte : code inconnu, droit
+        manquant. L'échec donne la transaction active et le texte de la barre de statut. Quand un
+        dialogue était déjà ouvert, SAP lui répond d'abord et oublie le code : fermer ce dialogue,
+        avec `Dismiss Information Dialogs` pour un message d'information, puis recommencer. ``/nex``
+        échoue de même si la session vit encore ; `Close Sap Gui Connection` ferme la connexion dans
+        tous les cas.
 
         Exemple :
         | `Run Transaction`    SE16
         | ${transaction}=    `Get Current Transaction`
         | Should Be Equal    ${transaction}    SE16
         """
+        # la transaction lancée est jugée sur ``Info.Transaction`` parce qu'un code inexistant
+        # laisse un message de type ``S``, jamais ``E``, et que l'amont comparait le texte de la
+        # barre en trois langues.
+        self._refuse_other_window(transaction)
         gate_for(self, "SapEccLibrary", "Approve Next Write").check_transaction(transaction)
         touch_log.record_transaction("SapEccLibrary", transaction)
         already_prefixed = self._has_nav_prefix(transaction)
         okcode = transaction if already_prefixed else "/n" + transaction
         before = self._screen_identity_or_none() if transaction.lower() == "/n" else None
-        self.session.findById("wnd[0]/tbar[0]/okcd").text = okcode
         closing = transaction.lower() in ("/nex", "/nend")
+        dialog = None if closing else self._open_dialog_or_none()
+        self.session.findById("wnd[0]/tbar[0]/okcd").text = okcode
         try:
             self.send_vkey(0)
             if closing:
@@ -407,7 +482,7 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
                     raise
                 logger.warn(str(exc))
             return
-        if transaction.lower() in ("/i", "/o"):
+        if transaction.lower() == "/i":
             return
 
         expected = transaction.upper()
@@ -422,16 +497,31 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
             status = self.session.findById("wnd[0]/sbar")
             message = ("Transaction '%s' did not start (active='%s'). Status: %s"
                        % (transaction, actual, status.text))
+            if dialog:
+                message += (" A dialog was open when the code was sent (%s): SAP answers a message "
+                            "dialog first and drops the code. Close it (`Dismiss Information "
+                            "Dialogs`), then run the transaction again." % dialog)
             if skip_if_error:
                 logger.warn(message)
                 return
             self.take_screenshot()
             raise ValueError(message)
+        if expected == "SESSION_MANAGER" and dialog is None:
+            # L'accueil attendait sous la transaction quittée : SAP le montre, et répond dans un
+            # dialogue qu'il ne peut pas le démarrer. Laissé là, ce dialogue avalait le geste
+            # suivant (mesuré le 2026-12-29 sur a4h, à tous les coups).
+            self.dismiss_information_dialogs()
 
     def get_current_transaction(self):
-        """Retourne le *code de la transaction active* (``session.Info.Transaction``),
-        p.ex. ``SE16`` ou ``SESSION_MANAGER`` sur l'écran SAP Easy Access.
-        Indépendant de la langue, idéal pour les assertions de navigation.
+        """Donne le code de la transaction SAP ouverte dans la session active.
+
+        Pour vérifier où un geste a mené, sans lire un titre qui change avec la langue. Quand il
+        faut aussi le programme et le numéro d'écran, prendre `Get Current Screen` ; pour faire
+        échouer le test si l'écran n'est pas le bon, `Current Screen Should Be`.
+
+        Rend un texte : ``SE16`` par exemple, ou ``SESSION_MANAGER`` sur l'accueil, l'écran SAP Easy
+        Access. Une même transaction enchaîne souvent plusieurs écrans : son code ne dit pas lequel
+        est affiché, ni si un dialogue est ouvert par-dessus.
 
         Exemple :
         | ${transaction}=    `Get Current Transaction`
@@ -440,21 +530,53 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
         return self.session.Info.Transaction
 
     def get_status_message(self):
-        """Retourne ``(message_type, text)`` de la barre de statut courante.
+        """Lit la barre de statut, la ligne de messages en bas de l'écran SAP GUI.
 
-        ``message_type`` vaut ``S`` (succès), ``W`` (avertissement), ``E`` (erreur),
-        ``I`` (info), ``A`` (abandon), ou ``""`` quand la barre est vide ; tous
-        indépendants de la locale.
+        C'est là que SAP dit si un geste a réussi. Le type du message est le même dans toutes les
+        langues, son texte est traduit : tester le type, garder le texte pour le journal. Pour
+        distinguer deux erreurs l'une de l'autre, `Get Status Message Identity` donne la classe et
+        le numéro du message, et `Status Message Should Be` les vérifie.
+
+        Rend deux valeurs, le type et le texte :
+        - ``S`` : succès ;
+        - ``W`` : avertissement ;
+        - ``E`` : erreur ;
+        - ``I`` : information ;
+        - ``A`` : abandon, la transaction s'est arrêtée.
+
+        Les deux sont vides quand la barre l'est. Le keyword lit la barre à l'instant même : après
+        un geste, attendre d'abord avec `Wait Until Busy Done`. La barre lue est celle de la fenêtre
+        principale ; un message affiché dans une fenêtre à part n'y figure pas (voir `Modal Window
+        Should Not Be Open`).
 
         Exemple :
         | ${type}    ${text}=    `Get Status Message`
         | Should Be Equal    ${type}    E
         """
-        status = self.session.findById("wnd[0]/sbar")
-        return status.messageType, status.text
+        try:
+            status = self.session.findById("wnd[0]/sbar")
+            return status.messageType, status.text
+        except (AttributeError, com_error) as exc:
+            raise_if_session_is_lost(exc, "la barre de statut ne se lit pas")
+            raise
 
     def status_message_should_be_success(self):
-        """Échoue si la barre de statut n'affiche pas actuellement un message de succès (``S``).
+        """Vérifie que la barre de statut affiche un message de succès.
+
+        La barre de statut est la ligne de messages en bas de l'écran SAP GUI. Le contrôle porte sur
+        le type du message, le même dans toutes les langues de connexion. Il accepte n'importe quel
+        succès : pour exiger un message précis, « enregistré » et pas un autre, prendre `Status
+        Message Should Be` avec sa classe et son numéro.
+
+        Échoue sur un avertissement, une erreur, une information ou un abandon, en donnant le type
+        et le texte. Échoue aussi sur une barre vide, qui ne prouve rien : un geste sans effet la
+        laisse vide. Beaucoup de gestes réussis n'écrivent rien non plus, une navigation par exemple
+        ; vérifier alors l'écran atteint avec `Current Screen Should Be`, ou un champ avec `Element
+        Value Should Be`.
+
+        La barre est lue à l'instant même : après un geste, attendre d'abord avec `Wait Until Busy
+        Done`. Un message affiché dans une fenêtre à part n'est pas vu ; `Modal Window Should Not Be
+        Open` complète le contrôle.
 
         Exemple :
         | `Run Transaction`    SE38
@@ -463,12 +585,19 @@ class SapEccLibrary(ConnectionKeywords, ConnectionProbeKeywords, WaitKeywords,
         | `Status Message Should Be Success`
         """
         msg_type, text = self.get_status_message()
-        if msg_type not in ("S", ""):
-            self.take_screenshot()
+        if msg_type == "S":
+            return
+        self.take_screenshot()
+        if not msg_type and not str(text or "").strip():
             raise AssertionError(
-                "Expected a success status message but got type '%s': %s"
-                % (msg_type, text)
-            )
+                "Expected a success status message but the status bar is empty: SAP displayed "
+                "nothing, which does not prove that the action worked. When a success is silent, "
+                "check the screen (`Current Screen Should Be`) or a field (`Element Value Should "
+                "Be`) instead; when the message comes late, `Status Message Should Be` waits for it.")
+        raise AssertionError(
+            "Expected a success status message but got type '%s': %s"
+            % (msg_type, text)
+        )
 
 
 if not TYPE_CHECKING:

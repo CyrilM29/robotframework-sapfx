@@ -232,3 +232,18 @@ def _int_error(argument: str, value: Any, hint: str) -> str:
     if hint:
         message += " " + hint
     return message
+
+
+_STATE_WORDS = {"true": True, "yes": True, "on": True, "1": True, "x": True, "checked": True,
+                "false": False, "no": False, "off": False, "0": False, "unchecked": False}
+
+
+def as_checked(value: Any) -> bool:
+    """L'état voulu d'une case ou d'un interrupteur, dit par un booléen ou par un mot. Une
+    valeur vide n'est pas « décoché » : une variable oubliée viderait la case en silence."""
+    if isinstance(value, bool):
+        return value
+    word = str(value).strip().lower()
+    if word not in _STATE_WORDS:
+        raise ValueError("L'état voulu se dit True ou False, on ou off ; reçu : %r." % (value,))
+    return _STATE_WORDS[word]

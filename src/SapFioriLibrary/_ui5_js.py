@@ -24,6 +24,7 @@ peut exécuter. Le modèle de sélecteur Python pur réside dans `_ui5_runtime.p
 """
 
 import hashlib
+import re
 from importlib import resources
 
 # Propriétés ordonnées par priorité à placer dans l'arbre / à utiliser comme sélecteur,
@@ -134,6 +135,12 @@ _BUNDLE_TEMPLATES = ("_ui5_bundle_core.js.tpl",
                      "_ui5_bundle_capture.js.tpl",
                      "_ui5_bundle_tables.js.tpl",
                      "_ui5_bundle_dates.js.tpl",
+                     "_ui5_bundle_dropdown.js.tpl",
+                     "_ui5_bundle_valuehelp.js.tpl",
+                     "_ui5_bundle_selection.js.tpl",
+                     "_ui5_bundle_rows.js.tpl",
+                     "_ui5_bundle_labels.js.tpl",
+                     "_ui5_bundle_fields.js.tpl",
                      "_ui5_bundle_engines.js.tpl")
 _BUNDLE_SOURCE = ("".join(_read_js_template(name) for name in _BUNDLE_TEMPLATES)
                   % (_js_string_array(ALLOWED_PROPERTY_PRIORITY),
@@ -172,6 +179,27 @@ OPEN_POPUPS_JS = build_call("openPopups")
 DIALOG_BUTTON_JS = build_call("dialogButton")
 DATE_TEXT_JS = build_call("dateText")
 DATE_VALUE_JS = build_call("dateValue")
+DROPDOWN_STATE_JS = build_call("dropdownState")
+CHECKED_STATE_JS = build_call("checkedState")
+TAB_BAR_STATE_JS = build_call("tabBarState")
+TABLE_ROWS_JS = build_call("tableRows")
+TABLE_ROWS_FROM_JS = build_call("tableRowsFrom")
+TABLE_PLACE_JS = build_call("tablePlace")
+TABLE_ADVANCE_JS = build_call("tableAdvance")
+MARK_TABLE_ROWS_JS = build_call("markTableRows")
+NEAREST_NAMED_JS = build_call("nearestNamed")
+FOLDED_HEADER_BUTTONS_JS = build_call("foldedHeaderButtons")
+GUARD_ROW_CLICK_JS = build_call("guardRowClick")
+ROW_CLICK_OUTCOME_JS = build_call("rowClickOutcome")
+# Ce que la page donne à lire, et le type des contrôles qu'un nom désigne.
+VISIBLE_NAMES_JS = build_call("visibleNames")
+DESCRIBE_CONTROLS_JS = build_call("describeControls")
+FIELD_STATE_JS = build_call("fieldState")
+ALL_FIELDS_JS = build_call("allFields")
+NAMED_FIELDS_JS = build_call("namedFields")
+# Aide à la saisie d'un champ : la boîte ouverte, et ce que le champ montre.
+VALUE_HELP_STATE_JS = build_call("valueHelpState")
+VALUE_HELP_FIELD_JS = build_call("valueHelpFieldTexts")
 DUMP_TREE_JS = build_call("dumpTree")
 IDLE_STATE_JS = build_call("idleState")
 GET_MESSAGES_JS = build_call("getMessages")
@@ -200,7 +228,8 @@ UI5_RUNTIME_PROBE_JS = (
 # d'un launchpad (elle déclare services, renderer et réglages AVANT tout
 # rendu : relevé live 2026-08-26, un site Work Zone y annonce ses 24 services
 # et son délai d'expiration de session). Sérialisation JSON-safe : fonctions
-# écartées, cycles coupés (`<cycle>`), l'appelant Python borne la taille.
+# écartées, `<cycle>` là où une valeur se contient elle-même (jamais pour une valeur
+# seulement citée deux fois), l'appelant Python borne la taille.
 # Signature (first, second) : même double forme d'appel que `build_call`
 # (Browser passe l'élément résolu en premier quand un sélecteur de frame est
 # fourni), sans le bundle.
@@ -216,11 +245,12 @@ USHELL_CONFIG_PROBE_JS = (
     "target = target[parts[i]]; } } "
     "if (target === undefined) return { __missing_path: String(path), "
     "__known_keys: Object.keys(cfg || {}).slice(0, 40) }; "
-    "const seen = new WeakSet(); "
-    "const text = JSON.stringify(target, (k, v) => { "
+    "const parents = []; "
+    "const text = JSON.stringify(target, function (k, v) { "
     "if (typeof v === 'function') return undefined; "
     "if (v && typeof v === 'object') { "
-    "if (seen.has(v)) return '<cycle>'; seen.add(v); } "
+    "while (parents.length && parents[parents.length - 1] !== this) parents.pop(); "
+    "if (parents.includes(v)) return '<cycle>'; parents.push(v); } "
     "return v; }); "
     "return text === undefined ? null : JSON.parse(text); }")
 
@@ -307,7 +337,7 @@ FLP_INTENT_SUPPORT_PROBE_JS = (
     "const hashes = intents.map(i => '#' + i); "
     "const r = await new Promise((res, rej) => s.isIntentSupported(hashes).done(res).fail(rej)); "
     "return intents.map(i => ({ intent: i, "
-    "supported: !!(r['#' + i] && r['#' + i].supported) })); }")
+    "supported: (r && r['#' + i]) ? !!r['#' + i].supported : null })); }")
 
 # Le moteur UI5 est-il INACTIF (pas seulement chargé) : runtime présent (Core
 # hérité OU module Element, UI5 2.x supprimant `sap.ui.getCore()`), aucune
@@ -365,12 +395,22 @@ PAGE_LANGUAGES_PROBE_JS = (
 # consommateur historique garde son import.
 from ._webgui_js import (  # noqa: E402,F401  (ré-export de compatibilité)
     WEBGUI_COUNT_PROBE_JS,
+    WEBGUI_DIALOG_TEXT_PROBE_JS,
     WEBGUI_GRID_PROBE_JS,
+    WEBGUI_HEADER_LAYOUT_PROBE_JS,
     WEBGUI_IDENTITY_PROBE_JS,
     WEBGUI_MENU_ITEMS_PROBE_JS,
     WEBGUI_MENUS_PROBE_JS,
     WEBGUI_SELECTION_PROBE_JS,
+    WEBGUI_STATUS_PROBE_JS,
 )
+
+
+def relative_sid(sid):
+    """Le SID tel que la page le porte : relatif à la session (``wnd[0]/...``), sans espace
+    autour. L'enregistreur SAP GUI rend aussi la forme absolue (``/app/con[0]/ses[0]/wnd[0]``),
+    qui désigne le même élément et qu'aucune page WebGUI ne contient."""
+    return re.sub(r"^/app/con\[\d+\]/ses\[\d+\]/", "", str(sid).strip())
 
 
 def sid_xpath(sid):
@@ -392,11 +432,16 @@ def sid_xpath(sid):
     contenu (un ``SPAN`` en affichage, le champ en modification) : sans cette règle, la
     bibliothèque Browser trouvait deux éléments et refusait en mode strict. Deux éléments
     distincts NON emboîtés restent deux correspondances : une vraie ambiguïté, signalée par
-    Browser, jamais tranchée en silence."""
+    Browser, jamais tranchée en silence.
+
+    Une fenêtre (``wnd[1]``) se reconnaît aussi à ``wnd[1]/shell`` : l'aide F4 du navigateur est un
+    contrôle qui occupe toute sa fenêtre et n'en porte pas l'identifiant (relevé le 2026-12-30)."""
+    sid = relative_sid(sid)
     if "'" in sid or '"' in sid:
         raise ValueError("Invalid SAP GUI SID (must not contain a quote character): %r" % sid)
-    porte = ("contains(@lsdata, '\"SID\":\"%s\"')"
-             " or contains(@lsdata, \"SID:'%s'\")" % (sid, sid))
+    names = [sid, sid + "/shell"] if re.fullmatch(r"wnd\[[1-9]\d*\]", sid) else [sid]
+    porte = " or ".join("contains(@lsdata, '\"SID\":\"%s\"') or contains(@lsdata, \"SID:'%s'\")" % (name, name)
+                        for name in names)
     return "xpath=//*[%s][not(.//*[%s])]" % (porte, porte)
 
 

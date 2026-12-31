@@ -22,12 +22,10 @@ from typing import Any, Optional, Literal
 from robot.api import logger
 
 from sapfx_common.robot_args import NameListInput
-from sapfx_common import bapi_return, job_schedule
+from sapfx_common import bapi_return, job_schedule, rfc_reads
+from sapfx_common.abap_system_time import system_time
 
 from ._rfc_jobs import RfcJobKeywords
-
-#: Ce que la relecture du run confronte à la demande.
-SCHEDULE_FIELDS = ("JOBCOUNT", "STATUS", "SDLUNAME", "PERIODIC", "PRDHOURS", "SDLSTRTDT", "SDLSTRTTM")
 
 
 class RfcJobScheduleKeywords(RfcJobKeywords):
@@ -39,24 +37,39 @@ class RfcJobScheduleKeywords(RfcJobKeywords):
                                 if_planned: Literal["refuse", "keep"] = "refuse",
                                 step_user: Optional[str] = None,
                                 external_user: Optional[str] = None) -> dict[str, Any]:
-        """Planifie le job ``jobname`` d'une étape ABAP ``program`` (et
-        ``variant``) par XBP et RELIT le run dans ``TBTCO`` ; rend
-        ``{created, jobname, jobcount, status, start, period_hours, planned}``.
+        """Planifie un job de fond qui exécute un programme ABAP, tout de suite ou à une date donnée.
 
-        ``start`` vaut ``immediate`` (départ tout de suite,
-        ``BAPI_XBP_JOB_START_IMMEDIATELY``) ou une date ISO en heure SYSTÈME
-        (``2026-10-13 06:00``, ``BAPI_XBP_JOB_HEADER_MODIFY``) ; un job
-        périodique (``period_hours`` de 1 à 99) exige cette date. Gardes, toutes
-        AVANT le premier appel : ``allowed_prefixes`` OBLIGATOIRE (une liste
-        vide refuse tout) et le nom doit en porter un ; jamais le mandant
-        ``000`` ; un run du même nom qui attend son départ (``P``, ``S``)
-        refuse la planification (``if_planned=refuse``) ou est rendu tel quel
-        (``if_planned=keep``, ``created`` faux : le geste devient idempotent).
-        L'étape tourne sous ``step_user`` (défaut : l'utilisateur de la
-        connexion). Un appel refusé après l'ouverture supprime le run
-        commencé avant de lever. La relecture exige le run, un statut qui
-        n'est plus ``P`` (planifié sans condition : il ne partirait jamais),
-        et pour un départ daté la date, l'heure et la périodicité demandées.
+        Un job de fond tourne dans SAP sans écran, pendant que le test continue. `Wait For
+        Background Job` attend sa fin, `Read Job Spool` lit ce qu'il a imprimé.
+
+        Arguments :
+        - ``jobname`` : le nom du job, 32 caractères au plus, unique.
+        - ``program`` : le programme à exécuter.
+        - ``allowed_prefixes`` : les débuts de nom autorisés, en liste ou séparés par des virgules.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``start`` : ``immediate``, par défaut, ou ``AAAA-MM-JJ hh:mm`` à l'heure du serveur (`Get
+          Abap System Time`).
+        - ``period_hours`` : répéter toutes les N heures, de 1 à 99, avec une date de départ. 0, par
+          défaut : une fois.
+        - ``variant`` : la variante du programme, ses critères de sélection enregistrés dans SAP.
+        - ``if_planned`` : quand un job de ce nom attend déjà son départ, ``refuse`` échoue (par
+          défaut) ; ``keep`` rend ce job s'il exécute le même programme dans le mandant de la
+          connexion, à la date demandée s'il ne tourne qu'une fois. Sinon, il échoue.
+        - ``step_user`` : l'utilisateur SAP qui exécute le programme ; par défaut, celui de la
+          connexion.
+        - ``external_user`` : le demandeur inscrit par l'interface des jobs ; par défaut, le même.
+
+        Rend un dictionnaire : ``created``, ``jobname``, ``jobcount`` (le numéro de l'exécution),
+        ``status``, ``start``, ``period_hours`` et ``planned`` (les jobs déjà en attente,
+        avec ``keep``).
+
+        Un job périodique gardé conserve son rythme : comparer ``start`` et ``period_hours``. Sans
+        ``step_user``, l'utilisateur n'est pas comparé. Le journal avertit de ces deux écarts.
+
+        Échoue avant toute écriture sur un nom hors préfixes ou dans le mandant ``000``. Le job
+        est relu : un écart avec la demande fait échouer et le retire.
+
+        Pour revenir en arrière, `Delete Background Job`, tant que le job n'a pas démarré.
 
         Exemple :
         | ${job}=    `Schedule Background Job`    SAPFX_SCHED_I172525    BTCTEST    SAPFX_SCHED_
@@ -71,15 +84,14 @@ class RfcJobScheduleKeywords(RfcJobKeywords):
         if not client or client == "000":
             raise ValueError("Schedule Background Job refuse le mandant %r : jamais le mandant 000, et "
                              "un mandant illisible ne se devine pas." % client)
-        planned = job_schedule.planned_runs(self._job_rows(name, alias, SCHEDULE_FIELDS))
-        if planned:
+        waiting = [row for row in self._job_rows(name, alias, job_schedule.RUN_FIELDS)
+                   if job_schedule.planned_runs([row])]
+        if waiting:
             if guard["if_planned"] == "keep":
-                logger.info("Job %s déjà planifié (%s/%s) : rendu tel quel, rien créé."
-                            % (name, planned[0]["jobcount"], planned[0]["status"]))
-                return {"created": False, "jobname": name, "jobcount": planned[0]["jobcount"],
-                        "status": planned[0]["status"], "start": "", "period_hours": guard["period_hours"],
-                        "planned": planned}
-            raise AssertionError(job_schedule.planned_refusal(name, planned))
+                return self._keep_planned_job(alias, name, waiting, guard, client,
+                                              str(step_user or "").strip().upper(),
+                                              str(attributes.get("user", "")).strip().upper())
+            raise AssertionError(job_schedule.planned_refusal(name, job_schedule.planned_runs(waiting)))
         user = self._xbp_external_user(alias, external_user)
         step = str(step_user or attributes.get("user", "")).strip()
         with self._xbp_session(alias):
@@ -90,9 +102,55 @@ class RfcJobScheduleKeywords(RfcJobKeywords):
             try:
                 self._release_job(alias, name, count, user, step, guard)
             except Exception:
-                self._abandon_job(alias, name, count, user)
+                refusal = self._withdraw_job(alias, name, count, user)
+                if refusal:
+                    logger.warn("Run %s/%s commencé puis refusé, et non retiré : %s" % (name, count, refusal))
                 raise
-        return self._schedule_readback(alias, name, count, guard)
+        try:
+            return self._schedule_readback(alias, name, count, guard)
+        except Exception as error:
+            # Personne n'a encore reçu son numéro : laissé là, il partirait sans que nul ne le sache.
+            refusal = self._withdraw_job(alias, name, count, user)
+            outcome = ("Le run %s/%s a été retiré." % (name, count) if not refusal else
+                       "Le run %s/%s reste dans SAP, son retrait a échoué (%s) : le supprimer par "
+                       "Delete Background Job." % (name, count, refusal))
+            raise AssertionError("%s %s" % (error, outcome)) from error
+
+    def _keep_planned_job(self, alias: str, name: str, waiting: list[dict[str, str]],
+                          guard: dict[str, Any], client: str, step_user: str,
+                          connected: str) -> dict[str, Any]:
+        """Le run déjà planifié qui EST celui demandé ; aucun ne l'est, un échec
+        nomme l'écart de chacun. Son rythme et, sans ``step_user``, l'utilisateur de
+        ses étapes sont les siens : un avertissement dit l'écart."""
+        now = None
+        if guard["start"] is None:
+            now = system_time(self.call_rfc("MSS_GET_SY_DATE_TIME", alias=alias))
+        refused = []
+        for row in waiting:
+            count = str(row["JOBCOUNT"]).strip()
+            steps = self.read_rfc_table(
+                "TBTCP", list(job_schedule.STEP_FIELDS), alias=alias,
+                options=rfc_reads.build_options([("JOBNAME", name), ("JOBCOUNT", count)]))
+            gaps = job_schedule.planned_gaps(row, steps, guard, now, client, step_user)
+            if gaps:
+                refused.append("%s : %s" % (count, "; ".join(gaps)))
+                continue
+            rhythm = job_schedule.rhythm_difference(row, guard)
+            if rhythm:
+                logger.warn("Job %s/%s gardé avec son propre rythme : %s." % (name, count, rhythm))
+            others = [user for user in job_schedule.step_users(steps)
+                      if user not in (step_user, connected)]
+            if others:
+                logger.warn("Job %s/%s gardé avec son propre utilisateur : ses étapes s'exécutent sous %s, "
+                            "pas sous %s." % (name, count, ", ".join(others), connected))
+            logger.info("Job %s/%s déjà planifié comme demandé : rendu, rien créé." % (name, count))
+            return {"created": False, "jobname": name, "jobcount": count,
+                    "status": str(row["STATUS"]).strip(), "start": str(job_schedule.planned_start(row)),
+                    "period_hours": job_schedule.period_hours_of(row),
+                    "planned": job_schedule.planned_runs(waiting)}
+        raise AssertionError(
+            "Le job %s est déjà planifié, mais pas comme demandé : %s. Rien n'a été créé. Le retirer "
+            "par Delete Background Job, ou demander ce qu'il est." % (name, " | ".join(refused)))
 
     def _release_job(self, alias: str, name: str, count: str, user: str, step: str,
                      guard: dict[str, Any]) -> None:
@@ -117,22 +175,23 @@ class RfcJobScheduleKeywords(RfcJobKeywords):
             if failing:
                 raise AssertionError(bapi_return.format_bapi_failure(function, failing))
 
-    def _abandon_job(self, alias: str, name: str, count: str, user: str) -> None:
-        """Supprime le run commencé, best-effort : l'erreur d'origine prime."""
+    def _withdraw_job(self, alias: str, name: str, count: str, user: str) -> str:
+        """Retire le run que cet appel a créé, absence relue ; rend la raison d'un
+        retrait qui n'a pas eu lieu, vide sinon. Ne lève jamais : l'erreur qui y a
+        conduit prime."""
         try:
-            _, failing = self._call_xbp("BAPI_XBP_JOB_DELETE", alias, JOBNAME=name, JOBCOUNT=count,
-                                        EXTERNAL_USER_NAME=user)
+            with self._xbp_session(alias):
+                _, failing = self._call_xbp("BAPI_XBP_JOB_DELETE", alias, JOBNAME=name, JOBCOUNT=count,
+                                            EXTERNAL_USER_NAME=user)
             if failing:
-                logger.warn("Run %s/%s commencé puis refusé, suppression refusée aussi : %s"
-                            % (name, count, bapi_return.format_bapi_failure("BAPI_XBP_JOB_DELETE", failing)))
-            else:
-                logger.info("Run %s/%s commencé puis refusé : supprimé." % (name, count))
-        except Exception as error:  # noqa: BLE001 - jamais au prix de l'erreur d'origine
-            logger.warn("Run %s/%s commencé puis refusé, suppression impossible : %s" % (name, count, error))
+                return bapi_return.format_bapi_failure("BAPI_XBP_JOB_DELETE", failing, rollback_hint=False)
+            return "toujours dans TBTCO" if self._job_rows(name, alias, ("JOBCOUNT",), count) else ""
+        except Exception as error:   # noqa: BLE001 : rendu à l'appelant, qui le dit
+            return str(error)
 
     def _schedule_readback(self, alias: str, name: str, count: str, guard: dict[str, Any]) -> dict[str, Any]:
         """Relit le run et le confronte à la demande ; un écart lève en le nommant."""
-        rows = self._job_rows(name, alias, SCHEDULE_FIELDS, count)
+        rows = self._job_rows(name, alias, job_schedule.RUN_FIELDS, count)
         if not rows:
             raise AssertionError("XBP a répondu sans erreur, mais le run %s/%s est absent de TBTCO : "
                                  "planification NON constatée." % (name, count))
@@ -147,10 +206,9 @@ class RfcJobScheduleKeywords(RfcJobKeywords):
             for field in ("SDLSTRTDT", "SDLSTRTTM"):
                 if row.get(field) != header[field]:
                     gaps.append("%s %s lu, %s demandé" % (field, row.get(field), header[field]))
-            if guard["period_hours"] and (row.get("PERIODIC") != "X"
-                                          or int(row.get("PRDHOURS") or 0) != guard["period_hours"]):
-                gaps.append("périodicité %s/%s lue, %d heure(s) demandée(s)"
-                            % (row.get("PERIODIC"), row.get("PRDHOURS"), guard["period_hours"]))
+            if job_schedule.period_hours_of(row) != guard["period_hours"]:
+                gaps.append("période de %s heure(s) lue, %d demandée(s)"
+                            % (job_schedule.period_hours_of(row), guard["period_hours"]))
         if gaps:
             raise AssertionError("Run %s/%s relu dans TBTCO, mais il ne porte pas ce qui a été demandé : %s."
                                  % (name, count, "; ".join(gaps)))

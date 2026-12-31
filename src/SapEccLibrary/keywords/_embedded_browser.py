@@ -32,10 +32,12 @@ Prérequis (documentés, non automatisables depuis Robot) :
 from typing import TYPE_CHECKING, Any, Optional
 
 import os
+import time
 
+from robot.api import logger
 from robot.libraries.BuiltIn import BuiltIn
 
-from sapfx_common.polling import poll_until
+from sapfx_common.polling import poll_until, retry_until
 
 # Indicateurs Chromium ajoutés par WebView2 au démarrage : active le protocole
 # DevTools distant sur `port`. WebView2 ne lit cette variable qu'à la création
@@ -64,23 +66,28 @@ class EmbeddedBrowserKeywords:
         # Contrat du composite (SapEccLibrary), pour mypy seulement : les
         # keywords annotés (type GuiElementId) font vérifier leurs corps.
         def _timeout_secs(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _acquire_scripting_engine(self) -> Any: ...
         poll_interval: Any
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def enable_embedded_browser_debugging(self, port: int = _DEFAULT_CDP_PORT):
-        """Active le débogage distant CDP des contrôles WebView2 embarqués.
+        """Prépare SAP GUI à laisser les tests conduire les pages web affichées dans ses écrans.
 
-        Positionne ``WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`` dans l'environnement
-        du *process courant*. WebView2 ne lit cette variable qu'à la création
-        du contrôle : ce keyword doit donc être appelé AVANT `Open Sap Logon`
-        (ou tout lancement de SAP Logon/Business Client héritant de cet
-        environnement, p.ex. via la bibliothèque Process) : l'appeler après
-        coup n'a aucun effet sur un client déjà démarré.
+        Certains écrans SAP contiennent une page web, que les keywords ordinaires ne voient pas
+        (voir `Contrôles navigateur embarqués`). Ce keyword ouvre un accès à ces pages ; `Switch To
+        Embedded Browser Page` s'en sert ensuite.
 
-        Retourne le port effectif (à repasser à `Get Embedded Browser Page Id`
-        / `Switch To Embedded Browser Page` si vous changez la valeur par
-        défaut). Idempotent : les arguments déjà présents dans la variable sont
-        conservés, les nouveaux leur sont concaténés plutôt que de les écraser.
+        À appeler avant `Open Sap Logon` : SAP Logon ne lit ce réglage qu'à son démarrage. S'il
+        tourne déjà, le keyword n'a aucun effet et l'écrit dans un avertissement ; fermer SAP Logon,
+        puis le relancer.
+
+        Arguments :
+        - ``port`` : le numéro du port ouvert sur le poste, 4711 par défaut. En choisir un autre
+          quand celui-ci est déjà pris.
+
+        Rend ce numéro, à donner ensuite à `Switch To Embedded Browser Page` si on l'a changé. SAP
+        GUI doit aussi afficher ces pages avec Edge, dans ses options : _Interaction Design_,
+        _Control Settings_, _Browser Control_.
 
         Exemple :
         | ${port}=    `Enable Embedded Browser Debugging`
@@ -90,37 +97,39 @@ class EmbeddedBrowserKeywords:
         port = int(port)
         flags = _CDP_ARGS_TEMPLATE % port
         existing = os.environ.get(_WEBVIEW2_ENV_VAR, "").strip()
-        os.environ[_WEBVIEW2_ENV_VAR] = ("%s %s" % (existing, flags)).strip() if existing else flags
+        if flags not in existing:
+            os.environ[_WEBVIEW2_ENV_VAR] = ("%s %s" % (existing, flags)).strip()
+            if self._acquire_scripting_engine() is not None:
+                logger.warn(
+                    "SAP Logon is already running: it read its environment when it started, so its "
+                    "embedded browser controls will not open port %d. Close SAP Logon, then open it "
+                    "again after this keyword." % port)
         return port
 
     def get_embedded_browser_page_id(self, title, port: int = _DEFAULT_CDP_PORT,
                                      exact: bool = False, timeout=None,
                                      element: Optional[str] = None):
-        """Retourne l'id (catalogue Browser) de la page hébergée par le contrôle
-        WebView2 embarqué dont le titre correspond à ``title``.
+        """Trouve une page web affichée dans un écran SAP GUI, et rend son identifiant sans l'activer.
 
-        Se connecte au point de terminaison CDP ``http://localhost:<port>``
-        (``Connect To Browser`` de la bibliothèque Browser, ``use_cdp=True``)
-        s'il n'est pas déjà atteint, puis sonde le catalogue des pages jusqu'à
-        ``timeout`` (``default_timeout`` de la bibliothèque par défaut) : le
-        contrôle se rend de façon asynchrone après l'action SAP GUI qui
-        l'affiche.
+        Sert à vérifier qu'une page est bien là, ou à garder son identifiant pour plus tard. Pour
+        travailler dedans, `Switch To Embedded Browser Page` la trouve et l'active en un appel. La
+        suite doit importer la bibliothèque Browser, et avoir appelé `Enable Embedded Browser
+        Debugging` avant de lancer SAP Logon.
 
-        ``exact=False`` (défaut) : correspondance par sous-chaîne insensible à
-        la casse (les titres de page WebView2 embarquent souvent un suffixe
-        dynamique). Échoue en listant les titres de page réellement ouverts si
-        aucun ne correspond, erreur auto-corrigible.
+        Arguments :
+        - ``title`` : le titre de la page, ou une partie, sans tenir compte des majuscules. Beaucoup
+          de ces pages n'ont pas de titre : donner alors ``${EMPTY}`` et ``element``.
+        - ``port`` : le port donné à `Enable Embedded Browser Debugging`, 4711 par défaut.
+        - ``exact`` : ``True`` exige le titre entier.
+        - ``timeout`` : combien de temps attendre la page au plus ; sans lui, le délai par défaut
+          (voir `Attendre SAP`).
+        - ``element`` : un sélecteur de la bibliothèque Browser, ``css=#enterButton`` par exemple ;
+          seule compte la page qui porte cet élément.
 
-        ``element`` (un sélecteur de la bibliothèque Browser) ne retient que les
-        pages qui portent cet élément : la voie des pages SANS titre, comme le
-        dialogue de saisie des démos ABAP (``cl_demo_input``), où un titre vide
-        désigne toutes les pages. La page active de la bibliothèque Browser est
-        rendue telle qu'elle était. La recherche ne porte que sur le navigateur
-        que le pont a rattaché (une page web ouverte par la même suite n'est
-        jamais candidate), et une connexion tenue est réutilisée, jamais
-        rouverte. Si plusieurs pages restent candidates, le
-        keyword échoue en les listant (adresse et titre) : jamais la première
-        en silence.
+        Rend un texte de la forme ``page=...``, celui qu'attend ``Switch Page`` de Browser. Échoue
+        quand aucune page ne correspond, en donnant les titres ouverts, quand plusieurs
+        correspondent (préciser avec ``element``), et quand l'accès aux pages ne répond pas :
+        l'échec rappelle alors les trois réglages à vérifier.
 
         Exemple :
         | ${page}=    `Get Embedded Browser Page Id`    ${EMPTY}    element=css=#enterButton
@@ -128,6 +137,7 @@ class EmbeddedBrowserKeywords:
         """
         browser = self._browser()
         timeout_secs = self._timeout_secs(timeout)
+        deadline = time.monotonic() + timeout_secs
         exact = _as_bool(exact)
         self._last_page_check_error = None
         # La recherche ne porte que sur le navigateur que le PONT a rattaché : une
@@ -138,10 +148,10 @@ class EmbeddedBrowserKeywords:
         page_id = self._find_embedded_page_id(browser, title, exact, element) if bridged else None
         if page_id is None:
             if not bridged:
-                self._connect_to_embedded_browser(browser, port)
+                self._connect_to_embedded_browser(browser, port, timeout_secs)
             page_id = poll_until(
                 lambda: self._find_embedded_page_id(browser, title, exact, element),
-                timeout_secs, step=self.poll_interval)
+                max(0.0, deadline - time.monotonic()), step=self.poll_interval)
         if not page_id:
             titles = self._embedded_page_titles(browser)
             hint = ("\nPages ouvertes :\n%s" % "\n".join("  - %s" % t for t in titles)
@@ -163,11 +173,30 @@ class EmbeddedBrowserKeywords:
     def switch_to_embedded_browser_page(self, title, port: int = _DEFAULT_CDP_PORT,
                                         exact: bool = False, timeout=None,
                                         element: Optional[str] = None):
-        """Comme `Get Embedded Browser Page Id` (``element`` compris), puis active
-        cette page dans la bibliothèque Browser (``Switch Page``) : tous les
-        keywords Browser suivants (``Click``, ``Fill Text``, ``Get Text``...)
-        agissent alors sur le contrôle embarqué. Retourne l'id de la page
-        désormais active.
+        """Entre dans une page web affichée par SAP GUI : les keywords de la bibliothèque Browser
+        agissent alors dedans.
+
+        Après lui, ``Click``, ``Fill Text`` ou ``Get Text`` de Browser marchent dans cette page
+        comme sur un site ordinaire, et les keywords de cette bibliothèque continuent d'agir sur SAP
+        GUI. La suite doit importer Browser, et avoir appelé `Enable Embedded Browser Debugging`
+        avant de lancer SAP Logon.
+
+        Arguments :
+        - ``title`` : le titre de la page, ou une partie, sans tenir compte des majuscules. Sans
+          titre connu, donner ``${EMPTY}`` et ``element``.
+        - ``port`` : le port donné à `Enable Embedded Browser Debugging`, 4711 par défaut.
+        - ``exact`` : ``True`` exige le titre entier.
+        - ``timeout`` : combien de temps attendre la page au plus ; sans lui, le délai par défaut
+          (voir `Attendre SAP`).
+        - ``element`` : un sélecteur de Browser que seule cette page porte, ``css=#enterButton`` par
+          exemple.
+
+        Rend l'identifiant de la page, ``page=...``. Échoue dans les mêmes cas que `Get Embedded
+        Browser Page Id`.
+
+        Avant de quitter l'écran SAP qui porte la page, appeler `Disconnect From Embedded Browser`.
+        Sans cela, Browser s'arrête avec la page, et aucune autre page de SAP GUI n'est plus
+        accessible jusqu'à la fin du run.
 
         Exemple :
         | ${page}=    `Switch To Embedded Browser Page`    ${EMPTY}    element=css=#enterButton
@@ -179,25 +208,27 @@ class EmbeddedBrowserKeywords:
         return page_id
 
     def disconnect_from_embedded_browser(self) -> bool:
-        """Ferme la connexion CDP que le pont a ouverte vers le contrôle WebView2
-        embarqué, sans toucher au contrôle lui-même : à appeler AVANT le geste
-        SAP GUI qui referme l'écran portant le contrôle (un dialogue, un retour).
+        """Quitte la page web affichée par SAP GUI, sans la fermer.
 
-        Mesuré le 2026-10-21 sur SAP GUI 8.00 : si le contrôle disparaît pendant
-        que la bibliothèque Browser lui est rattachée, le processus Playwright de
-        celle-ci s'arrête (code 1) et toute connexion suivante échoue, si bien
-        qu'un second écran à contrôle embarqué du même run devient injoignable.
-        Déconnecté d'abord, le pont se reconnecte au contrôle suivant.
+        À appeler avant le geste SAP qui fait disparaître cette page : refermer un dialogue, revenir
+        en arrière, changer de transaction. Si la page disparaît pendant que la bibliothèque Browser
+        y est encore, celle-ci s'arrête, et tous ses keywords échouent ensuite. Quand c'est un clic
+        dans la page qui la referme, prendre `Click Embedded Browser Element And Disconnect`.
 
-        Seul le navigateur rattaché par le pont est fermé : un navigateur web
-        ouvert par la même suite reste ouvert. Rend ``True`` quand une connexion
-        a été fermée, ``False`` quand le pont n'en tenait aucune.
+        Les navigateurs ouverts par la suite pour des pages ordinaires ne sont pas touchés. `Switch
+        To Embedded Browser Page` entre de nouveau dans une page quand il le faut.
+
+        Rend vrai quand il y avait une page à quitter, faux sinon : on peut donc l'appeler dans un
+        teardown sans condition.
 
         Exemple :
         | ${page}=    `Switch To Embedded Browser Page`    ${EMPTY}    element=css=#enterButton
         | ${closed}=    `Disconnect From Embedded Browser`
         | Should Be True    ${closed}
         """
+        # si le contrôle WebView2 disparaît pendant que Browser y est rattachée, le processus
+        # Playwright s'arrête (code 1) et toute connexion suivante échoue. Seul le navigateur
+        # rattaché par le pont est fermé.
         browser_id = getattr(self, "_embedded_browser_id", None)
         if not browser_id:
             return False
@@ -207,29 +238,33 @@ class EmbeddedBrowserKeywords:
 
     def click_embedded_browser_element_and_disconnect(self, selector: str,
                                                       delay: str = "0.5s") -> bool:
-        """Clique ``selector`` dans la page active du contrôle embarqué quand ce
-        clic REFERME le contrôle (un formulaire qui poste vers ``SAPEVENT``, le
-        bouton qui valide un dialogue SAP), en déconnectant le pont AVANT que le
-        contrôle ne disparaisse.
+        """Clique dans une page web de SAP GUI quand ce clic doit la faire disparaître.
 
-        Un ``Click`` de la bibliothèque Browser attend la navigation que la
-        soumission déclenche ; pendant ce temps SAP GUI détruit le contrôle, le
-        processus Playwright s'arrête (code 1) et la déconnexion n'est plus
-        possible (mesuré le 2026-10-21). Ici le clic est ARMÉ dans la page (un
-        minuteur de ``delay``, exécuté par le contrôle lui-même), puis le pont se
-        déconnecte aussitôt : la déconnexion, locale, dispose de toute la marge
-        de ``delay`` (0,5 s par défaut) ; un pont perdu malgré elle ferait
-        échouer le geste suivant, jamais un faux vert. L'élément est cherché AVANT toute déconnexion : absent, le
-        keyword échoue sans rien avoir déclenché. Rend ``True`` AVANT que le clic
-        ne parte : l'appelant attend ensuite ACTIVEMENT l'effet côté SAP (la
-        fenêtre du contrôle remplacée ou refermée), jamais une pause fixe, et ne
-        se rattache pas à la page entre-temps (elle peut encore être affichée).
+        C'est le cas d'un bouton de validation qui referme le dialogue SAP où la page s'affiche. Un
+        ``Click`` ordinaire de la bibliothèque Browser resterait attaché à une page détruite, et
+        Browser s'arrêterait. Ce keyword programme le clic, quitte la page, et le clic part juste
+        après. Pour tout autre clic dans la page, prendre ``Click``.
+
+        Arguments :
+        - ``selector`` : l'élément à cliquer, écrit comme pour la bibliothèque Browser,
+          ``css=#enterButton`` par exemple. La page doit être active : `Switch To Embedded Browser
+          Page` vient avant.
+        - ``delay`` : le temps laissé entre la programmation et le clic, une demi-seconde par
+          défaut.
+
+        Rend vrai avant que le clic ne parte. Il ne dit donc rien du résultat : attendre ensuite
+        l'effet dans SAP, avec `Modal Window Should Not Be Open` ou `Current Screen Should Be`, et
+        ne pas revenir dans la page entre-temps. Échoue, sans rien avoir déclenché, quand l'élément
+        n'est pas dans la page.
 
         Exemple :
         | ${page}=    `Switch To Embedded Browser Page`    ${EMPTY}    element=css=#enterButton
         | ${armed}=    `Click Embedded Browser Element And Disconnect`    selector=css=#enterButton
         | Should Be True    ${armed}
         """
+        # un ``Click`` ordinaire attend la navigation pendant que SAP GUI détruit le contrôle ; le
+        # clic est donc armé dans la page par un minuteur, et la déconnexion locale dispose de
+        # ``delay`` pour passer avant lui.
         browser = self._browser()
         delay_ms = max(0, int(round(self._timeout_secs(delay) * 1000)))
         armed = browser.evaluate_javascript(
@@ -255,18 +290,22 @@ class EmbeddedBrowserKeywords:
                 "Embedded browser keywords need the Browser library imported "
                 "in the suite (`Library    Browser`). Original error: %s" % err)
 
-    def _connect_to_embedded_browser(self, browser, port):
+    def _connect_to_embedded_browser(self, browser, port, timeout_secs):
+        """Le port n'écoute qu'une fois le premier contrôle WebView2 créé : une
+        connexion refusée se retente dans le budget de l'appelant."""
+        endpoint = "http://localhost:%d" % int(port)
         try:
-            self._embedded_browser_id = browser.connect_to_browser(
-                "http://localhost:%d" % int(port), use_cdp=True)
+            self._embedded_browser_id = retry_until(
+                lambda: browser.connect_to_browser(endpoint, use_cdp=True),
+                timeout_secs, step=self.poll_interval)
         except Exception as err:
             raise RuntimeError(
                 "Could not reach the embedded browser control's CDP endpoint "
-                "at http://localhost:%s. Checklist: SAP GUI options -> "
+                "at http://localhost:%s within %.1fs. Checklist: SAP GUI options -> "
                 "Interaction Design -> Control Settings -> Browser Control = "
                 "Edge; `Enable Embedded Browser Debugging` called BEFORE the "
                 "SAP client started; the transaction/screen rendering the "
-                "control is open. Original error: %s" % (port, err))
+                "control is open. Original error: %s" % (port, timeout_secs, err))
 
     def _embedded_pages(self, browser):
         bridged = getattr(self, "_embedded_browser_id", None)

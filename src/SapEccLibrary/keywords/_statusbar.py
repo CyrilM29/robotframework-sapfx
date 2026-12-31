@@ -18,6 +18,7 @@ from robot.api import logger
 from robot.utils import timestr_to_secs
 
 from sapfx_common import touch_log
+from sapfx_common.com_safety import SessionDisconnectedError, raise_if_session_is_lost
 from sapfx_common.polling import poll_until
 from sapfx_common.robot_args import OptionalNameListInput, as_name_list
 from sapfx_common.transaction_code import TransactionCodeInput
@@ -60,11 +61,15 @@ class StatusBarKeywords:
         return parameters
 
     def _read_status_identity(self):
-        status = self.session.findById(_STATUSBAR)
-        return message_identity(
-            getattr(status, "MessageType", ""), getattr(status, "MessageId", ""),
-            getattr(status, "MessageNumber", ""), getattr(status, "Text", ""),
-            self._statusbar_parameters(status))
+        try:
+            status = self.session.findById(_STATUSBAR)
+            return message_identity(
+                getattr(status, "MessageType", ""), getattr(status, "MessageId", ""),
+                getattr(status, "MessageNumber", ""), getattr(status, "Text", ""),
+                self._statusbar_parameters(status))
+        except (AttributeError, com_error) as exc:
+            raise_if_session_is_lost(exc, "la barre de statut ne se lit pas")
+            raise
 
     def _wait_for_status_identity(self, accept, timeout):
         """Relit la barre jusqu'à une identité que ``accept`` admet, au plus
@@ -78,6 +83,8 @@ class StatusBarKeywords:
             reads += 1
             try:
                 last.update(identity=self._read_status_identity(), error=None)
+            except SessionDisconnectedError:    # rien ne la ramènera
+                raise
             except Exception as exc:    # noqa: BLE001 (relue, puis relevée au délai)
                 last["error"] = exc
                 return False
@@ -95,45 +102,60 @@ class StatusBarKeywords:
         return last["identity"]
 
     def get_status_message_identity(self, timeout=None):
-        """L'IDENTITÉ du message de la barre de statut : dict JSON-safe
-        ``{type, class, number, identity, text, parameters}`` où ``identity``
-        vaut ``MO/E/402`` (classe/type/numéro, la forme du canal RFC) et reste
-        VIDE quand aucun message n'est affiché. ``class`` est la classe de
-        message ABAP (``MessageId``, padding de champ retiré : ``MO``),
-        ``number`` son numéro, ``parameters`` les variables ``&`` ; ``text``
-        n'est là que pour le lecteur. C'est l'ancre locale-safe d'un refus
-        EXACT, là où `Get Status Message` ne donne que le type.
+        """Lit le message de la barre de statut, avec sa classe et son numéro.
 
-        ``timeout`` (``10s``) relit la barre tant qu'aucun message n'y est,
-        au plus ce délai : à donner après un geste qui DOIT répondre par un
-        message (une sauvegarde), la barre pouvant être lue vide alors que
-        SAP a déjà fait le travail (mesuré le 2026-12-24 sur OB08). Sans
-        ``timeout``, une seule lecture. Au délai, la dernière lecture est
-        rendue, identité vide, jamais une erreur : l'appelant juge. Un message
-        resté du geste PRÉCÉDENT est rendu aussitôt : quand le message attendu
-        est connu, préférer `Status Message Should Be` avec ``timeout``.
+        La barre de statut est la ligne de messages en bas de l'écran SAP GUI. Son texte est
+        traduit, mais chaque message porte une classe et un numéro qui sont les mêmes dans toutes
+        les langues : ``MO`` et ``402`` pour une table inconnue dans SE16. Pour vérifier un message
+        connu, prendre `Status Message Should Be`. Quand seul le type compte, `Get Status Message`
+        suffit.
+
+        Arguments :
+        - ``timeout`` : combien de temps attendre qu'un message s'affiche, ``10s`` par exemple. À
+          donner après un enregistrement, dont le message peut tarder. Sans lui, la barre est lue
+          une seule fois.
+
+        Rend un dictionnaire :
+        - ``type`` : ``S`` succès, ``W`` avertissement, ``E`` erreur, ``I`` information, ``A``
+          abandon ;
+        - ``class`` et ``number`` : la classe et le numéro du message ;
+        - ``identity`` : les trois réunis, ``MO/E/402``, vide quand aucun message n'est affiché ;
+        - ``text`` : le texte affiché ;
+        - ``parameters`` : les valeurs insérées dans le texte, un nom de table par exemple.
+
+        Sans message, le keyword n'échoue pas, même au bout du délai : vérifier ``identity``. Un
+        message laissé par le geste précédent est rendu aussitôt.
 
         Exemple :
         | ${message}=    `Get Status Message Identity`    timeout=5s
         | Should Be Equal    ${message}[identity]    MO/E/402
         | Should Be Equal    ${message}[parameters][0]    ZZ_NO_SUCH_TABLE
         """
+        # après un enregistrement, la barre peut être lue vide alors que SAP a déjà fait le travail
+        # : c'est la raison d'être de `timeout`.
         if timeout is None:
             return self._read_status_identity()
         return self._wait_for_status_identity(lambda identity: bool(identity["identity"]), timeout)
 
     def status_message_should_be(self, message_class, message_number, message_type=None,
                                  timeout=None):
-        """Échoue si la barre de statut ne porte pas le message de classe
-        ``message_class`` et de numéro ``message_number`` (et du type
-        ``message_type`` quand il est donné) : ``Status Message Should Be    MO
-        402    E``. L'échec nomme l'attendu, l'identité lue et son texte, ou
-        dit qu'aucun message n'est affiché. Retourne l'identité lue.
+        """Vérifie quel message s'affiche dans la barre de statut, par sa classe et son numéro.
 
-        ``timeout`` (``10s``) relit la barre jusqu'à CE message, au plus ce
-        délai : à donner après une sauvegarde, dont le message peut n'arriver
-        qu'une fois le travail fait, ou quand le message du geste précédent
-        est encore affiché. Sans ``timeout``, une seule lecture.
+        La barre de statut est la ligne de messages en bas de l'écran SAP GUI. Le texte d'un message
+        est traduit, sa classe et son numéro non. Pour les trouver, provoquer le message une fois et
+        appeler `Get Status Message Identity`.
+
+        Arguments :
+        - ``message_class`` : la classe du message, ``MO`` par exemple.
+        - ``message_number`` : son numéro, ``402`` par exemple. ``2`` et ``002`` se valent.
+        - ``message_type`` : son type : ``S`` succès, ``W`` avertissement, ``E`` erreur, ``I``
+          information, ``A`` abandon. Sans lui, tous conviennent.
+        - ``timeout`` : combien de temps attendre ce message, ``10s`` par exemple. À donner après un
+          enregistrement, ou quand l'ancien message est peut-être encore affiché. Sans lui, la barre
+          est lue une seule fois.
+
+        Rend le message lu, un dictionnaire comme celui de `Get Status Message Identity`. L'échec
+        donne le message attendu et celui qui est affiché, avec son texte.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    ZZ_NO_SUCH_TABLE
@@ -154,38 +176,36 @@ class StatusBarKeywords:
     def transaction_start_should_be_refused(
             self, transaction: TransactionCodeInput,
             accepted_identities: OptionalNameListInput = None):
-        """Lance ``transaction`` et échoue sauf si son LANCEMENT est refusé :
-        la transaction active n'est pas celle demandée et la barre de statut
-        porte un message de type ``E`` ou ``A``. Rend l'identité du refus
-        (celle de `Get Status Message Identity`) complétée de l'écran où la
-        session est restée (``program``, ``screen_number``, ``transaction``).
+        """Vérifie que SAP refuse à l'utilisateur connecté de lancer une transaction.
 
-        C'est le constat d'un refus d'autorisation au lancement (``S_TCODE``
-        absent), là où `Run Transaction` échoue en capturant l'écran : un refus
-        ATTENDU ne doit ni passer par une erreur rattrapée dans la suite, ni
-        produire une capture dans un run vert. Une transaction qui démarre
-        échoue en le disant ; un refus de type ``S`` ou ``W`` aussi (une
-        transaction inexistante répond en ``S``, ce n'est pas un refus de
-        droits).
+        C'est le test d'un droit absent. Se connecter avec l'utilisateur à tester, puis appeler ce
+        keyword : il lance la transaction et échoue si elle s'ouvre. Pour lancer une transaction qui
+        doit s'ouvrir, prendre `Run Transaction`.
 
-        La session doit être restée sur son écran de départ, sans dialogue
-        ouvert : une transaction qui démarre puis redirige ailleurs avec un
-        message ``E`` n'est pas un refus de lancement.
+        Arguments :
+        - ``transaction`` : le code de la transaction, ``SU01`` par exemple.
+        - ``accepted_identities`` : les messages de refus acceptés, en liste ou séparés par des
+          virgules. Le même refus en a deux selon l'écran de départ : ``S#/E/077`` depuis le menu
+          SAP Easy Access, ``00/E/172`` depuis un écran vide. Sans lui, tout message d'erreur
+          convient.
 
-        Limite connue : un message identique resté d'un essai précédent sur le
-        même écran ne se distingue pas d'un refus neuf ; le paramètre du
-        message (le code de transaction) est à confronter par l'appelant.
+        Rend le message du refus, un dictionnaire comme celui de `Get Status Message Identity`, avec
+        en plus l'écran où SAP est resté : ``program``, ``screen_number`` et ``transaction``.
 
-        ``accepted_identities`` (liste ou chaîne à virgules) restreint les
-        identités admises. Le même refus en porte deux selon l'écran de départ,
-        mesuré le 2026-10-07 sur la 758 : ``S#/E/077`` depuis l'accueil SAP
-        Easy Access, ``00/E/172`` depuis l'écran vide ``S000``.
+        Échoue quand la transaction s'ouvre, quand SAP change d'écran ou affiche une fenêtre, et
+        quand le message n'est pas une erreur. Une transaction qui n'existe pas échoue donc aussi :
+        SAP répond par un message de type ``S``, qui ne prouve rien sur les droits.
+
+        Un refus identique, resté affiché après un essai précédent, serait pris pour le nouveau.
+        Comparer ``parameters``, qui contient le code de la transaction refusée.
 
         Exemple :
         | ${refusal}=    `Transaction Start Should Be Refused`    SEPM_SO
         | ...    accepted_identities=S#/E/077,00/E/172
         | Should Be Equal    ${refusal}[parameters][0]    SEPM_SO
         """
+        # le même refus porte deux identités selon l'écran de départ, `S#/E/077` depuis SAP Easy
+        # Access et `00/E/172` depuis l'écran vide S000, d'où une liste d'identités admises.
         code = str(transaction).strip()
         okcode = code if self._has_nav_prefix(code) else "/n" + code
         expected = code[2:] if self._has_nav_prefix(code) and len(code) > 2 else code

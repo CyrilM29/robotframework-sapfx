@@ -38,7 +38,34 @@
     }
     return forms;
   }
-  function wcTagMatches(tag, wanted) {
+  // Le nom de COMPOSANT d'un hôte. Chaque UI5 Web Component porte son nom pur en
+  // attribut (`<ui5-button-ad055745 ui5-button>`), suffixé ou non : 71 composants
+  // sur 71 au Demo Kit, 2 sur 2 sur une page React (2026-12-27). Sans lui, rien ne
+  // distingue un suffixe de scoping d'un autre composant de la famille. Vide quand
+  // l'hôte ne le porte pas (composant non défini, version sans cet attribut).
+  function wcPureName(el) {
+    const tag = el.tagName.toLowerCase();
+    let pure = '';
+    el.getAttributeNames().forEach(function (name) {
+      const known = WC_PREFIXES.some(function (p) { return name.lastIndexOf(p, 0) === 0; });
+      if (known && name.length > pure.length &&
+          (tag === name || tag.lastIndexOf(name + '-', 0) === 0)) pure = name;
+    });
+    return pure;
+  }
+  // Ce que le recorder écrit : jamais le suffixe de scoping, qui change à chaque
+  // build du site et rendrait la ligne enregistrée injouable au suivant.
+  function wcRecordedTag(el) { return wcPureName(el) || el.tagName.toLowerCase(); }
+  // Un hôte qui dit son nom se compare EXACTEMENT : par préfixe, `tag=ShellBar`
+  // désignait aussi ShellBarItem et ShellBarSearch (sept éléments au lieu d'un).
+  // Le tag complet, suffixe compris, reste accepté (lignes enregistrées avant).
+  function wcNameMatches(el, wanted) {
+    const tag = el.tagName.toLowerCase();
+    const pure = wcPureName(el);
+    if (!pure) return wcTagMatches(tag, wanted);
+    return wcKebab(wanted) === tag || wcTagCandidates(wanted).indexOf(pure) !== -1;
+  }
+  function wcTagCandidates(wanted) {
     const want = wcKebab(wanted);
     const candidates = [];
     let prefixed = false;
@@ -54,15 +81,18 @@
         }
       }
     }
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      if (tag === c || tag.lastIndexOf(c + '-', 0) === 0) return true;
-    }
-    return false;
+    return candidates;
+  }
+  function wcTagMatches(tag, wanted) {
+    return wcTagCandidates(wanted).some(function (c) {
+      return tag === c || tag.lastIndexOf(c + '-', 0) === 0;
+    });
   }
   function wcVisible(el) {
     const r = el.getBoundingClientRect();
-    return !!(r.width || r.height);
+    if (!r.width && !r.height) return false;
+    // Un en-tête de page replié par le défilement garde sa place, et UI5 en cache le contenu.
+    try { return window.getComputedStyle(el).visibility !== 'hidden'; } catch (e) { return true; }
   }
   // Les primitives de franchissement des frontières de shadow root
   // (`deepQueryAll`, `deepParent`, `wcCssPath`, `piercingQueryAll`) vivent
@@ -72,7 +102,7 @@
     const tag = el.tagName.toLowerCase();
     if (tag.indexOf('-') === -1) return false;         // pas un custom element
     if (sel.tag) {
-      if (!wcTagMatches(tag, sel.tag)) return false;
+      if (!wcNameMatches(el, sel.tag)) return false;
     } else {
       let known = false;                                // sans tag : préfixes connus seulement
       for (let i = 0; i < WC_PREFIXES.length; i++) {
@@ -135,7 +165,7 @@
   function captureWc(node) {
     const el = closestWcElement(node);
     if (!el) return null;
-    const rec = { tag: el.tagName.toLowerCase() };
+    const rec = { tag: wcRecordedTag(el) };
     const txt = wsCollapse(el.textContent).slice(0, 80);
     if (txt) rec.text = txt;
     return rec;
@@ -202,14 +232,26 @@
     }
     return out.length ? out : piercingQueryAll(css);
   }
+  // Un texte donné SEUL est aussi celui de tous les blocs autour, la page en premier : seul
+  // l'élément le plus profond qui le porte est désigné, jamais ce qui ne s'affiche pas.
+  const NOT_SHOWN = /^(html|head|title|script|style|template|noscript)$/i;
+  function deepestWithText(text) {
+    const carriers = deepQueryAll().filter((el) => valueMatches(wsCollapse(el.textContent), text));
+    const around = new Set();
+    carriers.forEach((el) => {
+      for (let up = deepParent(el); up && !around.has(up); up = deepParent(up)) around.add(up);
+    });
+    return carriers.filter((el) => !around.has(el) && !NOT_SHOWN.test(el.tagName));
+  }
   function resolveByDom(selJson) {
     const sel = JSON.parse(selJson);
     if (sel.css) {
-      // CSS invalide : aucune correspondance (l'échec du keyword mentionne
-      // cette cause). Validé UNE fois ici, avant tout parcours.
-      try { document.querySelectorAll(sel.css); } catch (e) { return []; }
+      // Un CSS que le navigateur refuse ne désignera jamais rien : dit, et non rendu vide.
+      try { document.querySelectorAll(sel.css); }
+      catch (e) { return { what: 'Sélecteur CSS', refused: String((e && e.message) || e) }; }
     }
-    const nodes = domCandidates(sel.css);
+    const textAlone = !!sel.text && Object.keys(sel).length === 1;
+    const nodes = textAlone ? deepestWithText(sel.text) : domCandidates(sel.css);
     const out = [];
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
@@ -397,6 +439,13 @@
                      controlMetadata: controlMetadata,
                      openPopups: openPopups, dialogButton: dialogButton,
                      dateText: dateText, dateValue: dateValue,
+                     dropdownState: dropdownState, valueHelpState: valueHelpState,
+                     valueHelpFieldTexts: valueHelpFieldTexts,
+                     checkedState: checkedState, tabBarState: tabBarState,
+                     visibleNames: visibleNames, describeControls: describeControls,
+                     fieldState: fieldState, allFields: allFields, namedFields: namedFields,
+                     tableRows: tableRows, tableRowsFrom: tableRowsFrom, tablePlace: tablePlace, markTableRows: markTableRows, nearestNamed: nearestNamed, foldedHeaderButtons: foldedHeaderButtons, tableAdvance: tableAdvance, guardRowClick: guardRowClick,
+                     rowClickOutcome: rowClickOutcome,
                      idleState: idleState, getMessages: getMessages,
                      captureSid: captureSid, highlightInfo: highlightInfo };
 })();

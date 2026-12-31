@@ -31,40 +31,82 @@ class MenuKeywords:
         def wait_until_busy_done(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def list_menu_items(self, window: GuiElementIdInput = "wnd[0]"):
-        """Les entrées de la barre de menus de ``window`` : liste de dicts
-        ``{id, text, positions, path}`` dans l'ordre de perception (``path``
-        = positions jointes par ``>``, rejouable par `Select Menu Item`).
+        """Liste toutes les entrées de la barre de menus, sous-menus compris.
+
+        Sert à trouver le chemin à donner à `Select Menu Item`, par les textes ou par les positions.
+        Aucun menu n'est ouvert : la lecture ne change rien à l'écran.
+
+        Arguments :
+        - ``window`` : la fenêtre qui porte les menus, ``wnd[0]`` par défaut, la principale.
+
+        Rend une liste de dictionnaires, un par entrée, avec les clés :
+        - ``id`` : l'identifiant de l'entrée ;
+        - ``text`` : son texte, traduit ;
+        - ``positions`` : sa place à chaque niveau, comptée à partir de 0 ;
+        - ``path`` : ces places sous la forme ``4 > 11``, à donner telle quelle à `Select Menu
+          Item`.
+
+        Échoue quand une fenêtre modale recouvre la fenêtre principale, dont SAP cache alors les
+        menus : la refermer d'abord avec `Dismiss Modal Window`. Une liste vide veut donc dire que
+        l'écran n'a pas de menu.
 
         Exemple :
         | ${items}=    `List Menu Items`
         | Should Be Equal    ${items}[0][id]    wnd[0]/mbar/menu[0]
         """
-        return describe_menu(menu_items_from_elements(self._screen_elements(), window))
+        return describe_menu(self._menu_items(window))
+
+    def _menu_items(self, window):
+        items = menu_items_from_elements(self._screen_elements(), window)
+        if not items:
+            self._fail_if_a_modal_covers(window, "La barre de menus")
+        return items
 
     def resolve_menu_item(self, path, window: GuiElementIdInput = "wnd[0]"):
-        """L'id du ``GuiMenu`` désigné par ``path`` (``System > Status``,
-        ``4 > 11``, ou mixte), résolu niveau par niveau sur la barre PERÇUE ;
-        échec actionnable listant les entrées du niveau fautif.
+        """Trouve l'identifiant d'une entrée de menu, sans la cliquer.
+
+        Utile pour noter un identifiant, le même dans toutes les langues, à partir du texte qu'on
+        lit. `Click Element` clique ensuite l'entrée. Pour la trouver et la cliquer en une fois,
+        prendre `Select Menu Item`.
+
+        Arguments :
+        - ``path`` : le chemin, un niveau après l'autre, séparés par ``>`` : ``System > Status``. Le
+          début de chaque texte suffit, sans distinction de majuscules. Une place comptée à partir
+          de 0 convient aussi : ``4 > 11``.
+        - ``window`` : la fenêtre qui porte les menus, ``wnd[0]`` par défaut, la principale.
+
+        Rend l'identifiant, ``wnd[0]/mbar/menu[5]/menu[11]`` par exemple. Échoue quand un niveau ne
+        se trouve pas ou correspond à plusieurs entrées, en listant celles de ce niveau. Échoue
+        aussi tant qu'une fenêtre modale recouvre la fenêtre principale.
 
         Exemple :
         | ${entry}=    `Resolve Menu Item`    System > Status
         | Should Be Equal    ${entry}    wnd[0]/mbar/menu[5]/menu[11]
         """
-        items = menu_items_from_elements(self._screen_elements(), window)
+        items = self._menu_items(window)
         if not items:
             raise ValueError("Aucune entrée de menu perçue sous '%s/mbar'." % window)
         return resolve_menu_path(items, str(path)).id
 
     def select_menu_item(self, path, window: GuiElementIdInput = "wnd[0]"):
-        """Sélectionne l'entrée de menu désignée par ``path`` (`Resolve Menu
-        Item` puis `Click Element`, qui appelle ``Select()`` sur un GuiMenu) et
-        attend la fin de l'aller-retour. Retourne l'id sélectionné (à
-        journaliser dans le page object : c'est lui qui est stable).
+        """Clique une entrée de la barre de menus, désignée par son chemin.
 
-        Une entrée DÉSACTIVÉE (mesuré le 2026-10-25 sur la 754 : « Create >
-        Organization » de BP pour un utilisateur sans droit de création) fait
-        échouer ``Select()`` par une erreur COM ; l'échec nomme alors l'entrée et
-        dit qu'elle est désactivée, au lieu de laisser fuir l'erreur brute.
+        Pour une action qui a aussi un bouton ou une touche, `Click Button By Label` et `Send Vkey`
+        vont plus vite. Le menu reste utile pour ce qui n'existe que là.
+
+        Arguments :
+        - ``path`` : le chemin, un niveau après l'autre, séparés par ``>`` : ``System > Status``. Le
+          début de chaque texte suffit, sans distinction de majuscules. Les textes sont traduits :
+          pour une suite jouée en plusieurs langues, donner les places, comptées à partir de 0 (``4
+          > 11``). `List Menu Items` donne les deux.
+        - ``window`` : la fenêtre qui porte les menus, ``wnd[0]`` par défaut, la principale.
+
+        Le keyword attend la réponse de SAP. Rend l'identifiant de l'entrée cliquée.
+
+        Échoue quand un niveau ne se trouve pas, en listant les entrées de ce niveau, quand une
+        fenêtre modale recouvre la fenêtre principale, et quand l'entrée est grisée. Une entrée
+        grisée l'est souvent faute de droits ou parce que l'écran ne s'y prête pas. Les places
+        changent d'une transaction à l'autre et peuvent changer avec la version de SAP.
 
         Exemple :
         | `Select Menu Item`    System > Status

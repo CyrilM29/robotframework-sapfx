@@ -57,6 +57,8 @@ d'essai comme l'image Docker A4H tournent généralement sur un kernel non
 patché : les garder sur un réseau isolé, n'activer le service `webgui` que
 sur des systèmes de test, et ne jamais l'exposer au-delà du segment de test.
 
+## 2. Versant poste (SAP GUI for Windows)
+
 ### Niveau de patch : chiffrement de l'historique de saisie (CVE-2025-0055)
 
 Jusqu'en janvier 2025, SAP GUI for Windows stockait l'**historique de saisie**
@@ -75,8 +77,9 @@ posée dans le profil Windows. Sur un poste de test : **Options → Local Data �
 History → désactiver**, et purger les fichiers `SAPHistory*.db` existants.
 
 **Préflight :** `Client Security Should Be Hardened` échoue si le client est
-vulnérable à la CVE ou si des bases d'historique sont présentes
-(`allow_input_history=True` pour tolérer en connaissance de cause) ;
+vulnérable à la CVE, si des bases d'historique sont présentes
+(`allow_input_history=True` pour tolérer en connaissance de cause), ou si la
+version de SAP GUI n'a pas pu être lue (s'attacher d'abord à SAP Logon) ;
 `Get Client Security Status` retourne la posture complète en lecture seule
 (y compris à travers rf-mcp).
 
@@ -111,7 +114,7 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
   `-v "SAP_PASSWORD: Secret:…"`. Un `Secret` est masqué partout (même un log
   TRACE n'affiche que `<secret>`) et tous les keywords des trois
   bibliothèques qui acceptent un mot de passe le prennent (`Input Password`,
-  `Open Sap Session`, `Open Api Session`, `Open Rfc Connection`,
+  `Log In To Sap`, `Open Sap Session`, `Open Api Session`, `Open Rfc Connection`,
   `Log In Via Identity Provider`, `Fill Ui5 Input`, `Fill Dom Input`,
   `Fill Wc Input`, `Fill Sid Input`), en ne le déballant qu'à la frontière
   COM/HTTP, ou en le passant à `Fill Secret` de la bibliothèque Browser côté
@@ -165,15 +168,22 @@ vulnérable à la CVE ou si des bases d'historique sont présentes
   (`SapFioriLibrary` ne le lit pas : un clic dans le navigateur n'est pas
   couvert) : `read_only` refuse toute écriture, `full` (le défaut) laisse
   passer les écritures et les journalise. Une écriture est le geste
-  d'enregistrement à l'écran (touche virtuelle 11, bouton `tbar[0]/btn[11]`),
+  d'enregistrement à l'écran (touche virtuelle 11, bouton `tbar[0]/btn[11]`, et
+  depuis le 2026-12-27 tout bouton qui porte l'icône d'enregistrement, ou la
+  touche qui le presse : le dialogue de création d'un ordre de transport
+  enregistre par Entrée),
   une méthode HTTP autre que `GET`/`HEAD`, ou un module RFC hors de la liste
   blanche de lecture (un appel RFC synchrone valide en base à son retour, donc
   refuser le seul commit ne protégerait rien). La politique lue dans
   l'environnement est verrouillée, et son empreinte SHA-256 accompagne chaque
   entrée du journal d'audit (fichier JSONL cumulatif avec `SAPFX_AUDIT_LOG`,
   décisions et cibles nommées seulement, jamais une valeur). Qui tient le
-  poste peut le contourner, et un bouton qui valide sans le geste
-  d'enregistrement n'est pas reconnu : la barrière reste l'autorisation SAP de
+  poste peut le contourner. Ne sont pas reconnus à l'écran : une suppression qui
+  écrit aussitôt, une entrée de menu, un bouton de la barre d'un contrôle (une
+  grille ALV), un « Oui » répondu à une question. `read_only` n'empêche pas non
+  plus la trace technique qu'un programme laisse derrière lui, comme le journal
+  d'application d'une extraction de test RSA3 : il protège les données, pas les
+  journaux. La barrière reste l'autorisation SAP de
   l'utilisateur de test, que ce garde-fou complète sans jamais la remplacer.
   Les listes de transactions valent aussi pour une transaction jouée par RFC
   (`Call Rfc` sur `ABAP4_CALL_TRANSACTION`). Poser une politique depuis une

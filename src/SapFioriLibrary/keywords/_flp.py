@@ -33,6 +33,25 @@ from sapfx_common.argument_types import FlpIntentInput
 from typing import Literal
 
 
+def _location_matches(location: dict, target: dict, wanted: dict) -> bool:
+    """L'adresse lue remplit chaque critère donné ; les paramètres d'intent en trop dans
+    l'adresse ne gênent pas, ceux que l'appelant a donnés doivent y être."""
+    if "intent" in wanted and (
+            location["intent"] != target["intent"]
+            or not target["intent_params"].items() <= location["intent_params"].items()):
+        return False
+    host = str(location["host"])
+    fragment = wanted.get("fragment", "")
+    if fragment and not fragment.strip("#/"):
+        # « / » est dans presque toutes les adresses : seul, il désigne la première page de l'application.
+        route = location["app_route"] if location["intent"] else location["fragment"]
+        if route.partition("?")[0].strip("/"):
+            return False
+        fragment = ""
+    return (fragment in location["fragment"]
+            and wanted.get("host", host) in (host, host.split(":")[0]))
+
+
 class FlpKeywords(FioriBase):
     """Mixin compose dans :class:`SapFioriLibrary` (voir ce module).
     Suppose la page active de Browser accessible via ``self._browser()``
@@ -43,19 +62,31 @@ class FlpKeywords(FioriBase):
     #  réimplémentés sur nos moteurs, jamais portés verbatim)
 
     def open_fiori_app(self, intent: FlpIntentInput, **params):
-        """Navigue le launchpad vers un *intent sémantique*
-        ``SemanticObject-action`` (``Shell-home``, ``SalesOrder-manage`` …),
-        paramètres nommés émis en query string (``Open Fiori App
-        SalesOrder-manage    SalesOrder=1234`` vise
-        ``#SalesOrder-manage?SalesOrder=1234``).
+        """Ouvre une application du launchpad par son adresse, sans passer par sa tuile.
 
-        C'est la voie STABLE de navigation FLP : le hash d'intent survit aux
-        réorganisations de catalogue, au thème et à la langue, contrairement
-        au clic de tuile par titre (`Open App` de la resource, qui reste la
-        voie « comme l'utilisateur »). Intent invalide = échec immédiat avec
-        la forme attendue. Ne fait QUE naviguer : enchaîner avec
-        ``Wait For UI5 Ready`` (le keyword resource `Open App By Intent`
-        fait les deux).
+        Le launchpad est la page d'accueil des applications SAP Fiori ; une tuile y ouvre une
+        application. Chaque application y a une adresse, l'intent, qui reste la même quand la tuile
+        change de place, de titre ou de langue. C'est donc la façon la plus stable de l'ouvrir. Pour
+        tester la tuile elle-même, cliquer dessus avec `Click Ui5 Control`.
+
+        Arguments :
+        - ``intent`` : l'adresse de l'application dans le launchpad, ``SalesOrder-manage`` par
+          exemple (un objet, un tiret, une action). La copier dans la barre d'adresse, après le
+          ``#``.
+        - ``params`` : les paramètres de l'application, en arguments nommés : ``SalesOrder=1234``.
+
+        Une adresse copiée avec ses paramètres s'emploie telle quelle, en nommant l'argument :
+        ``intent=SalesOrder-manage?SalesOrder=1234``. Sans ``intent=``, Robot Framework prend le
+        premier signe ``=`` pour celui d'un argument nommé. Le même paramètre donné des deux façons
+        avec deux valeurs est refusé.
+
+        Le navigateur doit déjà être sur le launchpad, session ouverte. Un intent mal formé échoue
+        tout de suite ; un intent inconnu du launchpad ne se voit pas ici, mais dans la page qu'il
+        affiche.
+
+        Le keyword change l'adresse et rend la main sans attendre l'application. Continuer avec
+        `Wait For Page Location`, puis `Push Ui5 App Frame` si le launchpad ouvre ses applications
+        dans un cadre, puis `Wait For Ui5 Ready`.
 
         Exemple :
         | `Open Fiori App`    EPMPurchaseOrder-approve
@@ -71,35 +102,29 @@ class FlpKeywords(FioriBase):
         logger.info("FLP navigation: %s" % hash_)
 
     def get_page_location(self, url=None, base=None):
-        """Décompose l'adresse RÉELLEMENT atteinte par le navigateur en dict
-        JSON-safe ``{url, scheme, host, path, query, fragment, intent,
-        intent_params, app_route}`` : le « où suis-je » du canal web,
-        l'inverse de `Open Fiori App`.
+        """Lit l'adresse où se trouve le navigateur et la découpe en morceaux faciles à vérifier.
 
-        ``intent`` n'est renseigné que si le fragment porte bien la forme
-        ``SemanticObject-action`` (un fragment d'ancre ordinaire laisse
-        ``None``, jamais une navigation FLP inventée), et ``intent_params``
-        rend ses paramètres décodés. ``app_route`` rend, telle quelle, la
-        route PROPRE à l'application, que le shell sépare de l'intent par
-        ``&/`` : une application maître-détail ouverte par `Open Fiori App`
-        y porte la ligne affichée (``/PurchaseOrder/300001997``, relevé le
-        2026-10-06 sur A4H). Jusque-là cette route faisait rendre ``intent``
-        à ``None``.
+        Sur un launchpad, l'adresse dit quelle application est ouverte, avec quels paramètres.
+        Pendant une connexion, elle dit si l'on est sur le portail d'authentification ou déjà revenu
+        sur le site. Pour attendre d'y arriver, prendre `Wait For Page Location`.
 
-        ``host`` est la partie qui compte pour un launchpad protégé : c'est
-        elle qui distingue un fournisseur d'identité du site lui-même. Sans ce
-        constat, une page de connexion servie par le site rendrait vert un
-        test censé prouver la redirection (leçon live 2026-08-26, campagnes
-        Work Zone). Lecture pure, aucune injection : cette adresse fait foi
-        là où l'état servi par un serveur MCP peut être en retard d'une
-        navigation par hash.
+        Arguments :
+        - ``url`` : une adresse à découper à la place de celle du navigateur ; aucune page n'est
+          alors lue.
+        - ``base`` : l'adresse à laquelle rattacher ``url`` quand elle est incomplète,
+          ``#SalesOrder-manage`` par exemple. Elle ne s'emploie pas sans ``url``.
 
-        ``url=`` décompose CETTE adresse au lieu de celle du navigateur
-        (aucune page requise : la comparaison « l'hôte atteint diffère de
-        celui du site » se calcule alors sans ``Evaluate __import__``, que la
-        convention #12 proscrit dans la couche resources). ``base=`` résout
-        d'abord ``url`` contre cette base (une adresse RELATIVE relevée dans
-        la page redevient absolue avant décomposition).
+        Rend un dictionnaire :
+        - ``url`` (l'adresse entière), ``scheme``, ``host`` (le serveur et son port), ``path``,
+          ``query`` et ``fragment`` (ce qui suit le ``#``).
+        - ``intent`` : l'application ouverte, ``SalesOrder-manage`` par exemple ; ``None`` quand
+          l'adresse n'en désigne aucune.
+        - ``intent_params`` : ses paramètres, en dictionnaire.
+        - ``app_route`` : l'endroit où l'on est dans l'application, ``/PurchaseOrder/300001997`` par
+          exemple ; vide si l'adresse n'en dit rien.
+
+        L'adresse est toujours celle du navigateur, même quand on est entré dans un cadre. La
+        lecture n'attend pas.
 
         Exemple :
         | ${location}=    `Get Page Location`
@@ -116,25 +141,81 @@ class FlpKeywords(FioriBase):
         target = urljoin(str(base), str(url)) if base is not None else str(url)
         return parse_location(target)
 
-    def get_ushell_config(self, path=None):
-        """Lit la *configuration ushell* de la page
-        (``window['sap-ushell-config']``) en dict JSON-safe : la source la
-        plus locale-indépendante d'un launchpad, qui DÉCLARE ce que le shell
-        offre avant de le rendre (services, renderer, réglages de session).
-        Relevé live (2026-08-26, site SAP Build Work Zone) : c'est elle qui
-        dit que la recherche `searchCEPNew` est désactivée, que 24 services
-        sont déclarés et que la session expire à 19 minutes, autant de faits
-        qu'aucun contrôle rendu ne porte.
+    def wait_for_page_location(self, intent=None, fragment=None, host=None, timeout=None) -> dict:
+        """Attend que le navigateur soit arrivé à une adresse, et la rend découpée.
 
-        ``path`` (pointé) descend dans la configuration ; un chemin absent =
-        échec listant les clés disponibles au premier niveau, jamais un
-        ``None`` muet. Page sans configuration ushell (pas un launchpad, ou
-        portée de frame posée sur l'application au lieu du shell) = échec
-        nommant les deux causes. *Lecture pure* : comme
-        `Ui5 Runtime Is Present`, ce keyword n'injecte PAS le bundle
-        ``__SAPFX``, donc n'instrumente rien dans la page observée. Les
-        fonctions sont écartées de la sérialisation et un cycle d'objets est
-        coupé (``<cycle>``).
+        À placer après `Open Fiori App`, après un clic sur une tuile, ou pendant une connexion qui
+        passe par un autre site.
+
+        Arguments :
+        - ``intent`` : l'application attendue, ``SalesOrder-manage`` par exemple. Des paramètres ne
+          sont exigés que si on les écrit : ``SalesOrder-manage?SalesOrder=1234``.
+        - ``fragment`` : un texte à trouver dans la partie de l'adresse qui suit le ``#``. ``/`` seul
+          désigne la première page de l'application, celle où l'on revient après avoir quitté une fiche.
+        - ``host`` : le serveur attendu, avec ou sans son port.
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre la page`).
+
+        Donner au moins un des trois premiers ; quand il y en a plusieurs, tous doivent être vrais.
+
+        Rend le même dictionnaire que `Get Page Location`. L'échec donne l'adresse où le navigateur
+        est resté : un portail d'authentification trahit une session expirée.
+
+        L'adresse change avant que la page soit dessinée. Une fois arrivé, attendre encore le
+        contenu, avec `Wait For Ui5 Ready` ou `Wait For Ui5 Idle`.
+
+        Exemple :
+        | `Open Fiori App`    EPMProduct-manage_st
+        | ${location}=    `Wait For Page Location`    intent=EPMProduct-manage_st    timeout=60s
+        | Should Be Equal    ${location}[intent]    EPMProduct-manage_st
+        """
+        wanted = {name: str(value).strip() for name, value in
+                  (("intent", intent), ("fragment", fragment), ("host", host))
+                  if value is not None and str(value).strip()}
+        if not wanted:
+            raise ValueError("Wait For Page Location attend au moins un critère : intent=, fragment= ou host=.")
+        target = parse_location("#" + wanted.get("intent", "").lstrip("#"))
+        if "intent" in wanted and target["intent"] is None:
+            raise ValueError("intent=%r est illisible : attendu SemanticObject-action." % intent)
+        location: dict = {}
+
+        def reached() -> bool:
+            nonlocal location
+            try:
+                location = self.get_page_location()
+            except Exception:  # noqa: BLE001 (navigation en cours : la lecture suivante tranche)
+                return False
+            return _location_matches(location, target, wanted)
+
+        budget = timestr_to_secs(timeout if timeout is not None else self.ui5_timeout)
+        if poll_until(reached, budget, step=self.poll_interval):
+            return location
+        if not location:
+            location = self.get_page_location()     # échoue en disant pourquoi l'adresse ne se lit pas
+        raise AssertionError("L'adresse n'a pas atteint %s en %g s : %s" % (
+            ", ".join("%s=%s" % item for item in wanted.items()), budget, location["url"]))
+
+    def get_ushell_config(self, path=None):
+        """Lit la configuration que le launchpad annonce dans sa page.
+
+        Le ushell est l'enveloppe du launchpad : l'en-tête, le menu et ce qui entoure les
+        applications. Sa configuration dit ce qu'il propose avant même de l'afficher : ses services,
+        son mode d'affichage, la durée de la session. La lecture sert à comprendre un launchpad, ou
+        à vérifier un réglage qui ne se voit pas à l'écran.
+
+        Arguments :
+        - ``path`` : l'endroit à lire dans la configuration, les noms séparés par des points,
+          ``defaultRenderer`` par exemple. Sans lui, on lit tout.
+
+        Rend un dictionnaire, ou la valeur trouvée à cet endroit : un texte, un nombre, un booléen,
+        une liste.
+
+        Un chemin absent échoue en listant les noms du premier niveau. Échoue aussi quand la page
+        n'est pas un launchpad, et quand on est entré dans le cadre d'une application : en sortir
+        avec `Pop Ui5 Frame`.
+
+        La configuration dit ce qui est réglé, pas ce que l'écran montre. Pour savoir si un service
+        répond vraiment, prendre `Flp Service Is Available`.
 
         Exemple :
         | ${config}=    `Get Ushell Config`
@@ -162,31 +243,87 @@ class FlpKeywords(FioriBase):
                    ", ".join(str(k) for k in known) or "aucune"))
         return result
 
+    def _idp_field_state(self, selector) -> str:
+        """``shown`` ou ``hidden`` ; vide quand la page ne se lit pas, ce qui n'est ni l'un ni l'autre.
+
+        Seuls les éléments VISIBLES comptent : un formulaire en deux étapes garde son champ mot de
+        passe caché dans la page dès la première."""
+        try:
+            count = int(self._browser().get_element_count("%s >> visible=true" % selector))
+        except Exception:  # noqa: BLE001 (page qui navigue : la lecture suivante tranche)
+            return ""
+        return "shown" if count else "hidden"
+
+    def _page_is_loading(self) -> bool:
+        """Le document n'est pas encore lu en entier ; vrai aussi quand il ne se lit pas."""
+        try:
+            return bool(self._browser().evaluate_javascript(
+                None, "() => document.readyState === 'loading'"))
+        except Exception:  # noqa: BLE001 (même raison que ci-dessus)
+            return True
+
+    def _await_idp_form_gone(self, idp, budget) -> None:
+        """Attend que les DEUX champs aient quitté la page : en deux étapes, celui de l'utilisateur
+        est parti avant même l'envoi du mot de passe."""
+        fields = (idp.username_selector, idp.password_selector)
+        states: list = []
+        gone_reads = 0
+
+        def left() -> bool:
+            nonlocal states, gone_reads
+            # Un refus réaffiche le formulaire, après un instant où la page est vide. Le chargement
+            # se lit AVANT les champs : fini entre les deux lectures, il cacherait ce retour.
+            loading = self._page_is_loading()
+            states = [self._idp_field_state(field) for field in fields]
+            gone_reads = gone_reads + 1 if states == ["hidden", "hidden"] else 0
+            return gone_reads >= 2 and not loading
+
+        # Un launchpad peut charger plus longtemps que le délai : sans formulaire, ce n'est pas un refus.
+        if poll_until(left, budget, step=self.poll_interval, at_least=2) or gone_reads >= 2:
+            return
+        still_shown = [field for field, state in zip(fields, states, strict=True) if state == "shown"]
+        if still_shown:
+            raise AssertionError(
+                "Toujours sur le formulaire IDP (%s) après soumission, champ encore affiché : %s. "
+                "Identifiants refusés, changement de mot de passe exigé ou code de validation, que "
+                "ce keyword ne sait pas saisir : regarder la page affichée." % (
+                    idp.name, ", ".join(still_shown)))
+        raise AssertionError(
+            "La page affichée après le formulaire IDP (%s) ne se lit pas au bout de %g s : rien ne "
+            "prouve la connexion. Donner un `timeout` plus long, ou lire où l'on est avec "
+            "`Get Page Location`." % (idp.name, budget))
+
     def log_in_via_identity_provider(self, username, password: str | Secret,
                                      preset: Literal["sap-ias", "azure-ad", "generic"] = "sap-ias",
                                      username_selector=None,
                                      password_selector=None,
                                      submit_selector=None, timeout=None):
-        """Déroule le formulaire de connexion d'un *fournisseur d'identité*
-        (IDP) : le passage obligé d'un launchpad d'entreprise, qui redirige
-        vers SAP IAS, Azure AD/Entra ou un IDP maison plutôt que d'afficher
-        un login SAP classique.
+        """Remplit la page de connexion d'un portail d'authentification, devant un launchpad.
 
-        ``preset`` choisit la fiche de sélecteurs (``sap-ias``, défaut BTP,
-        ``azure-ad``, ``generic``) ; chaque sélecteur reste surchargeable
-        individuellement (IDP maison = ``generic`` + les trois sélecteurs).
-        Gère les DEUX déroulés : une page (utilisateur + mot de passe
-        ensemble) et deux étapes (utilisateur → Suivant → mot de passe →
-        connexion), détectés dynamiquement. Échoue en nommant l'étape qui
-        bloque (formulaire jamais apparu / mot de passe jamais proposé /
-        formulaire toujours là après soumission = identifiants refusés ?).
+        Beaucoup de launchpads ne demandent pas le mot de passe eux-mêmes : ils envoient vers un
+        portail d'entreprise, SAP Cloud Identity Services ou Microsoft Entra. Le keyword s'emploie
+        sur cette page, que l'utilisateur et le mot de passe y soient ensemble ou l'un après
+        l'autre.
 
-        Le mot de passe n'est journalisé ni par ce keyword ni par Browser.
-        ``password`` accepte aussi le type ``Secret`` de Robot Framework 7.4
-        (``-v "IDP_PASSWORD: Secret:<motdepasse>"`` en ligne de commande) :
-        la valeur est alors masquée partout, même en TRACE. À appeler après
-        ``New Page <url du launchpad>`` ; enchaîner avec ``Wait For UI5
-        Ready``.
+        Arguments :
+        - ``username`` : l'utilisateur ou l'adresse à saisir.
+        - ``password`` : le mot de passe, jamais écrit dans le journal. Le passer en ligne de
+          commande en type ``Secret`` : ``-v "IDP_PASSWORD: Secret:..."``.
+        - ``preset`` : le portail : ``sap-ias`` (par défaut), ``azure-ad``, ou ``generic`` pour un
+          autre.
+        - ``username_selector``, ``password_selector`` et ``submit_selector`` : les sélecteurs
+          Browser des deux champs et du bouton, quand la page n'est pas celle que ``preset``
+          prévoit.
+        - ``timeout`` : combien de temps attendre au plus à chaque étape ; sans lui, le délai par
+          défaut (voir `Attendre la page`).
+
+        Échoue quand un champ n'apparaît pas, ou quand l'un des deux reste affiché ou revient après
+        l'envoi : identifiants refusés, ou nouveau mot de passe exigé, que le keyword ne sait pas
+        saisir. L'échec nomme le champ encore affiché.
+
+        Le keyword s'arrête quand les deux champs ont quitté la page. Le launchpad charge alors
+        encore, et le portail peut avoir affiché autre chose à sa place : un code de validation, un
+        refus d'accès. Continuer toujours avec `Flp Container Should Be Present` et un ``timeout``.
 
         Exemple :
         | `Log In Via Identity Provider`    DEVELOPER    ${ABAP_FLP_PASSWORD}    preset=generic
@@ -200,60 +337,49 @@ class FlpKeywords(FioriBase):
         secret = password if isinstance(password, Secret) else Secret(str(password))
         budget = timestr_to_secs(timeout if timeout is not None else self.ui5_timeout)
 
-        def _count(selector):
-            # `>> visible=true` : ne compter que les éléments VISIBLES : un
-            # formulaire deux-étapes garde son champ mot de passe caché dans le
-            # DOM dès la première page (constaté sur la fixture IDP : compter
-            # les éléments attachés fait prendre à tort la branche une-page).
-            try:
-                return int(browser.get_element_count(
-                    "%s >> visible=true" % selector))
-            except Exception:
-                return 0
-
-        if not poll_until(lambda: _count(idp.username_selector) > 0,
+        if not poll_until(lambda: self._idp_field_state(idp.username_selector) == "shown",
                           budget, step=self.poll_interval):
             raise AssertionError(
                 "Formulaire IDP introuvable : aucun élément ne matche %r "
                 "(preset %s). Mauvais preset, ou la page n'a pas redirigé "
                 "vers l'IDP." % (idp.username_selector, idp.name))
-        browser.fill_text(idp.username_selector, username)
-        if _count(idp.password_selector):
-            browser.fill_secret(idp.password_selector, secret)
-            browser.click(idp.submit_selector)
-        else:
+        self._type_into(idp.username_selector, username)
+        if poll_until(lambda: self._idp_field_state(idp.password_selector),
+                      budget, step=self.poll_interval) != "shown":
             # déroulé en deux étapes : utilisateur → « Suivant » → mot de passe
             browser.click(idp.submit_selector)
-            if not poll_until(lambda: _count(idp.password_selector) > 0,
+            if not poll_until(lambda: self._idp_field_state(idp.password_selector) == "shown",
                               budget, step=self.poll_interval):
                 raise AssertionError(
                     "Le champ mot de passe (%r) n'est jamais apparu après "
                     "l'étape utilisateur (preset %s) : utilisateur inconnu de "
                     "l'IDP, ou sélecteur à surcharger."
                     % (idp.password_selector, idp.name))
-            browser.fill_secret(idp.password_selector, secret)
-            browser.click(idp.submit_selector)
-        if not poll_until(lambda: _count(idp.username_selector) == 0,
-                          budget, step=self.poll_interval):
-            raise AssertionError(
-                "Toujours sur le formulaire IDP (%s) après soumission : "
-                "identifiants refusés, ou étape supplémentaire (MFA ?) non "
-                "couverte par ce keyword." % idp.name)
+        self._type_into(idp.password_selector, secret)
+        browser.click(idp.submit_selector)
+        self._await_idp_form_gone(idp, budget)
         logger.info("IDP login (%s) submitted for user %s." % (idp.name, username))
 
     def lookup_business_term(self, term, domain=None, threshold: float = 0.8):
-        """*DEPRECATED* depuis la 0.8.6 : employer ``Lookup Business Term`` de
-        ``sapfx_common.vocabulary`` (``Library    sapfx_common.vocabulary``), même
-        contrat et même résultat. Ce keyword sera retiré deux versions plus tard.
+        """*DEPRECATED* depuis la version 0.8.6 : employer ``Lookup Business Term`` de la bibliothèque
+        ``sapfx_common.vocabulary``.
 
-        Résout un *terme métier* (français ou anglais, synonymes compris)
-        vers sa fiche SAP : canonique, champ ABAP, table, domaine.
+        Le remplaçant s'importe par ``Library    sapfx_common.vocabulary``. Il a les mêmes arguments
+        et le même résultat ; ce keyword-ci disparaîtra d'une prochaine version.
 
-        Vocabulaire partagé ECC↔Fiori (``sapfx_common.vocabulary`` : MM/SD/FI
-        + modèle Flight de démo). Ambiguïté ou score sous ``threshold`` =
-        échec listant les candidats, jamais de premier-match silencieux.
-        ``domain`` (``MM`` / ``SD`` / ``FI`` / ``FLIGHT``) restreint la recherche.
-        Dict JSON-safe (utilisable à travers rf-mcp).
+        Il traduit un mot du métier, français ou anglais, en son nom technique SAP : « fournisseur »
+        donne le champ ``LIFNR``. Il cherche dans un petit lexique livré avec la bibliothèque, sans
+        lire ni la page ni le système SAP.
+
+        Arguments :
+        - ``term`` : le mot à chercher, ``fournisseur`` ou ``vendor`` par exemple.
+        - ``domain`` : le domaine où chercher : ``MM`` (achats), ``SD`` (ventes), ``FI`` (finance)
+          ou ``FLIGHT`` (le modèle de démonstration de SAP). Sans lui, tous.
+        - ``threshold`` : la ressemblance exigée, de 0 à 1 ; 0,8 par défaut.
+
+        Rend un dictionnaire : ``canonical``, ``abap_field``, ``table``, ``domain``, ``synonyms``,
+        ``description``, ``score`` et ``matched_via``. Échoue quand aucun terme n'est assez proche
+        ou quand plusieurs se valent, en listant les candidats : préciser alors ``domain``.
 
         Exemple :
         | ${term}=    `Lookup Business Term`    fournisseur

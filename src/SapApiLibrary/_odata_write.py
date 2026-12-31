@@ -13,21 +13,22 @@ Extrait de ``SapApiLibrary.py`` (convention #13).
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.parse
 from typing import Any, Optional
 
+from sapfx_common import row_waits
 from sapfx_common.argument_types import ODataPathInput
 
 from robot.api import logger
 
 from ._core import _ApiCore
 from ._http import (
-    _KEY_SUFFIX,
     _ApiSession,
     _as_bool,
     _header,
-    _url_origin,
+    _local_reference,
 )
 
 
@@ -36,17 +37,31 @@ class OdataWriteKeywords(_ApiCore):
 
     def post_odata(self, path: ODataPathInput, payload: Any, alias: str = "default",
                    track: bool = False, **query: str) -> Any:
-        """POST OData avec le protocole *CSRF* SAP : un GET préalable avec
-        ``X-CSRF-Token: Fetch`` obtient le token (mémorisé avec les cookies de
-        session), rejoué sur l'écriture ; token expiré (403 CSRF) = re-fetch
-        et rejeu UNE fois. ``payload`` : dict (sérialisé JSON) ou chaîne déjà
-        sérialisée. Retourne le JSON de la réponse (``{}`` si 204).
+        """Crée un enregistrement par un service OData.
 
-        ``track=True`` enregistre l'entité créée dans la *fabrique de
-        données* de la session (URI lue dans ``__metadata.uri`` v2,
-        ``@odata.id`` v4 ou l'en-tête ``Location``) : `Delete Created
-        Entities` la supprimera en teardown. Réponse sans URI identifiable =
-        WARNING invitant à `Register Created Entity` (jamais silencieux).
+        L'écriture vise un entity set (une liste d'enregistrements, ``Products`` par exemple), et
+        SAP y ajoute une entité, c'est-à-dire un enregistrement. Pour ne créer que ce qui manque,
+        prendre `Ensure Odata Entity` ; pour plusieurs écritures qui passent ensemble, `Post Odata
+        Batch`.
+
+        Arguments :
+        - ``path`` : le chemin de l'entity set, à la suite de l'adresse de la session.
+        - ``payload`` : les valeurs de l'enregistrement, en JSON ou dans un dictionnaire.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``track`` : ``True`` retient l'enregistrement créé, et `Delete Created Entities` le
+          supprime en fin de test.
+        - ``query`` : des paramètres à ajouter à l'adresse, en arguments nommés.
+
+        Rend la réponse du service, avec les valeurs que SAP a calculées : sous la clé ``d`` en
+        version 2 (``${product}[d][Id]``), directement en version 4 (``${travel}[TravelUUID]``). Le
+        dictionnaire est vide quand le service ne renvoie rien.
+
+        Sans ``track``, l'enregistrement reste dans SAP. Quand le service ne dit pas où il l'a
+        rangé, un avertissement demande de donner son chemin à `Register Created Entity`.
+
+        Échoue quand SAP refuse, avec le statut HTTP et le début de la réponse, où se lit la raison.
+        À la première écriture, la session demande d'abord le jeton de sécurité : à ``path``, puis à
+        la racine du service si cette liste ne se lit pas.
 
         Exemple :
         | ${travel}=    `Post Odata`    /processor/Travel    {"Description": "Created by an example"}
@@ -75,12 +90,28 @@ class OdataWriteKeywords(_ApiCore):
 
     def patch_odata(self, path: ODataPathInput, payload: Any, alias: str = "default",
                     if_match: Optional[str] = "*", **query: str) -> Any:
-        """PATCH OData (mise à jour partielle d'une entité, v2 et v4) avec le
-        protocole CSRF et l'en-tête ``If-Match`` (défaut ``*`` : beaucoup
-        d'entity sets SAP l'exigent ; passer l'ETag exact pour du verrouillage
-        optimiste réel, ou ``${NONE}`` pour ne pas l'envoyer). ``path`` vise
-        l'entité avec sa clé (``.../Products('X')``). Retourne le JSON de la
-        réponse (``{}`` si 204, le cas nominal).
+        """Modifie des champs d'un enregistrement par un service OData.
+
+        Seuls les champs donnés changent. SAP ne garde pas leur ancienne valeur pour le test : la
+        lire avant avec `Get Odata`, s'il faut la remettre à la fin.
+
+        Arguments :
+        - ``path`` : le chemin de l'enregistrement, avec sa clé (ce qui le distingue des autres)
+          entre parenthèses : ``/sap/opu/odata/sap/SEPMRA_SHOP/Products('HT-1000')``.
+        - ``payload`` : les champs à changer et leur nouvelle valeur, en JSON ou dans un
+          dictionnaire.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``if_match`` : l'ETag de l'enregistrement, un repère que le service change à chaque
+          modification. Par défaut, ``*`` écrit dans tous les cas. Avec l'ETag lu juste avant
+          (``@odata.etag`` en version 4), SAP refuse d'écraser le changement d'un autre. ``${NONE}``
+          n'envoie rien.
+        - ``query`` : des paramètres à ajouter à l'adresse, en arguments nommés.
+
+        Rend un dictionnaire vide le plus souvent, sinon la réponse du service. Relire
+        l'enregistrement avec `Get Odata` prouve que la valeur a changé.
+
+        Échoue quand SAP refuse, avec le statut HTTP et le début de la réponse : 404 pour une clé
+        inconnue, 412 pour un ETag dépassé.
 
         Exemple :
         | `Patch Odata`    ${path}    {"Description": "Changed by an example"}    alias=cap
@@ -97,13 +128,24 @@ class OdataWriteKeywords(_ApiCore):
 
     def delete_odata(self, path: ODataPathInput, alias: str = "default",
                      if_match: Optional[str] = "*", **query: str) -> Any:
-        """DELETE OData (v2 et v4) avec le protocole CSRF et ``If-Match``
-        (mêmes règles que `Patch Odata`). ``path`` vise l'entité avec sa clé.
-        Retourne ``{}`` (204, le cas nominal) ou le JSON de la réponse.
+        """Supprime un enregistrement par un service OData.
 
-        Avec `Post Odata` ``track=True`` et `Delete Created Entities`, ferme
-        le cycle de données *réversible* par l'API : créer, tester, tout
-        remettre en l'état sans passer par l'écran.
+        La suppression est sans retour. Pour retirer en une fois tout ce qu'un test a créé, prendre
+        `Post Odata` avec ``track=True``, puis `Delete Created Entities`.
+
+        Arguments :
+        - ``path`` : le chemin de l'enregistrement, avec sa clé entre parenthèses :
+          ``/sap/opu/odata/sap/SEPMRA_SHOP/Products('HT-1000')``.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``if_match`` : l'ETag de l'enregistrement, un repère que le service change à chaque
+          modification. Par défaut, ``*`` supprime dans tous les cas ; l'ETag lu juste avant fait
+          refuser la suppression si l'enregistrement a changé depuis. ``${NONE}`` n'envoie rien.
+        - ``query`` : des paramètres à ajouter à l'adresse, en arguments nommés.
+
+        Rend un dictionnaire vide le plus souvent, sinon la réponse du service.
+
+        Échoue quand SAP refuse, avec le statut HTTP et le début de la réponse, et quand
+        l'enregistrement n'existe pas (404).
 
         Exemple :
         | `Delete Odata`    ${path}    alias=cap
@@ -126,13 +168,26 @@ class OdataWriteKeywords(_ApiCore):
                             alias: str = "default",
                             create_path: Optional[str] = None,
                             track: bool = False) -> dict[str, Any]:
-        """Création *idempotente* : GET sur ``entity_path`` (l'entité avec
-        sa clé, ``.../Products('X')``) ; si elle existe, ne touche à rien ;
-        si 404, POST ``payload`` sur ``create_path`` (défaut : ``entity_path``
-        privé de son suffixe de clé ``(...)``). Retourne ``{"created": bool,
-        "entity": <JSON>}``. ``track=True`` suit l'entité créée pour
-        `Delete Created Entities` (une entité qui existait déjà n'est JAMAIS
-        suivie : on ne supprime pas ce qu'on n'a pas créé).
+        """Crée un enregistrement par OData, seulement s'il n'existe pas encore.
+
+        Pour préparer une donnée dont le test a besoin, sans se demander si un test précédent l'a
+        déjà laissée. Un enregistrement présent reste tel quel, même quand ses valeurs diffèrent de
+        ``payload`` : vérifier celles qui comptent, ou les poser avec `Patch Odata`.
+
+        Arguments :
+        - ``entity_path`` : le chemin de l'enregistrement, avec sa clé entre parenthèses :
+          ``/sap/opu/odata/sap/SEPMRA_SHOP/Products('HT-1000')``.
+        - ``payload`` : les valeurs à créer, clé comprise, en JSON ou dans un dictionnaire.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``create_path`` : la liste où créer. Sans lui, ``entity_path`` sans sa clé.
+        - ``track`` : ``True`` retient l'enregistrement pour `Delete Created Entities`, s'il vient
+          d'être créé. Un enregistrement qui était déjà là n'est jamais retenu.
+
+        Rend un dictionnaire : ``created`` (``True`` ou ``False``) et ``entity``, la réponse du
+        service (sous la clé ``d`` en version 2).
+
+        Échoue quand le service refuse la lecture ou la création, avec le statut HTTP et le début de
+        la réponse.
 
         Exemple :
         | ${result}=    `Ensure Odata Entity`    /sap/opu/odata/sap/SEPMRA_SHOP/Products('AR-FB-1000')
@@ -144,8 +199,8 @@ class OdataWriteKeywords(_ApiCore):
         if status != 404:
             return {"created": False,
                     "entity": self._decode_json(body, status, entity_path)}
-        target = create_path or _KEY_SUFFIX.sub("", entity_path)
-        if target == entity_path:
+        target = create_path or row_waits.entity_set_of(entity_path)
+        if not target:
             raise ValueError(
                 "Ensure Odata Entity : impossible de déduire l'entity set "
                 "(le chemin ne finit pas par une clé '(…)') : fournir "
@@ -155,10 +210,19 @@ class OdataWriteKeywords(_ApiCore):
 
     def register_created_entity(self, entity_path: str,
                                 alias: str = "default") -> None:
-        """Enregistre manuellement une entité dans la *fabrique de données*
-        de la session (quand `Post Odata` ``track=True`` n'a pas pu identifier
-        l'URI, ou pour une entité créée autrement). ``entity_path`` : le
-        chemin de l'entité avec sa clé, tel que `Delete Odata` l'accepte.
+        """Ajoute un enregistrement à la liste de ceux que `Delete Created Entities` supprimera.
+
+        Utile pour une donnée créée autrement que par `Post Odata` avec ``track=True`` : par un
+        écran, par `Post Odata Batch`, par un service qui ne dit pas l'adresse de ce qu'il crée.
+
+        Arguments :
+        - ``entity_path`` : le chemin de l'enregistrement, avec sa clé, tel que `Delete Odata` le
+          prend.
+        - ``alias`` : la session qui le supprimera (voir `Donner un nom à une connexion`).
+
+        Le chemin est noté sans être vérifié : une clé fausse ne se voit qu'à la suppression. Donner
+        le chemin seul, ou une adresse sur le même serveur que la session. Un chemin vide fait
+        échouer.
 
         Exemple :
         | `Register Created Entity`    ${path}    alias=cap
@@ -171,21 +235,28 @@ class OdataWriteKeywords(_ApiCore):
     def build_draft_entity_path(self, entity_set: str, key_field: str,
                                 key_value: str,
                                 active: str = "false") -> str:
-        """Chemin ADRESSABLE d'une entité d'un service OData v4
-        *draft-enabled* : ``<set>(<clé>=<valeur>,IsActiveEntity=<actif>)``.
+        """Écrit le chemin d'un enregistrement sur un service OData qui travaille avec des brouillons.
 
-        Sur un service draft-enabled, la clé est COMPOSITE : l'identifiant
-        seul ne désigne rien, il faut lui adjoindre l'état actif ou brouillon.
-        C'est du savoir de PROTOCOLE, pas du vocabulaire d'un site : il vivait
-        dans la couche resources, promu ici (convention #12).
+        Beaucoup d'applications SAP Fiori enregistrent d'abord un brouillon, puis l'activent. Un
+        même enregistrement a alors deux états, et sa clé dit lequel on vise :
+        ``Travel(TravelUUID=...,IsActiveEntity=false)``. Le keyword assemble ce texte et n'appelle
+        pas SAP.
 
-        Deux pièges que ce keyword rend visibles (mesurés live sur cap-sflight,
-        2026-08-19) : un POST y crée un BROUILLON, que ni le ``$count`` ni une
-        lecture ordinaire ne rendent (les deux ne voient que les entités
-        ACTIVES), donc un compte inchangé ne prouve AUCUN nettoyage ; et l'URI
-        que le serveur annonce en ``Location`` (``…Travel.drafts('…')``) n'est
-        pas adressable, d'où le chemin construit ici et confié à
-        `Register Created Entity`.
+        Arguments :
+        - ``entity_set`` : le chemin de la liste, ``/processor/Travel`` par exemple.
+        - ``key_field`` : le nom du champ clé, que donne `Get Odata Metadata`.
+        - ``key_value`` : la valeur de la clé, reprise telle quelle. Une clé de type texte se donne
+          avec ses apostrophes, ``'HT-1000'``.
+        - ``active`` : ``false`` pour le brouillon (par défaut), ``true`` pour l'enregistrement
+          actif.
+
+        Rend le chemin, à donner à `Get Odata`, `Patch Odata` ou `Register Created Entity`. Un nom
+        de liste ou de champ vide fait échouer.
+
+        Une création sur un tel service donne un brouillon, que `Get Odata Count` ne compte pas : un
+        nombre inchangé ne prouve donc pas que le nettoyage est fait. Certains services ABAP
+        refusent aussi de supprimer un brouillon (422). Il s'abandonne alors par leur action
+        ``Discard``, avec `Call Odata Function` et ``if_match=*``.
 
         Exemple :
         | ${path}=    `Build Draft Entity Path`    /processor/Travel    TravelUUID    ${travel}[TravelUUID]
@@ -201,8 +272,18 @@ class OdataWriteKeywords(_ApiCore):
             path, field, str(key_value).strip(), str(active).strip())
 
     def get_created_entities(self, alias: str = "default") -> list[str]:
-        """Les entités actuellement suivies par la fabrique de données de la
-        session (copie JSON-safe, ordre de création).
+        """Donne les enregistrements que `Delete Created Entities` supprimera.
+
+        Ce sont ceux créés avec ``track=True`` par `Post Odata` ou `Ensure Odata Entity`, et ceux
+        ajoutés par `Register Created Entity`. Utile pour vérifier, avant la fin du test, que rien
+        n'a été oublié.
+
+        Arguments :
+        - ``alias`` : la session qui les a créés (voir `Donner un nom à une connexion`).
+
+        Rend une liste d'adresses ou de chemins, dans l'ordre de création, vide quand rien n'est
+        retenu. La liste vient de la mémoire de la session : elle ne dit pas si l'enregistrement
+        existe encore dans SAP.
 
         Exemple :
         | ${created}=    `Get Created Entities`    alias=cap
@@ -212,13 +293,27 @@ class OdataWriteKeywords(_ApiCore):
 
     def delete_created_entities(self, alias: str = "default",
                                 strict: bool = False) -> dict[str, Any]:
-        """Supprime toutes les entités suivies de la session, en ordre
-        *inverse* de création (LIFO : les dépendants d'abord), best-effort :
-        un échec n'empêche pas les suivantes. Retourne le rapport JSON-safe
-        ``{"deleted": [...], "failed": [{"uri", "error"}]}`` et le journalise.
+        """Supprime de SAP les enregistrements que la session a retenus, le dernier créé d'abord.
 
-        Pensé pour un teardown de suite (jamais bloquant par défaut) ;
-        ``strict=True`` échoue à la fin si au moins une suppression a échoué.
+        À placer dans le teardown, avant `Close Api Session`. La session retient ce que `Post Odata`
+        et `Ensure Odata Entity` créent avec ``track=True``, et ce qu'on lui donne par `Register
+        Created Entity`. L'ordre inverse retire une ligne avant la commande qui la porte.
+
+        Arguments :
+        - ``alias`` : la session qui a créé les données (voir `Donner un nom à une connexion`).
+        - ``strict`` : par défaut, une suppression refusée donne un avertissement et le test reste
+          vert. ``True`` fait échouer, une fois toutes les suppressions tentées.
+
+        Rend un dictionnaire : ``deleted``, la liste des adresses supprimées, et ``failed``, une
+        liste de dictionnaires ``uri`` et ``error``.
+
+        Une suppression refusée n'arrête pas les autres. L'enregistrement reste retenu : `Get Created
+        Entities` le montre, et un second appel réessaie, une fois le verrou libéré par exemple.
+
+        Un 404 vient parfois d'une ligne que SAP a supprimée avec la commande qui la portait :
+        retenir la commande seule. Il vient aussi d'un service à brouillons, qui annonce une adresse
+        où il ne répond pas. Donner alors le bon chemin à `Register Created Entity`, avec `Build
+        Draft Entity Path`, au lieu de ``track=True``.
 
         Exemple :
         | ${report}=    `Delete Created Entities`    alias=cap    strict=True
@@ -226,18 +321,21 @@ class OdataWriteKeywords(_ApiCore):
         """
         session = self._session(alias)
         report: dict[str, Any] = {"deleted": [], "failed": []}
-        while session.created_entities:
-            uri = session.created_entities.pop()
+        for uri in reversed(session.created_entities[:]):
             try:
                 self.delete_odata(uri, alias=alias)
-            except AssertionError as err:
+            except (AssertionError, ValueError, OSError, http.client.HTTPException) as err:
+                # Une adresse d'un autre serveur, une clé qui porte un espace ou une
+                # connexion coupée ne disent rien des enregistrements suivants.
                 report["failed"].append({"uri": uri, "error": str(err)[:300]})
             else:
+                session.created_entities.remove(uri)
                 report["deleted"].append(uri)
         if report["failed"]:
             logger.warn(
                 "Delete Created Entities : %d suppression(s) en échec sur %d "
-                "(détail dans le rapport retourné). Une URI suivie est celle "
+                "(détail dans le rapport retourné) ; ces enregistrements restent "
+                "retenus, un second appel réessaie. Une URI suivie est celle "
                 "que le SERVEUR a annoncée (Location / @odata.id / "
                 "__metadata.uri) et elle n'est pas toujours adressable : un "
                 "service OData v4 draft-enabled répond par exemple "
@@ -287,8 +385,4 @@ class OdataWriteKeywords(_ApiCore):
         uri = str(uri)
         if request_url and not uri.startswith(("http://", "https://")):
             uri = urllib.parse.urljoin(request_url, uri)
-        if uri.startswith(("http://", "https://")) and (
-                _url_origin(uri) != _url_origin(session.base_url)):
-            parsed = urllib.parse.urlsplit(uri)
-            return parsed.path + ("?" + parsed.query if parsed.query else "")
-        return uri
+        return _local_reference(uri, session.base_url)

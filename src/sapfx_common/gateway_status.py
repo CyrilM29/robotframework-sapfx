@@ -31,10 +31,20 @@ GATEWAY_INACTIVE_MARKER = "/IWFND/CM_COS/003"
 #: « système éteint », c'est-à-dire l'inverse de la vérité.
 CROSS_ORIGIN_REDIRECT_MARKER = "Cross-origin API redirect blocked"
 
+#: Début de l'erreur d'un serveur de jetons OAuth2 qui a REFUSÉ le client (400,
+#: 401). Sans ce marqueur, un secret faux se classait « système éteint ».
+TOKEN_REFUSED_MARKER = "Identifiants OAuth2 refusés"
+
 _ACTIVATION_REMEDIATION = (
     "Activer la Gateway : activité IMG /IWFND/IWF_ACTIVATE (SPRO, bouton "
     "« Activate » ; réglage inter-mandants), puis re-sonder. Procédure "
     "complète : docs/ecc-validation.md §11.7.")
+
+_AUTH_REMEDIATION = (
+    "Vérifier les identifiants de Open Api Session : sur ABAP, "
+    "user/password/sap_client (mandant licencié ? sur A4H sans licence, seul "
+    "SAP*/000 passe) ; sur BTP ou S/4 Cloud, la validité du client OAuth2 et "
+    "de son périmètre.")
 
 _IDP_REMEDIATION = (
     "Ce canal est protégé par un fournisseur d'identité (SAP IAS, XSUAA sur "
@@ -303,6 +313,13 @@ def classify_gateway_probe(http_status: Optional[int], body: str = "",
                            % (error or "")),
                 "remediation": _IDP_REMEDIATION,
             }
+        if TOKEN_REFUSED_MARKER in (error or ""):
+            return {
+                "status": "auth_failed",
+                "http_status": None,
+                "detail": str(error),
+                "remediation": _AUTH_REMEDIATION,
+            }
         return {
             "status": "unreachable",
             "http_status": None,
@@ -351,11 +368,7 @@ def classify_gateway_probe(http_status: Optional[int], body: str = "",
             "status": "auth_failed",
             "http_status": http_status,
             "detail": "Authentification refusée (HTTP 401).",
-            "remediation": ("Vérifier les identifiants de Open Api Session : "
-                            "sur ABAP, user/password/sap_client (mandant "
-                            "licencié ? sur A4H sans licence, seul SAP*/000 "
-                            "passe) ; sur BTP ou S/4 Cloud, la validité du "
-                            "client OAuth2 et de son périmètre."),
+            "remediation": _AUTH_REMEDIATION,
         }
     if http_status == 403:
         return {

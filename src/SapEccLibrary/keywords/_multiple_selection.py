@@ -65,33 +65,32 @@ class MultipleSelectionKeywords:
                                 button_id: GuiElementIdInput = _FIRST_CRITERION_BUTTON,
                                 ranges: Optional[dict] = None, excluded: Any = None,
                                 excluded_ranges: Optional[dict] = None):
-        """Remplace la sélection d'un critère par une LISTE de valeurs, des
-        intervalles et des exclusions.
+        """Donne à un critère d'un écran de sélection une liste de valeurs, des intervalles et des
+        exclusions.
 
-        ``button_id`` désigne le critère, sur tout écran de sélection (SE16, un
-        rapport, une fenêtre de filtre) : son bouton « Multiple Selection »
-        (``btn%_<NOM>_%_APP_%-VALU_PUSH``) ou l'un de ses deux champs
-        (``ctxt<NOM>-LOW``, ce que rend `Get Se16 Selection Criteria`). Défaut :
-        le premier critère de SE16, ``I1``. Une valeur s'écrit comme SAP l'affiche ; un motif à
-        étoiles (``A*``) est admis.
+        Un écran de sélection est celui où SAP demande les critères avant de lancer un rapport ou
+        d'afficher une table. Chaque critère a un bouton _Multiple Selection_, qui ouvre une fenêtre
+        à quatre onglets. Le keyword l'ouvre, la vide, la remplit et la valide. Pour une seule
+        valeur, `Input Text` suffit.
 
-        Une ligne est retenue si elle porte une des ``values`` ou tombe dans un
-        des ``ranges``, sauf si elle porte une valeur de ``excluded`` ou tombe
-        dans un des ``excluded_ranges``. Des exclusions seules retiennent tout
-        le reste. Un intervalle s'écrit ``borne basse=borne haute`` dans un
-        dictionnaire, bornes comprises ; une borne basse vide veut dire
-        « jusqu'à ». Un motif y est refusé, parce que SAP y compare l'étoile
-        comme un caractère, sans le dire.
+        Arguments :
+        - ``values`` : les valeurs à retenir, en liste (``Create List``). Un motif comme ``A*``
+          convient. Un texte seul est refusé.
+        - ``button_id`` : le critère, par l'identifiant de son bouton ou d'un de ses deux champs (ce
+          que donne `Get Se16 Selection Criteria`). Sans lui, le premier critère de SE16.
+        - ``ranges`` : les intervalles à retenir, bornes comprises, dans un dictionnaire (``Create
+          Dictionary``) où chacun s'écrit ``basse=haute``, ``AA=AZ`` par exemple. Une borne basse
+          vide veut dire « jusqu'à ».
+        - ``excluded`` : les valeurs à écarter, en liste.
+        - ``excluded_ranges`` : les intervalles à écarter, écrits comme ``ranges``.
 
-        Ce que le critère portait déjà dans ce dialogue est retiré d'abord :
-        valeurs, intervalles et exclusions. Le nombre de valeurs n'est pas
-        limité à la fenêtre visible, la table est défilée et la position
-        atteinte relue. Une valeur trop longue pour le champ, ou que SAP
-        refuse, fait échouer le keyword avec le message de SAP, dialogue
-        refermé et ancienne sélection gardée.
+        Au moins un des quatre est nécessaire. Des exclusions seules retiennent tout le reste. Ce
+        que le critère contenait avant est remplacé, et les valeurs vides sont ignorées. Écrire une
+        valeur comme SAP l'affiche : `Get User Formats` donne le format des dates et des nombres.
 
-        ``values`` et ``excluded`` sont des listes ; une chaîne seule est refusée (elle serait
-        prise caractère par caractère). Les valeurs vides sont ignorées.
+        Échoue quand SAP refuse une valeur, avec son message, et quand elle est trop longue pour le
+        champ. La fenêtre est alors refermée et l'ancienne sélection reste en place. Un motif dans
+        un intervalle est refusé aussi, car SAP y lirait l'étoile comme un caractère ordinaire.
 
         Exemple :
         | `Reach Se16 Selection Screen`    SCARR

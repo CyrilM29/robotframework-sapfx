@@ -31,9 +31,14 @@ import re
 from collections import Counter
 from typing import Any, Iterable, Mapping
 
+from sapfx_common.user_provisioning import NAME_VALUED_FIELDS
+
 _PAIRS = tuple(("FIEL%d" % (index % 10), "VAL%02d" % index) for index in range(1, 11))
 _SCALAR_COLUMNS = ("DATE", "TIME", "INSTANCE", "TYPETEXT", "DISP_NAME", "FORUSER",
                    "RC", "OBJCT")
+
+#: La forme d'un nom d'objet ou de champ d'autorisation (``TOBJ``, dix caractères).
+_SAP_NAME = re.compile(r"[A-Z0-9_/-]{1,10}")
 
 #: Colonnes techniques à lire dans la grille de SU53, dans l'ordre.
 FAILURE_COLUMNS: tuple[str, ...] = _SCALAR_COLUMNS + tuple(
@@ -135,7 +140,20 @@ def new_failures(before: Iterable[Mapping[str, Any]],
 
 
 def _normalized_fields(fields: Mapping[str, Any] | None) -> dict[str, str]:
-    return {_text(name).upper(): _text(value) for name, value in (fields or {}).items()}
+    """Champs en majuscules ; une transaction ou une table aussi, comme SAP la range."""
+    pairs = ((_text(name).upper(), _text(value)) for name, value in (fields or {}).items())
+    return {name: value.upper() if name in NAME_VALUED_FIELDS else value for name, value in pairs}
+
+
+def _sap_name(value: Any, what: str) -> str:
+    """Un nom d'objet ou de champ, en majuscules. Un nom que SAP ne peut pas
+    porter est refusé : il ne correspondrait à aucune ligne, et son absence
+    passerait pour une preuve."""
+    name = _text(value).upper()
+    if not _SAP_NAME.fullmatch(name):
+        raise ValueError("%r is not the name of an SAP %s: 1 to 10 letters, digits, '_', '-' or '/', "
+                         "as transaction SU21 lists them." % (value, what))
+    return name
 
 
 def matching_failures(entries: Iterable[Mapping[str, Any]], authorization_object: str,
@@ -143,8 +161,11 @@ def matching_failures(entries: Iterable[Mapping[str, Any]], authorization_object
                       ) -> list[dict[str, Any]]:
     """Les entrées de l'objet ``authorization_object`` dont chaque champ
     demandé porte exactement la valeur demandée (les autres champs sont
-    libres) et, si ``rc`` est donné, de ce code de retour."""
-    wanted_object = _text(authorization_object).upper()
+    libres) et, si ``rc`` est donné, de ce code de retour. Un nom bien formé
+    mais inconnu de la cible ne correspond à rien, et rien ici ne peut le dire."""
+    wanted_object = _sap_name(authorization_object, "authorization object")
+    for name in fields or {}:
+        _sap_name(name, "authorization field of %s" % wanted_object)
     wanted_fields = _normalized_fields(fields)
     wanted_rc = None if rc is None or _text(rc) == "" else _return_code(rc)
     if rc is not None and _text(rc) != "" and wanted_rc is None:

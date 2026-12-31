@@ -57,17 +57,24 @@ class RfcKeywords(RfcClauseGuard):
     }
 
     def get_rfc_channel_status(self) -> dict[str, Any]:
-        """État du canal RFC sur ce poste, *sans jamais échouer* : le
-        préflight à poser avant d'ouvrir quoi que ce soit, et le pendant RFC de
-        `Gateway Should Be Active`.
+        """Dit si ce poste est équipé pour parler RFC, et ce qui lui manque sinon.
 
-        Retourne ``{"available": bool, "reason", "version", "detail",
-        "remediation"}``. ``reason`` distingue les deux absences qui n'ont pas
-        le même remède : ``module_absent`` (le binding `pyrfc` n'est pas
-        installé, souvent parce que l'interpréteur dépasse 3.12) et
-        ``runtime_absent`` (le binding est là, la bibliothèque native NW RFC
-        manque). Une suite RFC s'en sert pour se SAUTER proprement là où le
-        canal n'existe pas, au lieu de rougir là où rien n'est cassé.
+        Le RFC, protocole des modules fonction de SAP, demande deux composants que la bibliothèque
+        n'installe pas (voir `RFC et BAPI`). Ce keyword les cherche sur le poste et n'échoue jamais
+        : il sert à sauter une suite là où ils manquent. Pour échouer dans ce cas, prendre `Rfc
+        Channel Should Be Available`.
+
+        Rend un dictionnaire :
+        - ``available`` : vrai quand le poste est équipé.
+        - ``reason`` : ``ok``, ``module_absent`` (le paquet Python ``pyrfc`` n'est pas installé),
+          ``runtime_absent`` (``pyrfc`` est là, la bibliothèque native de SAP manque) ou
+          ``import_failed`` (une autre cause).
+        - ``version`` : la version de ``pyrfc``, vide quand il manque.
+        - ``detail`` : ce qui a été constaté, l'erreur d'origine quand un composant manque.
+        - ``remediation`` : ce qu'il faut installer, vide quand tout est en place.
+
+        Aucun système SAP n'est contacté. Un poste équipé ne prouve donc pas que SAP répond : c'est
+        `Open Rfc Connection` qui le montre.
 
         Exemple :
         | ${channel}=    `Get Rfc Channel Status`
@@ -83,10 +90,16 @@ class RfcKeywords(RfcClauseGuard):
         return rfc_channel.binding_status(pyrfc)
 
     def rfc_channel_should_be_available(self) -> dict[str, Any]:
-        """Échoue si le canal RFC n'est pas utilisable sur ce poste, en nommant
-        la cause ET son remède. Variante assertive de `Get Rfc Channel
-        Status` : à poser quand l'absence du canal EST une anomalie (sinon,
-        lire le statut et sauter).
+        """Échoue quand ce poste n'est pas équipé pour parler RFC, en disant quoi installer.
+
+        À placer en tête d'une suite dont le RFC est indispensable. Quand la suite peut s'en passer,
+        lire l'état avec `Get Rfc Channel Status` et sauter les tests.
+
+        L'échec donne la cause (le paquet Python ``pyrfc`` ou la bibliothèque native de SAP) et le
+        remède. Aucun système SAP n'est contacté : `Open Rfc Connection` reste à faire.
+
+        Rend le même dictionnaire que `Get Rfc Channel Status`, avec la version de ``pyrfc`` sous
+        ``version``.
 
         Exemple :
         | `Rfc Channel Should Be Available`
@@ -99,25 +112,31 @@ class RfcKeywords(RfcClauseGuard):
         return status
 
     def open_rfc_connection(self, alias: str = "default", **params: Any) -> str:
-        """Ouvre une connexion RFC via `pyrfc` (``ashost=``, ``sysnr=``,
-        ``client=``, ``user=``, ``passwd=``...). Échec explicite avec la marche
-        à suivre si `pyrfc`/le SDK NW RFC ne sont pas installés : le RFC reste
-        *optionnel*, rien d'autre dans la bibliothèque n'en dépend. Une cible
-        injoignable (connexion refusée, délai dépassé, hôte inconnu) échoue
-        avec l'erreur `pyrfc` d'origine, même classe et même code
-        ``RFC_COMMUNICATION_FAILURE``, suivie de sa cause et de son remède
-        (« l'instance SAP ou son conteneur est-il démarré ? ») : le rouge reste
-        un rouge, jamais un saut.
+        """Ouvre une connexion RFC à un système SAP, à utiliser ensuite par les autres keywords RFC.
 
-        Le mot de passe se passe en ``passwd=``, le nom du runtime NW RFC ;
-        ``password=``, le nom des autres canaux de la bibliothèque, est accepté
-        et transmis comme ``passwd=`` (le runtime l'ignorait en silence et la
-        connexion partait sans mot de passe) ; les deux à la fois échouent.
-        Une ouverture refusée alors qu'aucun mot de passe n'a été transmis
-        (``passwd`` absent ou vide, ni SSO, ni certificat, ni SNC) nomme cette
-        cause et son remède à la suite de l'erreur d'origine ; de même sans
-        utilisateur (``user``). Un ``client=`` vide n'est pas refusé par le
-        serveur, qui ouvre son mandant par défaut : un avertissement le nomme.
+        Le RFC appelle des modules fonction de SAP sans passer par un écran (voir `RFC et BAPI`).
+        Fermer la connexion dans le teardown, avec `Close Rfc Connection` ou `Close All Rfc
+        Connections` : une connexion oubliée est une session utilisateur qui reste ouverte sur le
+        serveur.
+
+        Arguments :
+        - ``alias`` : le nom à donner à la connexion (voir `Donner un nom à une connexion`).
+        - ``params`` : les paramètres de connexion, en arguments nommés : ``ashost`` (la machine,
+          ``my-sap-host``), ``sysnr`` (le numéro d'instance, deux chiffres), ``client`` (le mandant,
+          trois chiffres), ``user``, ``passwd`` et ``lang``. ``password`` est accepté à la place de
+          ``passwd``, pas en même temps.
+
+        Rend l'alias.
+
+        Échoue quand les composants RFC manquent, avec la marche à suivre, et quand SAP refuse la
+        connexion. L'erreur d'origine reste en tête, suivie d'une cause probable : système arrêté ou
+        injoignable, mot de passe ou utilisateur non transmis.
+
+        Un ``client`` vide ne fait pas échouer : le serveur ouvre son mandant par défaut, et un
+        avertissement le nomme. Rouvrir un alias déjà utilisé ferme l'ancienne connexion, une fois
+        la nouvelle ouverte.
+
+        Un mot de passe déclaré en ``Secret`` reste masqué dans les journaux.
 
         Exemple :
         | `Open Rfc Connection`    alias=a4h    ashost=localhost    sysnr=00    client=001
@@ -135,13 +154,26 @@ class RfcKeywords(RfcClauseGuard):
                      rfc_channel.missing_password_hint(err, params, bool(password)))
             rfc_channel.add_connection_hint(err, "\n".join(hint for hint in hints if hint))
             raise
-        self._rfc_connections()[alias] = connection
+        self._replace_rfc_connection(alias, connection)
         if rfc_channel.empty_client_notice(params, ""):
             read = getattr(connection, "get_connection_attributes", None)
             opened: dict[str, Any] = read() if read else {}
             logger.warn(rfc_channel.empty_client_notice(params, str(opened.get("client", ""))))
         self._record_rfc_partner(alias, connection)
         return alias
+
+    def _replace_rfc_connection(self, alias: str, connection: Any) -> None:
+        """Range ``connection`` sous ``alias`` et ferme celle qu'elle remplace : plus
+        rien ne la fermerait, sa session resterait ouverte sur le serveur."""
+        former = self._rfc_connections().get(alias)
+        self._rfc_connections()[alias] = connection
+        if former is None:
+            return
+        self._forget_rfc_call_telemetry(alias)
+        try:
+            former.close()
+        except Exception as error:   # noqa: BLE001 : déjà morte, la nouvelle est ouverte
+            logger.debug("Ancienne connexion RFC '%s' non refermée : %s" % (alias, error))
 
     def _record_rfc_partner(self, alias: str, connection: Any) -> tuple[str, tuple[str, ...]] | None:
         """L'identité du système joint par ``connection``, retenue pour la
@@ -197,16 +229,21 @@ class RfcKeywords(RfcClauseGuard):
             % (status["reason"], status["detail"], status["remediation"]))
 
     def get_rfc_connection_attributes(self, alias: str = "default") -> dict[str, Any]:
-        """Les attributs de la connexion RFC ``alias``, tels que le canal les
-        rend : ``sysId``, ``client``, ``user``, ``partnerRel`` (release du
-        système joint), ``kernelRel``, ``sysNumber``, ``language`` …
+        """Lit l'identité du système joint par une connexion RFC : système, mandant, utilisateur,
+        version.
 
-        C'est la *perception d'identité* du canal sans écran : un canal
-        ouvert ne dit pas encore vers QUOI. Une campagne qui ne prouve pas
-        l'identité de sa cible peut être verte contre le mauvais système, ce
-        que ce dépôt a déjà vécu côté web avec un nom d'hôte partagé. Les
-        valeurs sont converties en chaînes (retour JSON-safe, servable à un
-        agent).
+        À faire avant d'écrire quoi que ce soit : une adresse mal réglée ouvre très bien une
+        connexion, sur le mauvais système. Comparer ici ce qu'on a joint à ce qu'on voulait joindre.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire de textes. Les clés les plus utiles : ``sysId`` (l'identifiant du
+        système), ``client`` (le mandant), ``user``, ``partnerRel`` (la version du système joint),
+        ``partnerHost`` (la machine qui a répondu), ``kernelRel`` et ``sysNumber``. Deux systèmes
+        peuvent porter le même ``sysId`` : regarder alors aussi la version et la machine.
+
+        Échoue quand aucune connexion n'est ouverte sous cet alias.
 
         Exemple :
         | ${attributes}=    `Get Rfc Connection Attributes`    alias=a4h
@@ -219,50 +256,35 @@ class RfcKeywords(RfcClauseGuard):
     def read_rfc_table(self, table: TableNameInput, fields: NameListInput, alias: str = "default",
                        options: Any = None, rowcount: int = 0,
                        delimiter: str = "|", raw_as_hex: bool = False) -> list[dict[str, str]]:
-        """Lit une table par ``RFC_READ_TABLE`` et rend une liste de dicts
-        ``{champ: valeur}`` : le miroir sans écran de `Read Grid` (ECC) et de
-        `Read Business Entities` (OData).
+        """Lit des lignes d'une table de la base SAP, sans ouvrir d'écran.
 
-        ``fields`` : liste, ou chaîne séparée par des virgules. La lecture est
-        toujours PROJETÉE (on ne rapatrie que les champs utiles) et bornée par
-        ``rowcount`` (0 = tout). ``options`` : une clause de sélection ou une
-        liste de clauses, chacune limitée à 72 caractères par le module ABAP,
-        limite vérifiée AVANT tout appel réseau (au-delà, découper en clauses
-        ``AND``).
+        Sert à vérifier ce qu'un écran ou un service a écrit. La lecture est immédiate : pour des
+        lignes qui arrivent plus tard, prendre `Wait For Rfc Table Rows`. Les tables à mandant ne
+        montrent que celui de la connexion.
 
-        Une valeur PLUS LONGUE que le champ qu'elle compare est REFUSÉE avant
-        l'appel, en nommant le champ et sa longueur : SAP ne répondrait pas
-        « aucune ligne », il s'arrêterait par ``SAPSQL_DATA_LOSS`` en laissant un
-        dump (754) ou refuserait la clause sans dire quel champ (758,
-        ``OPTION_NOT_VALID``). Mesuré le 2026-12-25 : texte, NUMC, RAW, date
-        écrite ``2016-11-18`` au lieu de ``20161118``, heure écrite ``12:00:00``.
-        Contrôlés : les comparaisons, ``IN`` et ``BETWEEN`` ; ``LIKE`` n'en a pas
-        besoin. Une clause d'une autre forme et un champ numérique décimal ou
-        entier sont transmis sans contrôle. Coût : une lecture de métadonnées
-        (environ 1,5 ms) par champ comparé et par connexion.
+        Arguments :
+        - ``table`` : le nom technique, en majuscules (``SFLIGHT``).
+        - ``fields`` : les champs à lire, en liste ou séparés par des virgules.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``options`` : la condition, en SQL ABAP : ``CARRID = 'LH'``. Une clause tient en 72
+          caractères ; au-delà, donner une liste dont chaque élément suivant commence par ``AND`` ou
+          ``OR``. Les valeurs s'écrivent comme la base les garde : une date ``AAAAMMJJ``, un numéro
+          avec ses zéros. Sans condition, toute la table est lue.
+        - ``rowcount`` : le nombre maximal de lignes ; 0, par défaut, les prend toutes. Rien ne
+          signale qu'il en reste.
+        - ``delimiter`` : le caractère qui sépare les valeurs pendant le transfert, ``|`` par
+          défaut. En changer quand une valeur peut le contenir.
+        - ``raw_as_hex`` : ``True`` lit en hexadécimal les champs binaires (un ``GUID``), refusés
+          sinon ; les décimaux, dates et heures sont alors refusés à leur tour.
 
-        Piège de diagnostic du canal, mesuré : un nom de champ inexistant sort
-        en ``TABLE_WITHOUT_DATA``, un code qui accuse la TABLE d'être vide
-        alors qu'elle est pleine et que le fautif est le champ. Vérifier
-        l'orthographe des champs avant de conclure à une absence de données.
+        Rend une liste de dictionnaires ``{champ: texte}``, sans les espaces de bord. Une liste vide
+        dit qu'aucune ligne ne correspond.
 
-        Un champ que le module ne rend pas est REFUSÉ en le nommant : il OMET
-        sans erreur ce qu'il ne sait pas livrer (mesuré le 2026-10-19 sur
-        ``ESH_ADM_PARAM-VALUE``, un champ chaîne court ``SSTR``), si bien que les
-        lignes rendues n'en auraient pas la clé et qu'une lecture par nom la
-        prendrait pour une valeur absente ou vide.
-
-        Un champ RAW (``TYPE X`` : GUID, ``NODE_KEY``) est REFUSÉ : le module le
-        rend tronqué à la moitié de sa valeur, et deux lignes différentes
-        peuvent alors porter la même valeur visible (mesuré sur A4H). Avec
-        ``raw_as_hex=True``, la lecture passe par le mode ``ET_DATA`` du module
-        (``USE_ET_DATA_4_RETURN``), qui rend le RAW EN ENTIER en hexadécimal
-        (mesuré le 2026-10-18 sur 754 : 32 caractères pour un RAW 16 là où la
-        lecture ordinaire en rend 16) ; ce mode met en forme les nombres, dates
-        et heures selon l'utilisateur (``21.203`` pour un INT4), donc il
-        n'accepte que des champs texte, NUMC, RAW et entiers (ramenés à leurs
-        chiffres), et refuse les décimaux, dates et heures en les nommant. Les caractères NUL de
-        fin d'un champ texte (écrits par certains clients NW RFC) sont retirés.
+        Échoue avant l'appel sans aucun champ demandé, sur une clause trop longue, ou sur une valeur
+        plus longue que son champ. SAP refuse un champ mal orthographié par ``TABLE_WITHOUT_DATA``,
+        un code qui accuse la table : le message nomme alors le champ, avec les plus proches de ceux
+        qu'elle a. Le code ``DATA_BUFFER_EXCEEDED`` dit que la ligne dépasse 512 caractères : lire
+        moins de champs à la fois.
 
         Exemple :
         | ${clients}=    `Read Rfc Table`    T000    MANDT,MTEXT    alias=a4h
@@ -276,15 +298,22 @@ class RfcKeywords(RfcClauseGuard):
         | ...    rowcount=1    raw_as_hex=True
         | Length Should Be    ${partners}[0][PARTNER_GUID]    32
         """
+        names = rfc_tables.as_field_list(fields)
+        if not names:
+            raise ValueError("Read Rfc Table : aucun champ demandé dans %s. Nommer dans fields ceux à "
+                             "lire, par exemple fields=MANDT,MTEXT." % table)
         clauses = rfc_tables.as_clause_list(options)
         params = rfc_tables.read_table_params(
-            table, rfc_tables.as_field_list(fields), clauses,
-            delimiter=delimiter, rowcount=int(rowcount))
+            table, names, clauses, delimiter=delimiter, rowcount=int(rowcount))
         self._refuse_overlong_literals(table, clauses, alias)
         if raw_as_hex:
             params["USE_ET_DATA_4_RETURN"] = "X"
-        result = self.call_rfc("RFC_READ_TABLE", alias=alias, **params)
-        omitted = rfc_tables._undelivered_fields(result, rfc_tables.as_field_list(fields))
+        try:
+            result = self.call_rfc("RFC_READ_TABLE", alias=alias, **params)
+        except Exception as err:
+            self._name_unknown_fields(table, names, alias, err)
+            raise
+        omitted = rfc_tables._undelivered_fields(result, names)
         if omitted:
             raise AssertionError(rfc_tables._format_undelivered(str(table), omitted))
         if raw_as_hex:
@@ -302,25 +331,25 @@ class RfcKeywords(RfcClauseGuard):
 
     def rfc_should_fail_with_code(self, expected_code: str, keyword: str,
                                   *args: Any, **params: Any) -> dict[str, Any]:
-        """Vérifie qu'un appel RFC échoue avec le *code technique* attendu
-        (``TABLE_NOT_AVAILABLE``, ``FU_NOT_FOUND``, ``RFC_LOGON_FAILURE`` …), et
-        retourne la fiche du refus.
+        """Joue un appel RFC qui doit être refusé, et vérifie le code technique du refus.
 
-        C'est la convention n°3 appliquée au canal RFC : le code est stable
-        d'un système et d'une langue à l'autre, le message ne l'est pas. Un
-        `Run Keyword And Expect Error` ne peut pas rendre ce service, il ne
-        voit que le texte.
+        Un refus attendu se juge sur son code (``TABLE_NOT_AVAILABLE``, ``FU_NOT_FOUND``,
+        ``RFC_LOGON_FAILURE``), qui ne change pas avec la langue. Plusieurs causes partagent parfois
+        un même code : `Rfc Should Fail With Message Id` les départage. Pour un refus qu'une BAPI
+        rend dans ses messages, prendre `Bapi Should Fail With Message Id`.
 
-        ``keyword`` nomme l'appel attendu en échec parmi ceux de cette
-        bibliothèque : `Open Rfc Connection`, `Call Rfc`, `Read Rfc Table`,
-        `Call Bapi`, `Wait For Background Job`. Les arguments qui suivent sont
-        ceux de ce keyword, transmis intacts : un mot de passe de type `Secret`
-        reste un `Secret`, et rien n'est journalisé.
+        Arguments :
+        - ``expected_code`` : le code attendu, majuscules ou minuscules.
+        - ``keyword`` : le keyword à jouer : `Open Rfc Connection`, `Call Rfc`, `Read Rfc Table`,
+          `Count Rfc Table Rows`, `Call Bapi` ou `Wait For Background Job`.
+        - ``args``, ``params`` : ses arguments, écrits comme pour l'appeler directement.
 
-        Deux échecs distincts, à dessein : l'appel a réussi (le refus attendu
-        ne se produit plus), ou il a échoué avec un AUTRE code (les deux codes
-        sont nommés). Un refus sans code technique, comme les gardes propres à
-        la bibliothèque, n'est jamais confondu avec un refus du serveur.
+        Rend le détail du refus, un dictionnaire : ``code``, ``message``, ``message_id``
+        (``DA/E/131`` par exemple, vide quand SAP n'en donne pas), ``message_class``,
+        ``message_type``, ``message_number``, ``numeric_code`` et ``class``.
+
+        Échoue quand l'appel réussit, et quand il est refusé avec un autre code, en donnant les
+        deux. Une connexion ouverte par erreur est refermée avant l'échec.
 
         Exemple :
         | `Rfc Should Fail With Code`    TABLE_NOT_AVAILABLE    `Read Rfc Table`    ZZ_NO_SUCH_TABLE
@@ -337,23 +366,25 @@ class RfcKeywords(RfcClauseGuard):
     def rfc_should_fail_with_message_id(self, expected_message_id: str,
                                         keyword: str, *args: Any,
                                         **params: Any) -> dict[str, Any]:
-        """Vérifie qu'un appel RFC échoue avec l'*identifiant de message*
-        attendu (``DA/E/131``, ``AD/E/718``, ``FL/E/046`` …), et retourne la
-        fiche du refus.
+        """Joue un appel RFC qui doit être refusé, et vérifie l'identifiant du message SAP.
 
-        Complément FIN de `Rfc Should Fail With Code`, et tout aussi
-        indépendant de la langue : le code technique est stable mais grossier,
-        alors que la classe, le type et le numéro du message ABAP désignent le
-        refus exact. Les asserter ensemble caractérise un refus sans jamais
-        toucher à son libellé (convention n°3).
+        L'identifiant réunit la classe, le type et le numéro du message : ``DA/E/131``. Il est plus
+        précis que le code que juge `Rfc Should Fail With Code`, que deux causes différentes peuvent
+        partager. Pour un refus qu'une BAPI rend dans ses messages, prendre `Bapi Should Fail With
+        Message Id`.
 
-        Mêmes arguments que `Rfc Should Fail With Code` : ``keyword`` nomme
-        l'appel attendu en échec, les arguments qui suivent sont les siens et
-        traversent intacts. Un refus qui ne porte AUCUN identifiant de message
-        (refus du runtime client, garde de la bibliothèque) échoue en le
-        disant, plutôt que de se comparer à du vide. Le refus d'une BAPI dans
-        sa table ``RETURN`` n'est pas une exception RFC : l'asserter par
-        `Bapi Should Fail With Message Id`.
+        Arguments :
+        - ``expected_message_id`` : l'identifiant attendu, ``CLASSE/TYPE/NUMÉRO``, le numéro sur
+          trois chiffres (``FL/E/046``).
+        - ``keyword`` : le keyword à jouer : `Open Rfc Connection`, `Call Rfc`, `Read Rfc Table`,
+          `Count Rfc Table Rows`, `Call Bapi` ou `Wait For Background Job`.
+        - ``args``, ``params`` : ses arguments, écrits comme pour l'appeler directement.
+
+        Rend le même dictionnaire que `Rfc Should Fail With Code`.
+
+        Échoue quand l'appel réussit et quand un autre message sort, en donnant les deux. Certains
+        refus n'ont aucun identifiant, un paramètre mal nommé par exemple : l'échec le dit, et c'est
+        alors le code qu'il faut vérifier.
 
         Exemple :
         | `Rfc Should Fail With Message Id`    FL/E/046    `Call Rfc`    Z_NO_SUCH_FUNCTION    alias=a4h
@@ -409,28 +440,28 @@ class RfcKeywords(RfcClauseGuard):
 
     def call_rfc(self, function_name: RfcFunctionNameInput, alias: str = "default",
                  **params: Any) -> Any:
-        """Appelle le module fonction ``function_name`` sur la connexion RFC
-        ``alias`` (ouverte par `Open Rfc Connection`) et retourne le résultat
-        (dict pyrfc).
+        """Appelle un module fonction de SAP et rend tout ce qu'il renvoie.
 
-        Deux règles de la frontière Robot vers ABAP, la première tenue ici, la
-        seconde à la charge de l'appelant : les structures et les tables sont
-        ramenées à des types nus (un dictionnaire construit dans une suite est
-        un ``DotDict``, que `pyrfc` refuse pour un paramètre de structure) ;
-        en revanche un paramètre NUMÉRIQUE doit être passé comme un vrai
-        nombre (``${3}``, pas ``3``), car deviner le type d'après la forme de
-        la chaîne corromprait les champs caractère numériques, où ``'0400'``
-        est un numéro de liaison et non l'entier 400.
+        Un module fonction est un programme que SAP sait exécuter pour un appelant extérieur ; la
+        transaction SE37 montre ses paramètres. Pour une BAPI, préférer `Call Bapi`, qui échoue sur
+        ses messages d'erreur : ici, ils sont rendus sans être jugés.
 
-        Deux systèmes de MÊME identifiant joints par le même processus (les
-        deux conteneurs du banc s'appellent ``A4H``) se confondraient dans le
-        cache des descriptions du SDK, qui est rangé par identifiant : un module
-        décrit sur l'un serait appelé sur l'autre avec la première interface
-        (mesuré le 2026-11-19 : ``EXTUID_GET``, propre à la 758, refusé côté
-        client après une description lue sur la 754). Dès qu'un identifiant
-        désigne deux systèmes, la description est retirée du cache avant chaque
-        appel, ce qui coûte un aller-retour de métadonnées ; un seul système par
-        identifiant ne coûte rien.
+        Arguments :
+        - ``function_name`` : le nom du module, ``STFC_CONNECTION`` par exemple. Il doit être
+          appelable à distance.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``params`` : les paramètres du module, en arguments nommés, avec leur nom ABAP. Une
+          structure est un dictionnaire, une table une liste de dictionnaires. Un paramètre
+          numérique veut un vrai nombre, ``${3}`` : un texte n'est pas converti.
+
+        Rend un dictionnaire, une clé par paramètre du module : les valeurs simples, les structures
+        et les tables.
+
+        Échoue quand le module n'existe pas, n'est pas appelable à distance ou lève une erreur. Le
+        code de cette erreur se vérifie avec `Rfc Should Fail With Code`.
+
+        Le keyword ne sait pas si le module lit ou écrit. S'il modifie des données, c'est à la suite
+        de savoir comment les remettre en état.
 
         Exemple :
         | ${info}=    `Call Rfc`    RFC_SYSTEM_INFO    alias=a4h
@@ -457,22 +488,26 @@ class RfcKeywords(RfcClauseGuard):
         return result
 
     def reset_rfc_server_context(self, alias: str = "default") -> None:
-        """Remet à zéro le CONTEXTE SERVEUR de la connexion RFC ``alias`` sans
-        la fermer : les tampons des groupes de fonctions déjà appelés sur cette
-        connexion sont vidés, comme pour une nouvelle connexion.
+        """Vide la mémoire que le serveur SAP garde pour une connexion RFC, sans la fermer.
 
-        Mesuré le 2026-10-07 sur la 758 (scénario 10) : sur une connexion qui a
-        déjà lu une commande EPM par ``BAPI_EPM_SO_GET_DETAIL``, la même BAPI
-        rend ENCORE la commande après sa suppression par un autre canal ; la
-        lecture n'est fidèle qu'après une remise à zéro (ou sur une connexion
-        neuve). À appeler entre un geste fait ailleurs et sa relecture par BAPI.
-        Un binding RFC qui n'expose pas cette remise à zéro échoue en le disant.
+        Entre deux appels, SAP conserve des données en mémoire pour la connexion. Une BAPI peut
+        alors rendre un objet tel qu'elle l'a lu la première fois, alors qu'un écran ou un service
+        OData vient de le changer. Appeler ce keyword entre la modification et la relecture : la
+        suite repart comme avec une connexion neuve.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Échoue quand aucune connexion n'est ouverte sous cet alias, ou quand le ``pyrfc`` installé
+        ne connaît pas ce geste : fermer et rouvrir la connexion donne le même résultat.
 
         Exemple :
         | `Reset Rfc Server Context`    alias=abap2023
         | ${detail}=    `Call Rfc`    BAPI_EPM_SO_GET_DETAIL    alias=abap2023
         | ...    SO_ID=${{ {'SO_ID': '0500010039'} }}
         """
+        # `BAPI_EPM_SO_GET_DETAIL` rendait encore une commande après sa suppression par un autre
+        # canal, tant que le contexte n'était pas remis à zéro.
         connection = self._require_rfc_connection(alias, "Reset Rfc Server Context")
         reset = getattr(connection, "reset_server_context", None)
         if reset is None:
@@ -483,7 +518,16 @@ class RfcKeywords(RfcClauseGuard):
         reset()
 
     def close_rfc_connection(self, alias: str = "default") -> None:
-        """Ferme la connexion RFC ``alias`` (silencieux si absente).
+        """Ferme une connexion RFC.
+
+        À mettre dans le teardown : une connexion oubliée reste une session utilisateur ouverte sur
+        le serveur SAP. `Close All Rfc Connections` les ferme toutes d'un coup, `Close All Api
+        Sessions` y ajoute les sessions HTTP.
+
+        Arguments :
+        - ``alias`` : la connexion à fermer (voir `Donner un nom à une connexion`).
+
+        Sans connexion ouverte sous cet alias, le keyword ne fait rien et n'échoue pas.
 
         Exemple :
         | `Close Rfc Connection`    a4h

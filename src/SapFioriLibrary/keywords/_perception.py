@@ -10,6 +10,7 @@ Extrait de ``SapFioriLibrary.py`` (convention #13).
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
+from robot.api import logger
 from robot.utils import timestr_to_secs
 
 from sapfx_common.perception_diff import diff_perception
@@ -24,6 +25,9 @@ from .._ui5_runtime import (
     build_control_selector,
     selector_to_json,
 )
+
+# Première ligne d'un diff demandé dans un autre cadre : un commentaire, le texte reste du XML.
+_OTHER_FRAME = "autre cadre que la lecture précédente : arbre entier, rien à comparer"
 
 
 class PerceptionKeywords:
@@ -43,25 +47,29 @@ class PerceptionKeywords:
         poll_interval: Any
         ui5_timeout: Any
         _last_page_tree: Any
+        _ui5_frame: Any
 
     def get_ui5_page_tree(self, mode: Literal["full", "diff"] = "full"):
-        """Retourne l'arbre des contrôles UI5 de la page courante, sérialisé en XML.
+        """Rend la liste des contrôles SAPUI5 dessinés dans la page, avec leur type, leur identifiant
+        et leurs textes.
 
-        Chaque nœud = un contrôle : balise = type court (``Button``), attributs =
-        ``id``, ``controlType`` plein, et les propriétés primitives autorisées
-        (``text``, ``value`` …). C'est le pendant Fiori de `Get Screen Signature`
-        (ECC) : une vue de l'écran qu'un agent IA (plugin rf-mcp) lit pour *voir*
-        les contrôles disponibles avant d'en déduire un sélecteur role/xpath stable.
+        C'est la lecture à faire quand on écrit un test : elle montre comment la page s'appelle de
+        l'intérieur, donc quoi mettre dans ``controlType``, ``properties`` ou ``idSuffix``. Quand on
+        sait déjà ce qu'on cherche, `Get Ui5 Ids` et `Get Ui5 Control Info` sont plus courts à lire.
 
-        ``mode=diff`` retourne le *différentiel* depuis l'appel précédent de ce
-        keyword sur cette instance (balises ``- `` disparues / ``+ `` apparues,
-        inchangé résumé) : après une action, « ce qui a changé » suffit à l'agent
-        pour une fraction des tokens. Premier appel en diff : arbre complet.
-        La page est TOUJOURS relue (jamais de cache) ; seul le rendu diffère.
+        Arguments :
+        - ``mode`` : ``full`` (par défaut) rend tout. ``diff`` ne rend que ce qui a changé depuis
+          l'appel précédent, pratique juste après un clic.
 
-        Lecture seule. Sonde jusqu'à ``ui5_timeout`` que le noyau UI5 soit prêt.
-        Respecte `Set Ui5 Frame` (arbre de l'app embarquée, pas du shell).
-        Lève une exception si la page n'est pas une application UI5.
+        Rend un texte au format XML, les contrôles emboîtés comme dans la page. Chaque balise porte
+        le nom court du type, puis ``id``, ``controlType`` (le type entier) et les textes et valeurs
+        affichés, coupés à 200 caractères. En ``diff``, une ligne ``-`` a disparu, une ligne ``+``
+        est apparue, et le reste est compté. Le premier appel en ``diff`` rend tout.
+
+        Attend qu'un contrôle au moins soit dessiné, dans le délai par défaut (voir `Attendre la
+        page`). Échoue si rien ne vient : la page n'est pas une page SAPUI5, ou l'application est
+        dans un cadre où il faut entrer. Après être entré dans un cadre, ou en être sorti, ``diff``
+        rend de nouveau tout, avec une première ligne qui le dit : deux cadres ne se comparent pas.
 
         Exemple :
         | ${tree}=    `Get Ui5 Page Tree`
@@ -83,11 +91,15 @@ class PerceptionKeywords:
                 "not a UI5 app). Call Get Page Composition to see which "
                 "technologies this page hosts (and which engines/frames to "
                 "use).")
-        previous = self._last_page_tree
-        self._last_page_tree = tree
-        if str(mode).strip().lower() == "diff":
-            return diff_perception(previous, tree, xml=True)
-        return tree
+        frame, previous = self._last_page_tree or (self._ui5_frame, None)
+        self._last_page_tree = (self._ui5_frame, tree)
+        if str(mode).strip().lower() != "diff":
+            return tree
+        if frame != self._ui5_frame:
+            logger.info("Cadre de la lecture précédente : %s ; cadre courant : %s."
+                        % (frame or "page principale", self._ui5_frame or "page principale"))
+            return "<!-- %s -->\n%s" % (_OTHER_FRAME, tree)
+        return diff_perception(previous, tree, xml=True)
 
     # -- fiche de contrôle : type, propriétés, contexte de liaison --------------
 
@@ -112,28 +124,26 @@ class PerceptionKeywords:
         return result
 
     def get_ui5_control_info(self, model=None, **selector_parts):
-        """Fiche JSON-safe de CHAQUE contrôle *rendu* qui matche le
-        sélecteur (mêmes clés que `Resolve Ui5 Control`) : liste de dicts
-        ``{id, type, rendered, properties, property_keys, binding}``.
+        """Donne la fiche des contrôles qui correspondent : type exact, propriétés, et donnée affichée.
 
-        ``type`` est le nom PLEIN de métadonnées (``sap.m.Avatar``) : la
-        lecture qui prouve la TECHNOLOGIE d'un contrôle, là où l'arbre de
-        `Get Ui5 Page Tree` n'en donne que la forme courte. ``binding`` porte
-        le *contexte de liaison* (``{path, object, object_keys}``, ``None``
-        sans contexte ; ``model=`` en vise un nommé) : la voie des items dont
-        l'identifiant est GÉNÉRÉ mais dont la clé technique vit dans le
-        modèle (rubriques de paramètres d'un shell, thèmes : relevés live
-        2026-08-24/26 sur deux launchpads). ``object`` est réduit aux entrées
-        primitives de premier niveau (les valeurs profondes portent des
-        contrôles et des cycles) ; ``object_keys`` liste tout ce qui existe.
-        Même contrat côté propriétés : ``properties`` ne porte que les valeurs
-        primitives, et ``property_keys`` liste TOUTES les propriétés lues,
-        y compris celles dont la valeur est un tableau (``fieldGroupIds``) :
-        la réduction s'annonce, elle ne se devine pas. Pour l'inventaire
-        DÉCLARÉ (types, défauts, provenance), voir `Get Ui5 Control Metadata`.
+        Utile pour comprendre un contrôle, ou pour retrouver la clé d'un enregistrement que l'écran
+        ne montre pas. Pour une seule propriété, `Get Ui5 Property` est plus direct.
 
-        Lecture, pas assertion : aucune correspondance rend une liste vide.
-        N'attend pas le rendu (percevoir d'abord, cf. `Get Ui5 Page Tree`).
+        Arguments :
+        - ``model`` : le nom du modèle dont lire la donnée. Un modèle est la réserve de données où
+          puise l'application ; sans ce nom, on lit le modèle par défaut.
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+
+        Rend une liste d'un dictionnaire par contrôle dessiné :
+        - ``id``, ``type`` (le nom entier, ``sap.m.Table``) et ``rendered``.
+        - ``properties`` : les propriétés à valeur simple. ``property_keys`` donne le nom de toutes,
+          y compris celles dont la valeur est une liste.
+        - ``binding`` : la donnée liée, ``None`` s'il n'y en a pas, sinon ``path`` (son adresse),
+          ``object`` (ses champs simples) et ``object_keys`` (le nom de tous ses champs).
+
+        La lecture n'attend pas. Aucun contrôle trouvé rend une liste vide, sans échec. Échoue sur
+        une page sans SAPUI5.
 
         Exemple :
         | ${info}=    `Get Ui5 Control Info`    idSuffix=SEPMRA_C_PD_Product--responsiveTable
@@ -143,20 +153,28 @@ class PerceptionKeywords:
 
     def get_ui5_aggregation_info(self, aggregation, index: int = 0, model=None,
                                  **selector_parts):
-        """Fiche JSON-safe des *enfants d'une agrégation* du contrôle
-        résolu (``index``, base 0) : liste de dicts ``{id, type, rendered,
-        properties, binding}``, rendus OU NON.
+        """Liste les éléments contenus dans un contrôle, même ceux que la page n'a pas dessinés.
 
-        C'est ce que le moteur role ne peut pas voir : les items d'un
-        ``Select`` n'existent pas dans le DOM tant que son popover est fermé,
-        et les items réservés d'une liste restent non rendus ; ils sont
-        pourtant DÉCLARÉS dans l'agrégation, avec leur clé, leur contexte de
-        liaison et leur position. ``rendered`` distingue les deux
-        populations.
+        Une agrégation est une famille d'enfants d'un contrôle : les ``items`` d'une liste, les
+        ``columns`` d'une table. Les entrées d'une liste déroulante fermée n'existent pas encore à
+        l'écran, mais le contrôle les connaît : ce keyword les lit. Pour les lignes d'une table avec
+        leurs valeurs, prendre `Read Ui5 Table`.
 
-        Agrégation inconnue du contrôle = échec la nommant ; agrégation
-        déclarée mais vide = liste vide (les deux cas restent distincts).
-        Sélecteur sans correspondance = échec (il faut UN contrôle hôte).
+        Arguments :
+        - ``aggregation`` : le nom de la famille, ``items``, ``columns`` ou ``rows`` par exemple.
+          `Get Ui5 Control Metadata` donne celles que le contrôle possède.
+        - ``index`` : quel contrôle prendre quand plusieurs correspondent, à partir de 0 (le premier
+          par défaut).
+        - ``model`` : le nom du modèle dont lire la donnée des enfants ; sans lui, le modèle par
+          défaut.
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+
+        Rend une liste de fiches, avec les mêmes clés que `Get Ui5 Control Info` ; ``rendered`` dit
+        si l'enfant est dessiné. Une agrégation vide rend une liste vide.
+
+        La lecture n'attend pas. Échoue quand aucun contrôle ne correspond, quand ``index`` dépasse
+        leur nombre, ou quand le contrôle n'a pas cette agrégation.
 
         Exemple :
         | ${columns}=    `Get Ui5 Aggregation Info`    columns    idSuffix=fe::table::Travel::LineItem-innerTable
@@ -182,29 +200,29 @@ class PerceptionKeywords:
         return list(result or [])
 
     def get_ui5_control_metadata(self, **selector_parts):
-        """Inventaire de *MÉTADONNÉES* de chaque contrôle qui matche le
-        sélecteur (mêmes clés que `Resolve Ui5 Control`) : le contrat DÉCLARÉ
-        par la classe, indépendant des valeurs courantes. Liste de dicts
-        ``{id, type, lineage, properties, aggregations, associations,
-        events}``.
+        """Décrit ce qu'un contrôle SAPUI5 sait faire : ses propriétés, ses enfants possibles, ses
+        événements.
 
-        Le complément de `Get Ui5 Control Info`, pas son doublon : la fiche
-        porte les VALEURS (réduites aux primitives), cet inventaire porte la
-        DÉCLARATION. Chaque membre est décrit par ``{borrowed, origin}``
-        (provenance : ``borrowed=False`` = déclaré par la classe elle-même,
-        ``origin`` = la classe qui le déclare), plus ``type`` et ``default``
-        (JSON-safe, un tableau reste un tableau) pour les propriétés, ``type``
-        et ``multiple`` pour agrégations et associations. ``lineage`` est la
-        chaîne d'héritage complète (de la classe au socle).
+        La lecture porte sur la définition du contrôle, pas sur ses valeurs du moment, que donne
+        `Get Ui5 Control Info`. Elle répond à deux questions pratiques : quelles propriétés mettre
+        dans ``properties=``, quelle agrégation donner à `Get Ui5 Aggregation Info`.
 
-        C'est la lecture qui permet de confronter une documentation d'API au
-        contrôle VIVANT : relevé 2026-09-05 sur le Demo Kit, la fiche réduite
-        aux primitives rendait 17 clés là où la doc de ``sap.m.Button`` en
-        documente 18 (``fieldGroupIds``, valeur tableau), et la notion
-        « borrowed » de la doc correspond exactement à ``borrowed`` ici.
+        Arguments :
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
 
-        Lecture, pas assertion : aucune correspondance rend une liste vide.
-        N'attend pas le rendu (percevoir d'abord, cf. `Get Ui5 Page Tree`).
+        Rend une liste d'un dictionnaire par contrôle trouvé :
+        - ``id``, ``type`` et ``lineage`` (le type, puis tous ceux dont il hérite).
+        - ``properties`` : pour chaque nom, ``type`` et ``default``.
+        - ``aggregations`` et ``associations`` : pour chaque nom, ``type`` et ``multiple`` (un seul
+          enfant, ou plusieurs).
+        - ``events`` : les événements.
+
+        Chaque membre porte aussi ``origin``, le type qui le définit, et ``borrowed``, ``True``
+        quand il est hérité.
+
+        La lecture n'attend pas. Aucun contrôle trouvé rend une liste vide. Échoue sur une page sans
+        SAPUI5.
 
         Exemple :
         | ${metadata}=    `Get Ui5 Control Metadata`    idSuffix=SEPMRA_C_PD_Product--responsiveTable

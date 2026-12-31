@@ -19,7 +19,9 @@ n'importe `pyrfc` ni ne touche au réseau.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
+
+from .polling import poll_until
 
 #: La marche à suivre, nommée une seule fois : les deux causes d'absence du
 #: canal y renvoient, avec leur remède propre.
@@ -183,6 +185,39 @@ def rfc_error_code(error: BaseException) -> str:
     return str(key).strip() if key else ""
 
 
+#: Les codes d'une liaison qui a cédé : la même demande peut aboutir à la lecture suivante.
+TRANSIENT_CODES = ("RFC_COMMUNICATION_FAILURE", "RFC_TIMEOUT")
+
+
+def is_transient_rfc_error(error: BaseException) -> bool:
+    """Vrai quand attendre peut guérir ce refus : la liaison a cédé, pas la demande.
+    Un droit manquant, une table refusée, une connexion fermée ou un logon refusé
+    reviendraient à l'identique, et un logon rejoué compterait des échecs."""
+    return (rfc_error_code(error).upper() in TRANSIENT_CODES
+            or isinstance(error, (ConnectionError, TimeoutError)))
+
+
+def poll_rfc(check: Callable[[], bool], timeout_secs: float,
+             step: float) -> Optional[Exception]:
+    """`polling.poll_until` pour une sonde qui LIT par RFC : une liaison qui cède
+    se retente jusqu'au délai, tout autre refus remonte tout de suite. Rend
+    l'erreur de la dernière lecture, ``None`` quand elle a abouti."""
+    last: dict[str, Optional[Exception]] = {"error": None}
+
+    def guarded() -> bool:
+        last["error"] = None
+        try:
+            return check()
+        except Exception as error:
+            if not is_transient_rfc_error(error):
+                raise
+            last["error"] = error
+            return False
+
+    poll_until(guarded, timeout_secs, max(0.1, step))
+    return last["error"]
+
+
 def rfc_message_identity(error: BaseException) -> dict[str, str]:
     """L'**identifiant de message** d'un refus applicatif RFC : classe de
     message, type et numéro, plus leur forme compacte ``CLASSE/TYPE/NUMÉRO``.
@@ -328,7 +363,13 @@ def add_connection_hint(error: BaseException, extra_hint: str = "") -> bool:
     L'exception garde sa classe, son code et sa clé : l'appelant la relève
     telle quelle, un ``Run Keyword And Expect Error`` qui en attendait le texte
     d'origine la reconnaît toujours."""
-    hint = connection_failure_hint(error) or extra_hint
+    return append_to_message(error, connection_failure_hint(error) or extra_hint)
+
+
+def append_to_message(error: BaseException, hint: str) -> bool:
+    """Ajoute ``hint`` au ``message`` d'une exception `pyrfc`, une fois, et rend
+    vrai si elle a été enrichie : sa classe, son code et son identifiant restent
+    ceux de SAP."""
     message = getattr(error, "message", None)
     if not hint or not isinstance(message, str) or hint in message:
         return False

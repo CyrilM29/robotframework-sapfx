@@ -23,10 +23,12 @@ de l'historique de saisie, historique désactivé sur un poste où les tests
 tapent de vraies données ; logique pure dans ``sapfx_common.client_security``).
 Voir [docs/hardening-test-environment.md](../../../docs/hardening-test-environment.md).
 """
+import os
 from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
 
+from sapfx_common.abap_list import list_cells
 from sapfx_common.client_security import (
     INPUT_HISTORY_UNKNOWN,
     INPUT_HISTORY_VULNERABLE,
@@ -72,20 +74,24 @@ class DiagnosticsKeywords:
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def get_scripting_status(self):
-        """Retourne un dict décrivant l'état réel du support scripting.
+        """Lit l'état du scripting SAP GUI, ce qui autorise un programme à conduire les écrans.
 
-        Clés (``None`` = information non exposée par cette version de SAP GUI) :
-        - ``gui_version`` : version du client SAP GUI (``8.0 PL6`` …) ;
-        - ``disabled_by_server`` : ``sapgui/user_scripting`` absent/FALSE côté serveur ;
-        - ``read_only`` : mode lecture seule (``sapgui/user_scripting_set_readonly``) ;
-        - ``recording_disabled`` : événements coupés
-          (``sapgui/user_scripting_disable_recording``) : le mode record natif du
-          recorder et tout spy événementiel sont inopérants ;
-        - ``ui_guideline`` : thème/guideline actif (détection Belize/Quartz/Horizon) ;
-        - ``system`` / ``client`` / ``user`` : contexte de la session.
+        À prendre pour comprendre pourquoi des keywords échouent sur un système nouveau, ou pour
+        noter dans le journal la version du client. Rien n'est modifié. Pour arrêter la suite quand
+        le scripting n'est pas prêt, `Scripting Should Be Fully Enabled` fait le contrôle et donne
+        la correction.
 
-        Lecture seule, indépendant de la locale. Voir aussi
-        `Scripting Should Be Fully Enabled` pour la forme assertion.
+        Rend un dictionnaire :
+        - ``gui_version`` : la version de SAP GUI sur le poste, ``8.0 PL6`` par exemple ;
+        - ``disabled_by_server`` : vrai quand le serveur refuse le scripting ;
+        - ``read_only`` : vrai quand on peut lire les écrans, mais ni saisir ni cliquer ;
+        - ``recording_disabled`` : vrai quand l'enregistrement de scripts est coupé ; les tests,
+          eux, fonctionnent ;
+        - ``ui_guideline`` : le thème visuel affiché ;
+        - ``system``, ``client``, ``user`` : où la session est connectée.
+
+        Une clé vaut ``None`` quand elle n'a pas pu être lue. C'est le cas de presque toutes tant
+        qu'aucune session n'est ouverte : ``None`` ne veut pas dire que tout va bien.
 
         Exemple :
         | ${scripting}=    `Get Scripting Status`
@@ -95,7 +101,9 @@ class DiagnosticsKeywords:
         sapapp = getattr(self, "sapapp", None)
         connection = getattr(self, "connection", None)
         session = getattr(self, "session", None)
-        info = _read(session, "Info") if session is not None else None
+        # Sans session, le poste et la connexion restent lisibles : un serveur qui
+        # refuse le scripting n'ouvre justement aucune session.
+        info = None if session is None or isinstance(session, int) else _read(session, "Info")
 
         major = _read(sapapp, "MajorVersion")
         gui_version = None
@@ -118,15 +126,26 @@ class DiagnosticsKeywords:
         }
 
     def scripting_should_be_fully_enabled(self, allow_recording_disabled: bool = False):
-        """Échoue TÔT si le scripting serveur est absent ou dégradé, avec la cause
-        exacte et le paramètre de profil (RZ11) à corriger.
+        """Vérifie que SAP GUI accepte d'être conduit par un programme, et dit quoi corriger sinon.
 
-        À appeler en Suite Setup, juste après la connexion : chacun de ces modes
-        est silencieux à la connexion et ne se manifeste que par des échecs
-        étranges plus tard. ``allow_recording_disabled=True`` tolère le mode
-        « événements coupés » (les tests purs marchent, seuls le record natif du
-        recorder et les spys événementiels sont inopérants). Sans session ouverte,
-        ou si elle ne répond plus, rien n'est lisible : le keyword échoue aussi.
+        À placer dans le setup de la suite, juste après l'ouverture de la connexion. Sans ce
+        contrôle, un scripting coupé ou en lecture seule se découvre plus tard, par des échecs qui
+        n'en disent pas la cause. `Get Scripting Status` donne le même état sans faire échouer le
+        test.
+
+        Arguments :
+        - ``allow_recording_disabled`` : ``True`` accepte que l'enregistrement de scripts soit
+          coupé. Les tests n'en ont pas besoin ; seul l'enregistreur de SAP GUI en souffre. Refusé
+          par défaut.
+
+        Échoue en nommant le paramètre du serveur en cause, qu'un administrateur change par la
+        transaction ``RZ11`` :
+        - ``sapgui/user_scripting`` doit valoir ``TRUE``, en majuscules. S'il l'est déjà, le système
+          réserve sans doute le scripting à certains comptes : demander l'autorisation ``S_SCR`` ;
+        - ``sapgui/user_scripting_set_readonly`` doit valoir ``FALSE`` ;
+        - ``sapgui/user_scripting_disable_recording`` doit valoir ``FALSE``.
+
+        Échoue aussi quand aucune session n'est ouverte, puisqu'il n'y a alors rien à lire.
 
         Exemple :
         | `Scripting Should Be Fully Enabled`
@@ -157,7 +176,8 @@ class DiagnosticsKeywords:
             raise AssertionError(
                 "SAP GUI Scripting dégradé (%s) : %s"
                 % (status.get("system") or "système inconnu", " ; ".join(problems)))
-        if _read(getattr(self, "session", None), "Info") is None:
+        session = getattr(self, "session", None)
+        if session is None or isinstance(session, int) or _read(session, "Info") is None:
             # Sans session, get_scripting_status rend None partout : aucun
             # problème VU n'est pas aucun problème.
             raise AssertionError(
@@ -166,14 +186,23 @@ class DiagnosticsKeywords:
                 "(Open Connection ou Open Sap Session), puis appeler ce keyword.")
 
     def enable_test_tool_mode(self, enabled: bool = True):
-        """Active le mode outil de test de la session (``session.TestToolMode``).
+        """Met la session SAP dans le mode prévu pour les outils de test, avec moins de fenêtres
+        inattendues.
 
-        Prévu par SAP pour les outils de test : les messages d'information et
-        d'abandon (types ``I`` / ``A``) ne s'affichent plus en popup (ils passent
-        dans la barre d'état), les messages système sont ignorés et le mode
-        update du serveur devient immédiat pour cette connexion, trois sources
-        classiques de replays instables. À activer en Suite Setup, désactiver
-        avec ``enabled=False``. Nécessite un kernel récent (sinon sans effet).
+        Dans ce mode, les messages d'information et d'abandon s'écrivent dans la barre de statut, la
+        ligne de messages en bas de l'écran, au lieu d'ouvrir une fenêtre. Les messages envoyés à
+        tous les utilisateurs par l'administrateur sont ignorés. Les enregistrements en base se font
+        aussitôt, sans passer par une file d'attente du serveur.
+
+        À appeler dans le setup, une fois la session ouverte. Pour refermer les messages au cas par
+        cas, sans changer de mode, prendre `Dismiss Information Dialogs`.
+
+        Arguments :
+        - ``enabled`` : ``True``, par défaut, active le mode ; ``False`` le coupe.
+
+        Un test joué dans ce mode ne voit plus les mêmes fenêtres qu'un utilisateur : le couper
+        quand le test porte justement sur un message. Un serveur ancien ignore le réglage sans le
+        dire. Échoue quand la session refuse le réglage, ou quand aucune n'est ouverte.
 
         Exemple :
         | `Enable Test Tool Mode`
@@ -188,51 +217,38 @@ class DiagnosticsKeywords:
                 % exc)
 
     def get_list_rendering_status(self):
-        """Décrit comment l'écran ACTIF expose son contenu : le préflight du
-        *mode accessibilité* SAP GUI (pendant côté client de
-        `Get Scripting Status`, qui couvre le côté serveur).
+        """Dit si le contenu de l'écran affiché peut être lu comme une liste, ou par quel autre
+        keyword.
 
-        Clés :
-        - ``readable_labels`` : nombre de ``GuiLabel`` porteurs de texte ET de
-          géométrie (ce que `Read Abap List` sait reconstruire) ;
-        - ``shell_rendered`` : l'écran contient un contrôle shell/custom
-          (``GuiShell`` / ``GuiContainerShell`` / ``GuiCustomControl``) ;
-        - ``list_readable`` : vrai si le contenu est lisible en labels ;
-        - ``accessibility_mode_needed`` : vrai quand le contenu est *enfermé
-          dans un shell de sous-type inconnu sans aucun label*, la signature
-          attendue d'une liste ABAP rendue sans le mode accessibilité. NB
-          mesuré le 2026-09-07 : la sortie RSPARAM qui avait fondé cette
-          règle est une ``GuiShell/GridView`` (lisible par `Read Grid`), et
-          la liste SE16 STANDARD, vraie liste classique, est rendue en
-          labels sans ce mode ; le cas « shell opaque sans label » n'a pas
-          été observé sur le poste de laboratoire, la branche reste éprouvée
-          en unitaire ;
-        - ``hint`` : la marche à suivre, ou ``None`` si rien à corriger.
+        Une liste ABAP est la sortie en texte des anciens rapports, sans grille. À prendre quand
+        `Read Abap List` ne trouve rien, pour savoir si l'écran n'est pas une liste ou si le poste
+        la cache. Pour arrêter le test dans ce cas, prendre `Abap List Should Be Readable`.
 
-        Le mode accessibilité est un réglage *du poste* (Options SAP GUI →
-        Interaction Design → Accessibility) qui exige un redémarrage du client :
-        il se provisionne, il ne s'active pas depuis un test : d'où ce keyword
-        de constat, exactement comme on ne bascule pas RZ11 depuis une suite.
-        Lecture seule, indépendant de la locale (aucun texte n'est interprété).
+        Rend un dictionnaire :
+        - ``readable_labels`` : le nombre de textes lisibles à l'écran ;
+        - ``list_readable`` : vrai quand au moins un de ces textes est une ligne de liste ABAP ; les
+          libellés d'un écran de sélection n'en sont pas ;
+        - ``shell_rendered`` : vrai quand l'écran porte un contrôle comme une grille, un arbre ou un
+          éditeur ;
+        - ``shell_subtypes`` : lesquels, ``GridView`` pour une grille, ``Tree`` pour un arbre ;
+        - ``accessibility_mode_needed`` : vrai quand la liste est enfermée dans un contrôle
+          illisible ;
+        - ``hint`` : quoi faire, ou ``None``.
 
-        NB : une grille ALV est *légitimement* rendue dans un shell ; sur un
-        écran ALV, ``shell_rendered`` est vrai sans que rien ne soit à
-        corriger (les labels y sont inutiles : lire via `Read Grid`). Depuis le
-        2026-09-07 le keyword LIT le sous-type des shells : un écran dont les
-        shells sont tous d'un sous-type lisible autrement (``GridView``,
-        ``Tree``, ``AbapEditor``, ``Calendar``...) ne réclame JAMAIS le mode
-        accessibilité (``shell_subtypes`` les liste, ``hint`` nomme le keyword
-        qui lit). Avant, « shell ET zéro label » alertait sur une grille ALV et
-        sur un éditeur (relevé live SE16/T000 et SE38, fausse alerte sur tout
-        poste) : ``accessibility_mode_needed`` n'est vrai que pour un shell
-        d'un sous-type inconnu ou vide, la seule signature d'une liste ABAP
-        rendue sans le mode accessibilité.
+        Quand ``accessibility_mode_needed`` est vrai, activer le mode accessibilité dans les options
+        de SAP GUI (_Interaction Design_, puis _Accessibility_) et relancer SAP GUI : un test ne
+        peut pas le faire.
 
         Exemple :
         | ${rendering}=    `Get List Rendering Status`
         | Should Not Be True    ${rendering}[accessibility_mode_needed]
         """
+        # le sous-type du shell est lu parce que « un shell et aucun label » alertait à tort sur une
+        # grille ALV et sur l'éditeur ABAP. La branche « shell opaque sans label » n'a jamais été
+        # vue sur le banc, elle ne tient que par test unitaire. Un texte de liste porte sa colonne
+        # et sa ligne dans son id (``usr/lbl[1,3]``), un libellé de dynpro porte un nom.
         elements = self._screen_elements()
+        list_readable = any(cell.kind == "lbl" and cell.text for cell in list_cells(elements))
         labels = sum(1 for el in elements
                      if el.type == "GuiLabel" and el.left is not None
                      and (el.text or "").strip())
@@ -252,30 +268,39 @@ class DiagnosticsKeywords:
                     "Accessibility) PUIS rouvrir la session ; sinon exporter la "
                     "liste (System → List → Save → Local File). Une grille ALV, "
                     "elle, se lit avec Read Grid sans rien changer.")
-        elif shell and labels == 0:
-            hint = ("Aucun label, mais les shells de cet écran ont un sous-type "
-                    "lisible (%s) : rien à corriger sur le poste, lire avec le "
-                    "keyword du sous-type (GridView : Read Grid ; Tree : Read "
-                    "Tree Nodes ; Calendar : Pick Calendar Date ; AbapEditor : "
+        elif subtypes and not opaque and not list_readable:
+            hint = ("Aucune ligne de liste, mais les shells de cet écran ont un "
+                    "sous-type lisible (%s) : rien à corriger sur le poste, lire "
+                    "avec le keyword du sous-type (GridView : Read Grid ; Tree : "
+                    "Read Tree Nodes ; Calendar : Pick Calendar Date ; AbapEditor : "
                     "hors API)." % ", ".join(subtypes))
+        elif labels and not list_readable:
+            hint = ("Les textes de cet écran sont ceux d'un dynpro ordinaire, un "
+                    "écran de sélection par exemple : le rapport n'a pas affiché "
+                    "sa liste. Vérifier l'écran atteint (Current Screen Should Be) "
+                    "et que le rapport a bien été lancé (Send Vkey 8, puis Wait "
+                    "Until Busy Done).")
         return {
             "readable_labels": labels,
             "shell_rendered": shell,
             "shell_subtypes": subtypes,
-            "list_readable": labels > 0,
+            "list_readable": list_readable,
             "accessibility_mode_needed": needed,
             "hint": hint,
         }
 
     def abap_list_should_be_readable(self):
-        """Échoue TÔT si l'écran actif ne peut pas être lu comme liste ABAP,
-        avec la cause exacte et la marche à suivre (cf. `Get List Rendering
-        Status`).
+        """Vérifie que l'écran affiché montre une liste ABAP lisible, avant de la lire.
 
-        À appeler juste avant `Read Abap List` (ou en Suite Setup d'une suite
-        qui lit des sorties de reports) pour transformer un « aucune liste
-        détectée » découvert au milieu du run en un échec explicite qui nomme le
-        réglage du poste à provisionner.
+        Une liste ABAP est la sortie en texte des anciens rapports, sans grille. À placer juste
+        avant `Read Abap List` : l'échec dit alors quoi régler sur le poste, au lieu d'une lecture
+        vide. `Get List Rendering Status` donne le détail sans faire échouer le test.
+
+        Échoue quand l'écran ne porte aucune ligne de liste, et dit laquelle de ces raisons :
+        - l'écran de sélection est resté ouvert : le rapport n'a pas été lancé, ou n'a rien trouvé ;
+        - c'est une grille ou un arbre : prendre `Read Grid` ou `Read Tree Nodes` ;
+        - SAP GUI cache la liste dans un contrôle : activer le mode accessibilité dans les options
+          du poste, puis relancer SAP GUI.
 
         Exemple :
         | `Abap List Should Be Readable`
@@ -286,6 +311,9 @@ class DiagnosticsKeywords:
         if status["list_readable"]:
             return
         self.take_screenshot()
+        if status["readable_labels"]:
+            raise AssertionError("L'écran actif n'affiche aucune ligne de liste ABAP. %s"
+                                 % status["hint"])
         raise AssertionError(
             "L'écran actif n'expose aucun label lisible (%s). %s"
             % ("contenu dans un contrôle shell" if status["shell_rendered"]
@@ -293,33 +321,30 @@ class DiagnosticsKeywords:
                status["hint"] or "Cet écran n'affiche probablement pas de liste."))
 
     def get_client_security_status(self, history_dirs=None):
-        """Posture de sécurité du POSTE de test (client SAP GUI) : lecture
-        seule, aucun effet de bord.
+        """Lit la version de SAP GUI et cherche les historiques de saisie laissés sur le poste de test.
 
-        Complète `Get Scripting Status` (versant serveur) par le versant
-        client. Clés :
+        SAP GUI garde ce qu'on tape dans ses champs, pour le proposer la fois suivante. Sur un poste
+        de test, tout ce que les suites saisissent peut finir dans ces fichiers, que les versions
+        anciennes protègent mal (vulnérabilité CVE-2025-0055, corrigée en 8.00 PL9). Le keyword lit
+        et ne change rien. `Client Security Should Be Hardened` fait échouer la suite sur le même
+        constat.
 
-        - ``gui_version`` : version du client (``8.0 PL6`` …) ;
-        - ``input_history_cve`` : ``patched`` / ``vulnerable`` / ``unknown``,
-          position du client vis-à-vis de la CVE-2025-0055 (l'historique de
-          saisie de SAP GUI for Windows était chiffré par un XOR à clé
-          statique ; corrigé à partir de la 8.00 PL9, notes de sécurité SAP
-          de janvier 2025) ;
-        - ``input_history_files`` / ``input_history_present`` : bases
-          d'historique (``*.db``) trouvées aux emplacements connus du poste.
-          Sur un poste de TEST c'est le point important : tout ce que les
-          suites saisissent dans de vrais champs peut y être persisté :
-          l'historique doit être désactivé (Options SAP GUI → Local Data →
-          History) et les bases existantes purgées ;
-        - ``scripting`` : rappel du préflight serveur
-          (``disabled_by_server`` / ``read_only`` / ``recording_disabled``) ;
-        - ``hints`` : les corrections à apporter (vide si rien à signaler).
+        Arguments :
+        - ``history_dirs`` : le dossier où chercher les historiques, ou une liste de dossiers, s'ils
+          ont été déplacés. Sans lui, les emplacements habituels du poste. Un dossier donné qui
+          n'existe pas est refusé.
 
-        ``history_dirs`` (répertoire ou liste) remplace les emplacements
-        scannés, utile si l'historique a été déplacé via les options SAP GUI.
-        Dict JSON-safe (utilisable à travers rf-mcp). Forme assertion :
-        `Client Security Should Be Hardened`. Guide complet :
-        docs/hardening-test-environment.md.
+        Rend un dictionnaire :
+        - ``gui_version`` : la version de SAP GUI ;
+        - ``input_history_cve`` : ``patched``, ``vulnerable``, ou ``unknown`` quand la version n'a
+          pas pu être lue ou précède 8.00 ;
+        - ``input_history_present``, ``input_history_files`` : s'il y a des historiques, et leurs
+          fichiers ;
+        - ``scripting`` : l'état du scripting, comme dans `Get Scripting Status` ;
+        - ``hints`` : les corrections à faire, une liste vide s'il n'y en a pas.
+
+        S'attacher d'abord à SAP Logon avec `Open Sap Logon` ou `Connect To Session` : sans cela, la
+        version reste inconnue.
 
         Exemple :
         | ${posture}=    `Get Client Security Status`
@@ -330,8 +355,14 @@ class DiagnosticsKeywords:
         cve = input_history_cve_status(
             _read(sapapp, "MajorVersion"), _read(sapapp, "MinorVersion"),
             _read(sapapp, "Patchlevel"))
-        if isinstance(history_dirs, str):
+        if isinstance(history_dirs, (str, os.PathLike)):
             history_dirs = [history_dirs]
+        missing = [str(folder) for folder in history_dirs or () if not os.path.isdir(folder)]
+        if missing:
+            raise ValueError(
+                "Dossier d'historique introuvable : %s. Rien n'y a été cherché : corriger "
+                "history_dirs, ou l'omettre pour les emplacements habituels du poste."
+                % " ; ".join(missing))
         files = find_history_databases(history_dirs)
         hints = []
         if cve == INPUT_HISTORY_VULNERABLE:
@@ -365,21 +396,27 @@ class DiagnosticsKeywords:
     def client_security_should_be_hardened(self, allow_input_history: bool = False,
                                            allow_unknown_patch_level: bool = True,
                                            history_dirs=None):
-        """Échoue si le POSTE de test n'est pas durci, avec la correction
-        exacte à apporter (cf. `Get Client Security Status`).
+        """Vérifie que SAP GUI est à jour sur le poste de test, et qu'il ne garde pas l'historique des
+        saisies.
 
-        - client vulnérable sur l'historique de saisie (CVE-2025-0055) :
-          échec, toujours ;
-        - bases d'historique de saisie présentes sur le poste : échec, sauf
-          ``allow_input_history=True`` (assumé : poste hors production, données
-          de test synthétiques) ;
-        - niveau de patch indéterminé : toléré par défaut ;
-          ``allow_unknown_patch_level=False`` pour l'exiger (poste durci où la
-          version DOIT être identifiable).
+        SAP GUI enregistre ce qu'on tape dans ses champs, et les versions d'avant 8.00 PL9 protègent
+        mal ces fichiers (vulnérabilité CVE-2025-0055). Ce contrôle regarde le poste ; `Scripting
+        Should Be Fully Enabled` regarde le serveur. Pour lire l'état sans faire échouer la suite,
+        prendre `Get Client Security Status`.
 
-        À appeler en Suite Setup, après `Scripting Should Be Fully Enabled`
-        (versant serveur) : les deux préflights ensemble couvrent la checklist
-        de docs/hardening-test-environment.md.
+        Arguments :
+        - ``allow_input_history`` : ``True`` accepte des historiques présents, quand les données
+          saisies sont fictives. Refusés par défaut.
+        - ``allow_unknown_patch_level`` : ``False`` refuse une version lue mais qu'on ne sait pas
+          classer, comme celles d'avant 8.00. Acceptée par défaut.
+        - ``history_dirs`` : le dossier où chercher les historiques, ou une liste de dossiers. Sans
+          lui, les emplacements habituels du poste. Un dossier donné qui n'existe pas est refusé.
+
+        S'attacher d'abord à SAP Logon, avec `Open Sap Logon` ou `Connect To Session` : sans cela,
+        la version ne se lit pas, et le keyword échoue.
+
+        Échoue en disant quoi faire : installer un SAP GUI plus récent, ou couper l'historique dans
+        ses options (_Local Data_, puis _History_) et effacer les fichiers nommés.
 
         Exemple :
         | `Client Security Should Be Hardened`    allow_input_history=True
@@ -388,7 +425,11 @@ class DiagnosticsKeywords:
         allow_unknown = _truthy(allow_unknown_patch_level)
         posture = self.get_client_security_status(history_dirs)
         problems = []
-        if posture["input_history_cve"] == INPUT_HISTORY_VULNERABLE:
+        if posture["gui_version"] is None:
+            problems.append(
+                "la version de SAP GUI n'a pas été lue, rien ne prouve donc qu'elle est à jour : "
+                "s'attacher à SAP Logon d'abord (Open Sap Logon ou Connect To Session)")
+        elif posture["input_history_cve"] == INPUT_HISTORY_VULNERABLE:
             problems.append(
                 "client SAP GUI %s vulnérable sur l'historique de saisie "
                 "(CVE-2025-0055) : monter en 8.00 PL9+ ou en 8.10+"

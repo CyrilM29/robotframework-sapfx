@@ -34,30 +34,36 @@ class RfcGatewayKeywords(RfcUserKeywords):
                                message_id: Optional[str] = None, user: Optional[str] = None,
                                since: Optional[str] = None,
                                transaction_id: Optional[str] = None) -> list[dict[str, Any]]:
-        """Lit le journal d'erreurs de la Gateway (``/IWFND/SU_ERRLOG``, celui
-        de ``/IWFND/ERROR_LOG``) par RFC et rend ses entrées, triées par
-        dernière activité : ``identity`` (``/IWFND/MED/170``), ``count``,
-        ``first_seen``, ``last_seen`` (ISO, heure SYSTÈME), ``expiry``,
-        ``request_uri``, ``service_name``, ``service_version``,
-        ``logged_http_status``, ``transaction_id``, ``user``, ``client`` (le
-        mandant qui a SERVI la requête HTTP), ``location``, ``opid``.
+        """Lit le journal des erreurs que SAP Gateway a rencontrées en servant des services OData.
 
-        Filtres facultatifs : ``uri_contains`` (fragment de l'URI, sans casse),
-        ``message_id`` (identité ``CLASSE/NUMÉRO``), ``user``, ``since`` (ISO,
-        heure SYSTÈME, comparé à la dernière activité ; filtré côté serveur :
-        à poser dès qu'on connaît le début du run, le journal gardant 14 jours
-        d'entrées de tous les acteurs), ``transaction_id`` (celui que rend
-        `Get Odata Error` sur la réponse du client : le lien le plus fort entre
-        ce que le client a reçu et ce que la Gateway a journalisé).
+        SAP Gateway est le composant de SAP qui répond aux applications web en OData. Son journal,
+        visible à l'écran par la transaction ``/IWFND/ERROR_LOG``, donne la cause d'un appel refusé
+        quand l'application n'affiche qu'une erreur vague. Pour suivre une seule requête, prendre
+        `Get Gateway Error Log Entry`.
 
-        Ce que le journal fait d'une erreur, mesuré sur la 754 : le même appel
-        rejoué ne crée PAS d'entrée, il fait monter ``count`` de l'entrée
-        existante et lui donne un nouvel ``opid``. Un nombre d'entrées avant et
-        après ne prouve donc rien, et ``opid`` n'est pas une ancre : retrouver
-        une requête par son URI (`Get Gateway Error Log Entry`). Un service
-        inexistant est journalisé ``/IWFND/MED/170`` avec ``service_name``
-        vide et ``logged_http_status`` à ``000``, alors que le client a reçu
-        403 : le statut journalisé n'est pas celui du fil.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`). C'est le
+          premier argument : nommer tous les autres.
+        - ``uri_contains`` : un morceau de l'adresse appelée, sans tenir compte des majuscules.
+        - ``message_id`` : l'identifiant du message, ``/IWFND/MED/170`` par exemple.
+        - ``user`` : l'utilisateur dont la requête a échoué.
+        - ``since`` : ne rien lire avant ce moment, à l'heure du serveur, au format ``AAAA-MM-JJ
+          hh:mm:ss`` ou ``AAAAMMJJhhmmss``. `Get Abap System Time` rend cette heure sous la clé
+          ``at``.
+        - ``transaction_id`` : l'identifiant de l'appel, celui que rend `Get Odata Error`.
+
+        Rend une liste d'entrées, la plus récente à la fin. Les clés les plus utiles :
+        - ``identity`` : l'identifiant du message ;
+        - ``count`` : le nombre de fois où l'erreur s'est produite ;
+        - ``first_seen`` et ``last_seen`` : la première et la dernière fois ;
+        - ``request_uri``, ``service_name`` et ``user`` : la requête, le service et l'utilisateur ;
+        - ``logged_http_status`` : le statut noté par SAP, parfois différent de celui que
+          l'application a reçu ;
+        - ``transaction_id`` : l'identifiant de l'appel.
+
+        SAP regroupe la même erreur répétée : elle augmente ``count``, et n'ouvre une nouvelle
+        entrée qu'après un certain temps. La longueur de la liste ne compte donc pas les erreurs.
+        Aucune erreur trouvée rend une liste vide, sans échec.
 
         Exemple :
         | ${entries}=    `Read Gateway Error Log`    alias=gw11    message_id=/IWFND/MED/170
@@ -76,16 +82,28 @@ class RfcGatewayKeywords(RfcUserKeywords):
 
     def get_gateway_error_log_entry(self, uri_contains: str, alias: str = "default",
                                     since: Optional[str] = None) -> dict[str, Any]:
-        """L'entrée du journal d'erreurs Gateway d'UNE requête, retrouvée par
-        un fragment de son URI : ``{"found": bool, ...}`` avec les champs de
-        `Read Gateway Error Log` quand elle existe. Plusieurs entrées pour le
-        fragment font échouer en les nommant : le fragment doit désigner une
-        requête (un nom de service unique par run, par exemple).
+        """Retrouve l'erreur que SAP Gateway a notée pour une requête précise.
 
-        À lire AVANT et APRÈS l'appel qu'on observe : ``found`` faux puis
-        ``count`` 1 = une entrée neuve ; ``count`` qui monte = le journal a
-        regroupé la requête avec une précédente identique. ``since`` (ISO,
-        heure système) borne la lecture côté serveur.
+        À lire avant puis après l'appel OData que le test provoque. L'entrée n'existait pas et
+        ``count`` vaut 1 : l'erreur est nouvelle. ``count`` a augmenté : la même adresse a échoué
+        une fois de plus. Pour lire tout le journal, prendre `Read Gateway Error Log`
+        ; pour laisser à SAP le temps d'écrire, `Wait For Gateway Error Log Entry`.
+
+        Arguments :
+        - ``uri_contains`` : un morceau de l'adresse appelée, assez précis pour ne désigner qu'une
+          requête. Les majuscules ne comptent pas.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``since`` : ne rien lire avant ce moment, à l'heure du serveur, au format ``AAAA-MM-JJ
+          hh:mm:ss``.
+
+        Rend un dictionnaire. ``found`` dit si l'erreur existe ; si oui, il porte aussi les clés de
+        `Read Gateway Error Log`, dont ``identity``, ``count`` et ``last_seen``. SAP étale parfois
+        une même adresse sur plusieurs entrées : le keyword rend la plus récente, et ``count``
+        additionne toutes les fois.
+
+        Une entrée absente ne fait pas échouer le keyword. Un morceau d'adresse qui désigne deux
+        requêtes différentes, ou la même faite par deux utilisateurs, le fait échouer en les
+        nommant : allonger ce morceau, ou donner ``since``.
 
         Exemple :
         | ${entry}=    `Get Gateway Error Log Entry`    ZZ_SAPFX11_20261007165335    alias=gw11
@@ -101,16 +119,30 @@ class RfcGatewayKeywords(RfcUserKeywords):
     def wait_for_gateway_error_log_entry(self, uri_contains: str, minimum_count: int = 1,
                                          timeout: str = "30s", poll: str = "1s",
                                          alias: str = "default", since: Optional[str] = None) -> dict[str, Any]:
-        """Attend que l'entrée d'une requête apparaisse au journal d'erreurs
-        Gateway avec un compteur d'au moins ``minimum_count``, et la rend.
-        Délai dépassé = échec qui dit ce qui a été lu en dernier (absente, ou
-        présente avec un compteur trop bas : la requête est peut-être
-        regroupée sous une autre URI). ``since`` borne chaque lecture côté
-        serveur.
+        """Attend que SAP Gateway ait noté l'erreur d'une requête, et la rend.
+
+        À poser après un appel OData dont on attend l'échec, car SAP n'écrit pas toujours son
+        journal dans l'instant. Le journal est relu jusqu'à ce que l'entrée apparaisse.
+
+        Arguments :
+        - ``uri_contains`` : un morceau de l'adresse appelée, assez précis pour ne désigner qu'une
+          requête.
+        - ``minimum_count`` : le nombre de fois où l'erreur doit s'être produite, 1 par défaut.
+          Quand l'entrée existait déjà, donner l'ancien ``count`` plus un.
+        - ``timeout`` : combien de temps attendre au plus, 30 secondes par défaut.
+        - ``poll`` : le temps entre deux lectures.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``since`` : ne rien lire avant ce moment, à l'heure du serveur, au format ``AAAA-MM-JJ
+          hh:mm:ss``.
+
+        Rend l'entrée, comme `Get Gateway Error Log Entry`.
+
+        Échoue à la fin du délai, en disant si l'entrée est absente ou si son compteur est trop bas.
+        Échoue aussitôt si le morceau d'adresse désigne plusieurs requêtes.
 
         Exemple :
         | ${entry}=    `Wait For Gateway Error Log Entry`    ZZ_SAPFX11_20261007165335    alias=gw11    timeout=30s
-        | Should Be Equal As Integers    ${entry}[count]    1
+        | Should Be True    ${entry}[count] >= 1
         """
         wanted = int(minimum_count)
         deadline = time.monotonic() + timestr_to_secs(timeout)
@@ -129,19 +161,30 @@ class RfcGatewayKeywords(RfcUserKeywords):
 
     def get_gateway_service_registration(self, service_name: str, version: int = 1,
                                          namespace: str = "", alias: str = "default") -> dict[str, Any]:
-        """L'enregistrement d'un service OData dans la Gateway (le registre
-        ``/IWFND/I_MED_SRH`` que liste ``/IWFND/MAINT_SERVICE``) :
-        ``{"service_name", "namespace", "version", "found", "active_version",
-        "registrations"}``, chaque enregistrement portant son ``identifier``
-        local (``ZSEPMRA_PROD_MAN_0001`` pour ``SEPMRA_PROD_MAN`` sur a4h : le
-        préfixe est celui de l'enregistrement, pas le nom du service).
+        """Dit si un service OData v2 est enregistré dans SAP Gateway, dans la version demandée.
 
-        C'est l'état DÉCLARÉ côté Gateway : ``active_version`` dit qu'une
-        version active de l'enregistrement existe (champ clé de version, ``A``
-        sur les 47 services d'a4h), JAMAIS que le service est servi. Ce que le
-        service sert se mesure par le canal API (`Get Odata Metadata`) et par
-        l'activation de son nœud ICF (`Get Icf Node Activation`). Un service
-        absent rend ``found`` faux, jamais une erreur.
+        Un service OData v2 doit être enregistré dans SAP Gateway avant de répondre (transaction
+        ``/IWFND/MAINT_SERVICE``). Les services v4 ont un autre registre, que ce keyword ne lit pas.
+        À lire quand un appel OData échoue, pour savoir si le service manque ou si le défaut est
+        ailleurs. Lecture seule.
+
+        Arguments :
+        - ``service_name`` : le nom technique du service, ``SEPMRA_PROD_MAN`` par exemple.
+        - ``version`` : la version du service, 1 par défaut.
+        - ``namespace`` : l'espace de noms du service, ``/IWBEP/`` par exemple. Vide pour la plupart
+          des services.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``found`` : vrai si cette version du service est enregistrée ;
+        - ``active_version`` : vrai si l'enregistrement est actif ;
+        - ``registrations`` : les enregistrements trouvés, avec leur identifiant et leur version ;
+        - ``service_name``, ``namespace`` et ``version`` : ce qui a été cherché.
+
+        Un service absent ne fait pas échouer le keyword ; pour cela, prendre `Gateway Service
+        Should Be Registered`. Un service enregistré peut ne pas répondre, si son adresse est
+        désactivée par exemple : `Get Odata Metadata` prouve qu'il répond, `Get Icf Node Activation`
+        que son adresse est active.
 
         Exemple :
         | ${reg}=    `Get Gateway Service Registration`    SEPMRA_PROD_MAN    alias=gw11
@@ -156,10 +199,24 @@ class RfcGatewayKeywords(RfcUserKeywords):
 
     def gateway_service_should_be_registered(self, service_name: str, version: int = 1,
                                              namespace: str = "", alias: str = "default") -> dict[str, Any]:
-        """Échoue sauf si le service est enregistré dans la Gateway à cette
-        version, avec une version active de l'enregistrement ; rend
-        l'enregistrement. L'échec dit lequel des deux manque. Ne prouve PAS
-        que le service répond : le canal API le prouve.
+        """Vérifie qu'un service OData v2 est enregistré et actif dans SAP Gateway.
+
+        À poser en tête d'une suite qui dépend d'un service : l'échec dit que le système n'est pas
+        prêt, avant que les tests n'accusent l'application. L'enregistrement est celui de la
+        transaction ``/IWFND/MAINT_SERVICE``.
+
+        Arguments :
+        - ``service_name`` : le nom technique du service, ``SEPMRA_PROD_MAN`` par exemple.
+        - ``version`` : la version du service, 1 par défaut.
+        - ``namespace`` : l'espace de noms du service, ``/IWBEP/`` par exemple. Vide pour la plupart
+          des services.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend l'enregistrement, comme `Get Gateway Service Registration`.
+
+        Échoue en disant ce qui manque : le service n'est pas enregistré dans cette version, ou il
+        l'est sans version active. Un service enregistré peut encore ne pas répondre : `Get Odata
+        Metadata` le vérifie.
 
         Exemple :
         | `Gateway Service Should Be Registered`    SEPMRA_PROD_MAN    alias=gw11
@@ -179,25 +236,29 @@ class RfcGatewayKeywords(RfcUserKeywords):
 
     def get_icf_node_activation(self, path: str, host: str = "DEFAULT_HOST",
                                 alias: str = "default") -> dict[str, Any]:
-        """L'activation d'un nœud ICF désigné par son chemin (``/sap/opu/odata``)
-        : ``{"path", "host", "found", "active", "inactive_ancestors",
-        "node_guid", "missing"}``. Le chemin est remonté nœud par nœud dans
-        ``ICFSERVICE`` (nom ET parent, un même nom étant porté par plusieurs
-        nœuds), puis l'activation de CHAQUE nœud lue dans ``ICFSERVLOC``.
-        ``active`` est celle de la FEUILLE ; ``inactive_ancestors`` nomme les
-        nœuds du chemin qui sont inactifs (un ancêtre inactif coupe tout ce
-        qui est dessous). Un chemin introuvable rend ``found`` faux et
-        ``missing`` nomme le premier segment absent ; plusieurs lignes
-        d'activation pour un même nœud font échouer en les nommant, jamais la
-        première prise en silence. Un segment de plus de 15 caractères est
-        cherché par son nom long (``ICFALTNME``), ICF lui donnant un nom
-        technique généré, que l'activation lit ensuite.
+        """Dit si une adresse web de SAP est active, et sinon ce qui la bloque.
 
-        C'est le nœud qui porte le voyant ICF de ``/IWFND/MAINT_SERVICE`` : un
-        service OData de la Gateway est servi sous le nœud ``ODATA``
-        (``/sap/opu/odata``), pas sous un nœud à son nom. Que le service
-        réponde se prouve par le canal API. ``host`` nomme l'hôte virtuel
-        (jamais deviné d'après le chemin).
+        SAP range ses adresses web dans un arbre, l'ICF, que l'on voit dans la transaction SICF.
+        Chaque partie de l'adresse y est un nœud, actif ou non, et un nœud inactif coupe tout ce qui
+        est dessous. À lire quand une page ou un service répond par une erreur 403 ou 404. Lecture
+        seule.
+
+        Arguments :
+        - ``path`` : le chemin de l'adresse, ``/sap/opu/odata`` par exemple.
+        - ``host`` : l'hôte virtuel où chercher ; ``DEFAULT_HOST``, celui par défaut, convient
+          presque toujours.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``found`` : vrai si le chemin existe ; sinon ``missing`` donne la première partie
+          introuvable ;
+        - ``active`` : vrai si le dernier nœud du chemin est actif ;
+        - ``inactive_ancestors`` : les nœuds inactifs placés au-dessus de lui ;
+        - ``path``, ``host`` et ``node_guid`` : le chemin, l'hôte et l'identifiant du nœud.
+
+        L'adresse est servie quand ``active`` est vrai et que ``inactive_ancestors`` est vide :
+        vérifier les deux. Les services OData v2 partagent tous le nœud ``/sap/opu/odata`` ; pour
+        l'un d'eux en particulier, prendre `Get Gateway Service Registration`.
 
         Exemple :
         | ${node}=    `Get Icf Node Activation`    /sap/opu/odata    alias=gw11

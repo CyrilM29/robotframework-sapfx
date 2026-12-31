@@ -34,26 +34,34 @@ class ServiceNatureKeywords(TlsPostureKeywords):
 
     def get_odata_service_nature(self, service_path: ODataServicePathInput, alias: str = "default",
                                  binding: Any = None) -> dict[str, Any]:
-        """Lit le ``$metadata`` du service (en XML) et rend sa nature, prouvée
-        par des marqueurs lus et jamais par son nom : ``{nature, odata_version,
-        schema_namespace, repository, draft_flavour, evidence,
-        ambiguous_markers, missing_proof, conflicts, candidates,
-        service_path}``.
+        """Dit avec quelle technique SAP un service OData a été construit, d'après sa description.
 
-        ``nature`` vaut ``rap_draft`` (binding RAP avec brouillon), ``rap``
-        (binding RAP sans brouillon), ``abap_bopf_draft`` (service Gateway à
-        brouillon BOPF, SEGW), ``abap_gateway`` (service Gateway ABAP sans RAP
-        ni brouillon), ``cap`` ou ``unknown``. En OData v4, l'espace de noms
-        du schéma porte le dépôt (``srvd`` = binding RAP, ``default`` =
-        service codé) ; la saveur du brouillon se lit dans ``DraftRoot``. En
-        OData v2, passer ``binding=`` (le dict de `Get Service Binding`) : sans
-        lui, le service reste ``unknown`` avec ses ``candidates`` (seul un
-        brouillon BOPF, de signature propre, s'en passe).
-        ``IsActiveEntity`` ou ``DraftRoot`` seuls ne prouvent rien, ils sont
-        rendus dans ``ambiguous_markers``.
+        Utile avant de choisir ses tests : un service à brouillons ne s'écrit pas comme un service
+        sans, et le nom d'un service ne le dit pas. Le keyword lit le ``$metadata`` du service et
+        cherche les marques que chaque technique y laisse.
 
-        Un ``$metadata`` illisible (statut d'erreur, document qui n'en est pas
-        un) fait échouer en nommant le statut et le code d'erreur OData.
+        Arguments :
+        - ``service_path`` : le chemin du service, ``/sap/opu/odata/sap/SEPMRA_PROD_MAN`` par
+          exemple.
+        - ``alias`` : la session HTTP à utiliser (voir `Donner un nom à une connexion`).
+        - ``binding`` : ce que rend `Get Service Binding`. Presque toujours nécessaire en version 2,
+          où la description seule ne prouve pas qu'un service est en RAP.
+
+        Rend un dictionnaire. ``nature`` y vaut :
+        - ``rap_draft`` ou ``rap`` : RAP, le modèle de développement ABAP actuel de SAP, avec ou
+          sans brouillons ;
+        - ``abap_bopf_draft`` : un service SAP Gateway plus ancien, avec brouillons ;
+        - ``abap_gateway`` : un service SAP Gateway sans brouillons ;
+        - ``cap`` : CAP, le cadre de SAP pour les applications cloud ;
+        - ``unknown`` : rien ne le prouve.
+
+        Les autres clés expliquent la réponse : ``evidence`` (les preuves), ``missing_proof`` (ce
+        qui manque), ``conflicts``, ``candidates`` (les natures encore possibles),
+        ``ambiguous_markers``, ``odata_version``, ``schema_namespace``, ``repository``,
+        ``draft_flavour`` et ``service_path``.
+
+        Échoue quand la description ne se lit pas, avec le statut HTTP. Un ``unknown`` ne fait pas
+        échouer : regarder ``missing_proof``.
 
         Exemple :
         | ${nature}=    `Get Odata Service Nature`
@@ -94,9 +102,25 @@ class ServiceNatureKeywords(TlsPostureKeywords):
                                                          "abap_gateway", "cap", "unknown"],
                                        alias: str = "default",
                                        binding: Any = None) -> dict[str, Any]:
-        """Échoue si la nature lue par `Get Odata Service Nature` n'est pas
-        ``expected``, en nommant les marqueurs, ce qui manque et ce qui se
-        contredit. Rend le verdict lu.
+        """Vérifie qu'un service OData a été construit avec la technique attendue.
+
+        Même lecture que `Get Odata Service Nature`, qui explique les natures et rend le résultat
+        sans juger.
+
+        Arguments :
+        - ``service_path`` : le chemin du service, ``/sap/opu/odata/sap/SEPMRA_PROD_MAN`` par
+          exemple.
+        - ``expected`` : la nature attendue : ``rap_draft``, ``rap``, ``abap_bopf_draft``,
+          ``abap_gateway``, ``cap`` ou ``unknown``.
+        - ``alias`` : la session HTTP à utiliser (voir `Donner un nom à une connexion`).
+        - ``binding`` : ce que rend `Get Service Binding`, presque toujours nécessaire pour un
+          service en version 2.
+
+        Rend le même dictionnaire que `Get Odata Service Nature`.
+
+        Échoue quand la nature est différente, en donnant celle qui a été lue, les preuves trouvées
+        et celles qui manquent. Un service en version 2 lu comme ``unknown`` demande le plus souvent
+        ``binding``.
 
         Exemple :
         | `Odata Service Nature Should Be`    /sap/opu/odata/sap/SEPMRA_PROD_MAN
@@ -120,13 +144,29 @@ class ServiceNatureKeywords(TlsPostureKeywords):
 
     def get_service_binding(self, binding: str, alias: str = "default"
                             ) -> dict[str, Any]:
-        """Lit au registre des bindings de service, par RFC et en lecture
-        seule (``SRVB_BIND_TYPE`` et ``SRVB_SERVICES``, version active), le
-        binding ``binding`` : un nom (``/DMO/UI_TRAVEL_D_D_O2``) ou une adresse
-        OData dont il se déduit (forme mesurée sur ``/DMO/``). Rend ``{found,
-        binding, bind_type, odata_version, category, services}``, ``category``
-        valant ``ui`` ou ``web_api`` ; un binding absent du registre rend
-        ``found`` faux, sans échouer.
+        """Cherche un service binding dans le système : l'objet ABAP qui publie un service RAP en
+        OData.
+
+        Il complète `Get Odata Service Nature` pour un service en version 2. La lecture passe par
+        RFC, à la différence de celle du service lui-même, et ne change rien.
+
+        Arguments :
+        - ``binding`` : le nom du binding, ``/DMO/UI_TRAVEL_D_D_O2`` par exemple, ou l'adresse OData
+          du service, dont le nom est alors déduit.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``found`` : ``True`` quand le binding existe et qu'il est actif ;
+        - ``binding`` : le nom cherché ;
+        - ``odata_version`` : ``V2`` ou ``V4`` ;
+        - ``category`` : ``ui`` (pour une application) ou ``web_api`` ;
+        - ``bind_type`` : son type, tel que SAP l'écrit ;
+        - ``services`` : une liste de dictionnaires ``service_name``, ``service_version`` et
+          ``service_definition``.
+
+        Un binding absent ne fait pas échouer : ``found`` vaut ``False`` et les autres valeurs sont
+        vides. Échoue quand l'adresse donnée n'est pas celle d'un service SAP, ou quand la connexion
+        RFC refuse la lecture.
 
         Exemple :
         | ${binding}=    `Get Service Binding`    /DMO/UI_TRAVEL_D_D_O2    alias=rap15rfc
@@ -150,11 +190,19 @@ class ServiceNatureKeywords(TlsPostureKeywords):
         return nature_logic.describe_binding(rows, services, name)
 
     def get_service_binding_name(self, service_path: str) -> str:
-        """Nom du binding de service déduit d'une adresse OData SAP, sans
-        aucun appel : v4 ``/sap/opu/odata4/<ns>/<binding>/srvd/...``, v2
-        ``/sap/opu/odata/<ns>/<binding>`` (``sap`` = sans préfixe). Forme
-        mesurée sur les bindings ``/DMO/`` seulement ; une autre forme
-        d'adresse fait échouer.
+        """Déduit le nom d'un service binding de l'adresse OData de son service.
+
+        Un service binding est l'objet ABAP qui publie un service RAP. L'adresse
+        ``/sap/opu/odata4/dmo/ui_supplement_04/srvd/dmo/ui_supplement/0001`` donne
+        ``/DMO/UI_SUPPLEMENT_04``. Le keyword n'interroge pas SAP : pour savoir si le binding
+        existe, prendre `Get Service Binding`, qui accepte directement l'adresse.
+
+        Arguments :
+        - ``service_path`` : l'adresse du service, sous ``/sap/opu/odata/`` ou ``/sap/opu/odata4/``.
+
+        Rend le nom, en majuscules. Cette correspondance a été vérifiée sur les services de
+        démonstration ``/DMO/`` ; ailleurs, la confirmer dans le système. Une adresse d'une autre
+        forme fait échouer.
 
         Exemple :
         | ${name}=    `Get Service Binding Name`

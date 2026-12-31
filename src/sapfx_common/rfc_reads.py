@@ -19,13 +19,17 @@ Deux contraintes du canal, mesurées live (A4H, 2026-08-29) et encodées ici :
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from sapfx_common.rfc_tables import abap_quote
+from sapfx_common.rfc_tables import abap_quote, in_list_clauses
 
 #: Clé d'une ligne CDPOS à l'intérieur d'un couple (classe, objet) : c'est
 #: sur elle que les deux projections se recollent.
 CHANGE_ITEM_KEY = ("CHANGENR", "TABNAME", "TABKEY", "FNAME", "CHNGIND")
+
+#: Le nombre de documents dont une seule lecture de CDPOS demande les postes :
+#: au-delà, la condition d'une lecture deviendrait trop longue pour le serveur.
+CHANGE_ITEM_LOT = 200
 
 #: Barème des statuts d'IDoc standard, par catégorie. Volontairement
 #: restreint aux statuts documentés stables ; tout le reste est ``unmapped``
@@ -45,6 +49,14 @@ LOG_COUNTER_FIELDS = {
     "MSG_CNT_AL": "total", "MSG_CNT_A": "abort", "MSG_CNT_E": "error",
     "MSG_CNT_W": "warning", "MSG_CNT_I": "info", "MSG_CNT_S": "success",
 }
+
+
+def sap_name(value: Any) -> Optional[str]:
+    """Un nom technique (utilisateur, objet, table, transaction, classe) tel que
+    SAP le range : en majuscules. Le système compare au caractère près, donc un
+    nom en minuscules ne trouverait rien sans le dire. ``None`` reste ``None``
+    (critère non fourni)."""
+    return None if value is None else str(value).strip().upper()
 
 
 def normalize_date(value: Any, argument: str) -> str:
@@ -77,6 +89,18 @@ def append_clause(clauses: list[str], clause: str) -> list[str]:
     la préfixant ``AND`` si elle n'ouvre pas l'expression."""
     clauses.append(clause if not clauses else "AND " + clause)
     return clauses
+
+
+def change_item_options(object_class: str, object_id: Any,
+                        numbers: Optional[Sequence[str]]) -> list[list[str]]:
+    """Les clauses des postes ``CDPOS`` à lire, une liste par lecture : ceux de
+    l'objet ou de la classe entière sans ``numbers``, sinon ceux de ces seuls
+    documents, par lots de :data:`CHANGE_ITEM_LOT`."""
+    base = build_options([("OBJECTCLAS", object_class), ("OBJECTID", object_id)])
+    if numbers is None:
+        return [base]
+    return [[*base, "AND (", *in_list_clauses("CHANGENR", numbers[start:start + CHANGE_ITEM_LOT]), ")"]
+            for start in range(0, len(numbers), CHANGE_ITEM_LOT)]
 
 
 def merge_change_items(new_rows: Iterable[Mapping[str, str]],
@@ -145,7 +169,8 @@ def select_change_documents(documents: Iterable[Mapping[str, Any]],
     (``I``/``U``/``E``/``D``). Avec des critères de poste, un document n'est
     retenu que si un poste répond, ou, sous ``all_fields``, si TOUS les champs
     de ``fields`` sont couverts par ses postes retenus (un retrait de ligne
-    journalise ``VALID_FROM`` ET ``VALID_TO``). Critère vide = ignoré.
+    journalise ``VALID_FROM`` ET ``VALID_TO``). Critère vide = ignoré ; la casse
+    ne compte pas, sauf dans ``key_suffix`` (une clé est une valeur métier).
 
     Promu d'un page object le 2026-09-28 (revue indépendante du scénario 5) :
     le même filtrage y était écrit en ``Evaluate`` à valeurs substituées dans
@@ -154,7 +179,7 @@ def select_change_documents(documents: Iterable[Mapping[str, Any]],
     floor = None if since in (None, "") else _change_number(since)
 
     def _match(value: Any, expected: Any) -> bool:
-        return expected in (None, "") or str(value).strip() == str(expected).strip()
+        return expected in (None, "") or sap_name(value) == sap_name(expected)
 
     item_criteria = any(v not in (None, "") for v in (table, key_suffix, indicator)) \
         or bool(wanted_fields)

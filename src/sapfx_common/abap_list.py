@@ -26,6 +26,7 @@ SM36, SM37 et SP01 de la release 754.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -38,7 +39,8 @@ ROW_TOLERANCE = 3
 #: Modes de sélection des lignes de données de `aligned_rows`.
 ROW_MODES = ("auto", "selectable", "all")
 
-_LIST_CELL = re.compile(r"/usr/(lbl|chk|txt|ctxt)\[(\d+),(\d+)\]$")
+#: Une cellule de liste : nature, colonne et ligne se lisent dans son identifiant.
+LIST_CELL = re.compile(r"/usr/(lbl|chk|txt|ctxt)\[(\d+),(\d+)\]$")
 
 
 def reconstruct_rows(elements: Sequence[ScreenElement],
@@ -82,7 +84,7 @@ def list_cells(elements: Sequence[ScreenElement]) -> list[ListCell]:
     colonne. Les éléments sans coordonnées de liste sont ignorés."""
     cells = []
     for element in elements:
-        match = _LIST_CELL.search(element.id or "")
+        match = LIST_CELL.search(element.id or "")
         if not match:
             continue
         cells.append(ListCell(kind=match.group(1), column=int(match.group(2)),
@@ -230,14 +232,17 @@ def _find_header_row(rows: dict[int, list[ListCell]], header: Any,
     if last_selectable is None:
         return candidates[0]
 
-    def rank(number: int) -> tuple[int, int, int]:
+    # de bas en haut, pour ne parcourir chaque ligne à case qu'une fois : une
+    # liste entière en compte des milliers
+    pending = sorted(selectable)
+    below: Counter[int] = Counter()
+    best = (-1, -1, -1)
+    for number in reversed(candidates):
+        while pending and pending[-1] > number:
+            below.update(cell.column for cell in _text_cells(rows.get(pending.pop(), [])))
         starts = {cell.column for cell in _text_cells(rows[number])}
-        aligned = sum(1 for below in selectable if below > number
-                      for cell in _text_cells(rows.get(below, []))
-                      if cell.column in starts)
-        return aligned, len(starts), number
-
-    return max(candidates, key=rank)
+        best = max(best, (sum(below[start] for start in starts), len(starts), number))
+    return best[2]
 
 
 def _titles(header_cells: Sequence[ListCell]) -> list[str]:
@@ -263,6 +268,31 @@ def _spans_header_columns(cells: Sequence[ListCell], starts: Sequence[int]) -> b
     return sum(1 for start in starts if cell.column <= start < end) >= 2
 
 
+def _same_line(line: Sequence[ListCell], other: Sequence[ListCell]) -> bool:
+    """Deux lignes de titre identiques, au numéro de page près (« List Header  1 », puis « 2 »)."""
+    return len(line) == len(other) and all(
+        a.kind == b.kind and (a.text.strip().isdigit() and b.text.strip().isdigit()
+                              or a.column == b.column and a.text == b.text)
+        for a, b in zip(line, other, strict=True))
+
+
+def _repeated_titles(by_row: Mapping[int, list[ListCell]], header_row: int) -> set[int]:
+    """Les lignes où une liste à sauts de page répète son en-tête : les titres des colonnes, et
+    ce qui les précède en haut de la première page."""
+    titles = by_row[header_row]
+    repeated: set[int] = set()
+    if all(cell.text.strip().isdigit() for cell in titles):
+        return repeated
+    for number in by_row:
+        if number > header_row and _same_line(by_row[number], titles):
+            back = 0
+            while back <= header_row and _same_line(by_row.get(number - back, []),
+                                                    by_row.get(header_row - back, [])):
+                repeated.add(number - back)
+                back += 1
+    return repeated
+
+
 def aligned_rows(elements: Sequence[ScreenElement], header: Any = "auto",
                  rows: str = "auto") -> dict[str, Any]:
     """Lignes de données d'une liste classique, chaque cellule rattachée à
@@ -279,7 +309,8 @@ def aligned_rows(elements: Sequence[ScreenElement], header: Any = "auto",
     ``rows`` : ``selectable`` (seules les lignes à case : une liste
     sélectionnable SANS donnée rend ``[]``), ``all`` (toutes les lignes sous
     l'en-tête), ``auto`` (``selectable`` si la liste porte au moins une case,
-    sinon ``all`` moins les lignes de message, rendues dans ``ignored``)."""
+    sinon ``all`` moins l'en-tête répété à chaque page et moins les lignes de
+    message, rendues dans ``ignored``)."""
     mode = str(rows or "auto").strip().lower()
     if mode not in ROW_MODES:
         raise ValueError("rows=%r inconnu ; attendu : %s." % (rows, ", ".join(ROW_MODES)))
@@ -299,8 +330,9 @@ def aligned_rows(elements: Sequence[ScreenElement], header: Any = "auto",
     effective = mode if mode != "auto" else ("selectable" if checkboxes else "all")
     data: list[dict[str, Any]] = []
     ignored: list[dict[str, Any]] = []
+    repeated = _repeated_titles(by_row, header_row) if mode == "auto" else set()
     for number in sorted(by_row):
-        if number <= header_row:
+        if number <= header_row or number in repeated:
             continue
         if effective == "selectable" and number not in checkboxes:
             continue
@@ -397,7 +429,7 @@ def attach_icons(result: Mapping[str, Any], icons: Mapping[str, str]) -> list[di
     titles = [column["title"] for column in result.get("columns", [])]
     by_row: dict[int, dict[str, str]] = {}
     for element_id, icon in icons.items():
-        match = _LIST_CELL.search(element_id or "")
+        match = LIST_CELL.search(element_id or "")
         if not match or not icon:
             continue
         column, row = int(match.group(2)), int(match.group(3))

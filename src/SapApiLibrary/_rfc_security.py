@@ -30,6 +30,7 @@ from sapfx_common import (
     robot_args,
     security_baseline,
     security_inventory,
+    user_provisioning,
 )
 from sapfx_common.robot_args import NameListInput, OptionalNameListInput
 
@@ -45,53 +46,59 @@ STANDARD_USERS = ("SAP*", "DDIC", "EARLYWATCH", "TMSADM", "SAPCPIC",
 class RfcSecurityKeywords(RfcExtractKeywords):
     """Mixin de :class:`SapApiLibrary` : la posture de sécurité par RFC."""
 
+    def _authorization_object_fields(self, authorization_object: str,
+                                     alias: str) -> Optional[list[str]]:
+        """Les champs que la cible déclare pour un objet d'autorisation (``TOBJ``),
+        ``None`` si elle ne le connaît pas. Seul un objet trouvé est gardé pour la
+        connexion : un objet absent est relu à chaque fois."""
+        if not user_provisioning.fits_authorization_object(authorization_object):
+            # plus long que TOBJ-OBJCT, il ne peut pas y être, et le chercher ferait
+            # planter RFC_READ_TABLE côté serveur
+            return None
+        known: dict[str, list[str]] = self._rfc_connection_memory(alias).setdefault(
+            "authorization_object_fields", {})
+        if authorization_object not in known:
+            columns = user_provisioning.AUTHORIZATION_FIELD_COLUMNS
+            rows = self.read_rfc_table(
+                "TOBJ", ["OBJCT", *columns], alias=alias,
+                options="OBJCT = %s" % rfc_tables.abap_quote(authorization_object))
+            if not rows:
+                return None
+            names = [str(rows[0].get(column, "")).strip() for column in columns]
+            known[authorization_object] = [name for name in names if name]
+        return known[authorization_object]
+
     def read_profile_parameters(self, parameters: NameListInput,
                                 alias: str = "default") -> list[dict[str, Any]]:
-        """Lit un *lot de paramètres de profil* et rend une fiche par
-        paramètre : ``{"name", "status", "value"}``.
+        """Lit la valeur de réglages du serveur SAP, par exemple la longueur minimale des mots de
+        passe.
 
-        ``status`` vaut ``defined`` (le paramètre a une valeur effective, et
-        ``value`` porte la chaîne rendue) ou ``unknown`` (aucune valeur
-        effective, et ``value`` vaut ``None``). C'est toute la valeur du
-        keyword : le module ABAP sous-jacent rend ``RC = 4`` avec une chaîne
-        VIDE, si bien qu'une lecture directe confond « paramètre absent » et
-        « paramètre à zéro ». Mesuré live sur les deux releases du poste le
-        2026-08-29, et c'est le genre d'erreur qui rend une campagne de
-        sécurité verte pour de mauvaises raisons.
+        Un paramètre de profil est un réglage du serveur SAP, que l'on voit dans la transaction
+        RZ11. Le keyword lit la valeur en vigueur, sans rien modifier. Pour refuser d'aller plus
+        loin quand un paramètre n'a pas de valeur, prendre `Profile Parameters Should Be Defined`.
 
-        ``unknown`` couvre deux cas que ce canal ne sépare pas : le paramètre
-        est inconnu de la release, ou il est connu du noyau et non positionné.
-        La table dictionnaire qui trancherait est vide sur les deux releases
-        mesurées, donc le keyword ne prétend pas choisir.
+        Arguments :
+        - ``parameters`` : les noms, en liste ou séparés par des virgules :
+          ``login/min_password_lng``. Respecter les majuscules et les minuscules : ``LOGIN/...``
+          n'est pas trouvé.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        ``parameters`` accepte une liste, une chaîne à virgules ou une
-        liste-littérale sérialisée (la frontière rf-mcp passe tout en chaîne).
-        L'ordre demandé est préservé, ce dont dépendent les comparaisons de
-        deux relevés, et la *casse l'est aussi*, ce qui n'est pas un détail :
-        le module est SENSIBLE À LA CASSE, ``LOGIN/MIN_PASSWORD_LNG`` rend
-        ``RC = 4`` et une chaîne vide là où ``login/min_password_lng`` rend la
-        valeur. Une normalisation en majuscules, réflexe courant côté ABAP et
-        que ``sapfx_common.rfc_tables.as_field_list`` applique délibérément aux
-        noms de champs, ferait donc remonter TOUS les paramètres comme non
-        positionnés, avec un code de retour plausible et sans le moindre
-        message. D'où le passage par ``robot_args.as_name_list``, qui préserve
-        la casse, et jamais par son voisin qui la capitalise.
+        Rend une liste, dans l'ordre demandé, d'un dictionnaire par paramètre :
+        - ``name`` : le nom ;
+        - ``status`` : ``defined`` quand le paramètre a une valeur, ``unknown`` sinon ;
+        - ``value`` : la valeur, toujours un texte (``6`` et non le nombre 6), ou ``None``.
 
-        Deux bornes du module, relevées sur la même passe et sans conséquence
-        pratique : ``PARAMETER_NAME`` est déclaré sur 120 caractères, donc un
-        nom plus long est tronqué en silence, et le bourrage d'espaces à droite
-        est neutralisé. Rien ne plante, ni sur un nom vide ni sur 500
-        caractères.
-
-        La lecture est un aller-retour RFC par paramètre : le module standard
-        n'expose pas de lecture en lot. Sur une trentaine de contrôles le coût
-        reste négligeable devant l'ouverture de session.
+        Un paramètre ``unknown`` ne vaut pas zéro : il est mal écrit, il n'existe pas dans cette
+        version de SAP, ou personne ne l'a réglé. Le keyword ne dit pas lequel des trois.
 
         Exemple :
         | ${readings}=    `Read Profile Parameters`    login/min_password_lng,login/fails_to_user_lock
         | ...    alias=a4h
         | Should Be Equal    ${readings}[0][value]    6
         """
+        # TH_GET_PARAMETER est sensible à la casse et rend RC=4 avec une chaîne vide pour un nom
+        # inconnu ; d'où `as_name_list` (casse gardée) et jamais `as_field_list`. Un nom de plus de
+        # 120 caractères est tronqué sans erreur.
         names = robot_args.as_name_list(parameters)
         if not names:
             raise ValueError(
@@ -108,16 +115,23 @@ class RfcSecurityKeywords(RfcExtractKeywords):
     def profile_parameters_should_be_defined(self, parameters: NameListInput,
                                              alias: str = "default"
                                              ) -> list[dict[str, Any]]:
-        """Vérifie que TOUS les paramètres demandés ont une valeur effective
-        sur la cible, et rend leurs fiches.
+        """Vérifie que des réglages du serveur SAP ont bien une valeur, et rend ces valeurs.
 
-        La garde à poser en tête d'une campagne de sécurité, avant tout
-        jugement de conformité : elle sépare « le système n'est pas durci » de
-        « mon contrôle vise un paramètre qui n'a pas de valeur ici ». Les deux
-        se ressemblent dans un rapport et ne se corrigent pas au même endroit.
+        À poser en tête d'un contrôle de sécurité. Sans lui, un nom mal écrit ressemble à un réglage
+        absent, et le test accuse le système au lieu de sa propre liste. Les paramètres de profil
+        sont les réglages du serveur, visibles dans la transaction RZ11.
 
-        L'échec nomme les paramètres en cause et rappelle les trois causes
-        réelles, dont aucune n'est un défaut de durcissement.
+        Arguments :
+        - ``parameters`` : les noms, en liste ou séparés par des virgules :
+          ``login/min_password_lng``. Respecter les majuscules et les minuscules.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend la même liste que `Read Profile Parameters`, prête à être comparée aux valeurs
+        attendues.
+
+        Échoue en nommant les paramètres sans valeur. Trois causes possibles : une faute de frappe,
+        une majuscule mise pour une minuscule, ou un paramètre que cette version de SAP ne connaît
+        pas.
 
         Exemple :
         | ${readings}=    `Profile Parameters Should Be Defined`    rsau/enable,gw/acl_mode    alias=a4h
@@ -141,41 +155,37 @@ class RfcSecurityKeywords(RfcExtractKeywords):
                                    users: OptionalNameListInput = None,
                                    client: Optional[str] = None
                                    ) -> list[dict[str, Any]]:
-        """Lit l'état des *comptes standards livrés par SAP* dans le mandant
-        de connexion, et rend une fiche par compte trouvé.
+        """Dit si les comptes livrés avec SAP existent et s'ils sont verrouillés.
 
-        Chaque fiche porte ``{"user", "present", "uflag", "locked", "reasons",
-        "user_type", "user_group", "last_logon"}``, le verrouillage étant
-        décodé du masque ``UFLAG`` (un compte verrouillé par l'administration
-        ET par des échecs de connexion porte les deux causes, ce qu'une table
-        de correspondance plate manquerait).
+        SAP installe des comptes que tout le monde connaît, ``SAP*`` et ``DDIC`` par exemple. Un
+        contrôle de sécurité vérifie qu'ils ne servent plus. Le keyword lit leur état, sans essayer
+        de se connecter ni rien modifier.
 
-        ``users`` surcharge la liste par défaut (``SAP*``, ``DDIC``,
-        ``EARLYWATCH``, ``TMSADM``, ``SAPCPIC``, ``SAPSUPPORT``). Les comptes
-        ABSENTS du mandant sont rendus avec ``present=False`` plutôt que
-        silencieusement omis : sur un contrôle de sécurité, « le compte n'existe
-        pas ici » est une réponse, et la confondre avec « non mesuré » ferait
-        disparaître le contrôle du rapport.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``users`` : les comptes à lire, en liste ou séparés par des virgules. Sans lui : ``SAP*``,
+          ``DDIC``, ``EARLYWATCH``, ``TMSADM``, ``SAPCPIC`` et ``SAPSUPPORT``.
+        - ``client`` : un numéro de mandant à recopier dans le résultat. Il ne change pas le mandant
+          lu, qui reste celui de la connexion.
 
-        ``client`` ne CHANGE pas le mandant lu (``RFC_READ_TABLE`` lit celui de
-        la connexion) : il est seulement reporté dans les fiches, pour qu'un
-        artefact dise de quel mandant il parle. Lire un autre mandant demande
-        une autre connexion.
+        Rend une liste d'un dictionnaire par compte demandé :
+        - ``user`` et ``present`` : le nom en majuscules, et faux si le compte n'existe pas dans ce
+          mandant ;
+        - ``locked`` et ``reasons`` : vrai s'il est verrouillé, et par quoi ;
+        - ``user_type``, ``user_group`` et ``last_logon`` : son type, son groupe et sa dernière
+          connexion ;
+        - ``uflag`` et ``client`` : le code de verrouillage de SAP et le mandant recopié.
 
-        La clause de sélection est DÉCOUPÉE par
-        ``rfc_tables.in_list_clauses`` : le module ABAP borne chaque ligne de
-        ``OPTIONS`` à 72 caractères, or la liste par défaut en occupe déjà 69 et
-        un septième compte la ferait dépasser. Comme c'est le keyword qui
-        compose la clause et non l'appelant, ce dernier ne pourrait pas la
-        découper lui-même, et une liste surchargée d'un nom de trop échouerait
-        sur une clause qu'il n'a jamais écrite.
+        Un compte non verrouillé peut aussi être échu : `Read Account Usability` donne la réponse
+        complète.
 
         Exemple :
         | ${accounts}=    `Read Standard Users Status`    alias=a4h    users=SAP*,DDIC
         | Should Be True    ${accounts}[0][present]
         """
-        wanted = [str(u).strip() for u in
-                  (robot_args.as_name_list(users) if users else STANDARD_USERS)]
+        # la clause est découpée par `in_list_clauses` parce que RFC_READ_TABLE borne chaque ligne
+        # d'OPTIONS à 72 caractères ; la liste par défaut en occupe 69.
+        wanted = user_provisioning.normalize_names(users or STANDARD_USERS, "users")
         rows = self.read_rfc_table(
             "USR02", ["BNAME", "UFLAG", "CLASS", "USTYP", "TRDAT"],
             alias=alias,
@@ -205,59 +215,63 @@ class RfcSecurityKeywords(RfcExtractKeywords):
         return fiches
 
     def get_audit_configuration(self, alias: str = "default") -> dict[str, Any]:
-        """Lit la configuration du *journal d'audit de sécurité* et rend son
-        verdict : ``{"enabled", "slots_declared", "slots_active", "filtering",
-        "verdict", "version", "file_status"}``.
+        """Dit si le journal d'audit de sécurité de SAP est allumé et s'il a des filtres actifs.
 
-        Le keyword existe parce que le paramètre ne suffit pas. ``rsau/enable``
-        vaut 1 sur les deux releases du banc, et une campagne qui s'arrête là
-        conclut « audit actif » ; le relevé complet dit que 10 slots de
-        filtrage sont DÉCLARÉS et qu'aucun n'est actif. Le journal est donc
-        armé au niveau du noyau sans rien filtrer, ce qui est le faux positif
-        de conformité le plus coûteux du domaine : le contrôle passe, et
-        l'enregistrement qu'on croit avoir n'existe pas.
+        Ce journal garde la trace des connexions et des gestes sensibles (transaction RSAU_CONFIG).
+        Il a besoin de deux choses : être allumé, et avoir au moins un filtre actif qui dit quoi
+        enregistrer. Allumé sans filtre, il n'enregistre presque rien, alors que le paramètre
+        ``rsau/enable`` laisse croire l'inverse. Lecture seule.
 
-        Le verdict vaut ``disabled``, ``armed_without_filter`` ou
-        ``filtering``. Des slots illisibles ne comptent jamais comme actifs :
-        sur un contrôle d'audit, le repli sûr est de ne pas inventer une
-        couverture.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        NB de lecture, relevé sur les deux cibles : le module ancien rend une
-        date corrompue (année ``0126``) là où l'API moderne rend la bonne.
-        Le keyword lit l'ancien, qui est le seul à porter le détail des slots,
-        mais n'expose PAS sa date, précisément pour qu'aucune assertion ne
-        s'appuie dessus.
+        Rend un dictionnaire :
+        - ``verdict`` : ``filtering`` (allumé avec un filtre actif), ``armed_without_filter``
+          (allumé sans filtre) ou ``disabled`` (éteint) ;
+        - ``enabled`` et ``filtering`` : vrai ou faux, les deux conditions séparées ;
+        - ``slots_declared`` et ``slots_active`` : le nombre de filtres prévus et de filtres actifs
+          ;
+        - ``version`` et ``file_status`` : des informations sur le journal, telles que SAP les
+          donne.
+
+        Le keyword lit le réglage, pas le contenu. Pour vérifier que des entrées sont vraiment
+        écrites, prendre `Read Audit Log Coverage`.
 
         Exemple :
         | ${audit}=    `Get Audit Configuration`    alias=a4h
         | Should Be Equal    ${audit}[verdict]    armed_without_filter
         """
+        # la date rendue par RSAU_GET_AUDIT_CONFIG est corrompue (année 0126), elle n'est donc pas
+        # exposée.
         config = self.call_rfc("RSAU_GET_AUDIT_CONFIG", alias=alias)
         return security_inventory.classify_audit_configuration(config)
 
     def read_rfc_destination_inventory(self, alias: str = "default",
                                        types: OptionalNameListInput = None
                                        ) -> list[dict[str, Any]]:
-        """Inventorie les *destinations RFC* et classe chacune : où elle
-        pointe, et si elle conserve un logon ou un mot de passe.
+        """Liste les connexions du système SAP vers d'autres systèmes, et dit lesquelles gardent un mot
+        de passe.
 
-        Rend une fiche par destination (``destination``, ``type``,
-        ``stored_logon``, ``stored_password``, plus la cible quand elle est
-        déclarée). ``types`` restreint aux types voulus (``3`` pour les
-        destinations ABAP, ``H`` / ``G`` pour HTTP), en liste ou en chaîne à
-        virgules.
+        Une destination RFC est une connexion nommée vers un autre système, réglée dans la
+        transaction SM59. Quand elle garde un utilisateur et un mot de passe, qui peut s'en servir
+        entre dans l'autre système : c'est ce qu'un audit recherche. Le keyword dit qu'un mot de
+        passe est enregistré, il ne le montre jamais.
 
-        Ce que le keyword apporte sur une simple lecture de table : les
-        informations de logon ne sont pas dans une colonne, elles sont enfouies
-        dans un agrégat de marqueurs mono-lettres. Une destination qui stocke
-        un logon vers un autre système est un chemin d'élévation, et c'est
-        exactement ce qu'un audit cherche à inventorier.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``types`` : les types à garder, en liste ou séparés par des virgules : ``3`` pour les
+          systèmes ABAP, ``G`` et ``H`` pour le web. Sans lui, tous.
 
-        Il ne lit JAMAIS un secret : il constate qu'une destination en
-        conserve un. La valeur reste chiffrée et ce canal ne l'expose pas. Les
-        marqueurs dont la signification n'est pas établie sont ignorés plutôt
-        que devinés, une interprétation approximative valant moins que rien
-        dans un rapport de sécurité, puisqu'elle serait lue comme un fait.
+        Rend une liste d'un dictionnaire par destination :
+        - ``destination`` et ``type`` : le nom et le type ;
+        - ``stored_logon`` : vrai si un utilisateur y est enregistré ;
+        - ``stored_password`` : vrai si un mot de passe y est enregistré ;
+        - ``target_host``, ``target_sysnr``, ``target_client``, ``target_port``, ``logon_user`` et
+          ``logon_language`` : la cible et l'utilisateur.
+
+        Les clés de la dernière ligne ne sont présentes que si la destination les déclare : lire
+        ``target_host`` sans vérifier qu'il existe peut faire échouer le test. Une liste vide veut
+        dire qu'aucune destination n'est de ce type.
 
         Exemple :
         | ${destinations}=    `Read Rfc Destination Inventory`    alias=a4h    types=3
@@ -265,8 +279,7 @@ class RfcSecurityKeywords(RfcExtractKeywords):
         """
         rows = self.read_rfc_table(
             "RFCDES", ["RFCDEST", "RFCTYPE", "RFCOPTIONS"], alias=alias)
-        wanted = {str(t).strip() for t in robot_args.as_name_list(types)} \
-            if types else None
+        wanted = user_provisioning.normalize_names(types, "types") if types else None
         fiches = []
         for row in rows:
             kind = str(row.get("RFCTYPE", "")).strip()
@@ -277,22 +290,27 @@ class RfcSecurityKeywords(RfcExtractKeywords):
         return fiches
 
     def read_security_posture(self, path: str) -> dict[str, Any]:
-        """Relit un artefact de posture de sécurité (JSON) et le rend tel
-        quel, pour qu'une suite n'ouvre jamais le fichier elle-même.
+        """Relit un relevé de sécurité enregistré dans un fichier JSON.
 
-        Lu en ``utf-8-sig`` et non en ``utf-8``, à dessein : une référence
-        committée est un fichier que des humains éditent, et sous Windows un
-        éditeur ou un script PowerShell y laisse volontiers une marque d'ordre
-        d'octets. Avec un décodage strict, la sentinelle échouait alors sur
-        ``Unexpected UTF-8 BOM`` au lieu de comparer, c'est-à-dire qu'elle
-        rougissait pour une raison sans rapport avec la sécurité du système,
-        exactement là où elle doit être lisible. Constaté le 2026-08-29 en
-        éprouvant la détection de dérive.
+        Un relevé garde l'état des réglages de sécurité d'un système à un moment donné. Le relire
+        sert à le comparer à l'état du jour, ou à vérifier un point dans un test qui n'a pas accès à
+        SAP. Le keyword ne se connecte pas à SAP et n'écrit rien. Pour juger un réglage contre une
+        valeur attendue, prendre `Confront Security Control`.
+
+        Arguments :
+        - ``path`` : le chemin du fichier.
+
+        Rend le contenu du fichier, un dictionnaire, tel qu'il a été écrit. Un fichier modifié à la
+        main sous Windows est accepté.
+
+        Échoue si le fichier n'existe pas ou si son contenu n'est pas du JSON valide.
 
         Exemple :
         | ${posture}=    `Read Security Posture`    ${OUTPUT DIR}/posture-a4h.json
         | Should Be Equal As Integers    ${posture}[summary][total]    1
         """
+        # lecture en utf-8-sig parce qu'un éditeur Windows laisse volontiers une marque d'ordre
+        # d'octets, que `utf-8` refuse.
         with open(str(path), encoding="utf-8-sig") as handle:
             return dict(json.load(handle))
 

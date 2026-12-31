@@ -18,13 +18,12 @@ Typed.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Optional
 
 from robot.utils import timestr_to_secs
 
 from sapfx_common.argument_types import IdocNumberInput
-from sapfx_common import idoc, idoc_status
-from sapfx_common.polling import poll_until
+from sapfx_common import idoc, idoc_status, rfc_channel
 
 from ._http import _as_bool
 from ._rfc_idoc import RfcIdocKeywords
@@ -37,27 +36,34 @@ class RfcIdocWaitKeywords(RfcIdocKeywords):
                              timeout: str = "30s", poll: str = "1s",
                              alias: str = "default",
                              raise_on_failure: bool = True) -> dict[str, Any]:
-        """Attend qu'un IDoc atteigne un statut TERMINAL, en sondant ``EDIDC``
-        (jamais de pause fixe), et rend ``{"docnum", "status", "category",
-        "state", "reached", "waited_seconds", "history"}``.
+        """Attend qu'un IDoc arrive au statut voulu, et échoue dès qu'il tombe en erreur.
 
-        ``expected`` : ``success`` (la catégorie du barème : 03, 12, 16, 41,
-        53) ou des codes précis (``53``, ``"03,12"``). ``state`` vaut
-        ``reached``, ``error``, ``unmapped``, ``missing`` ou ``timeout``.
+        Un IDoc est le document que les systèmes SAP s'échangent ; son statut, un code de deux
+        chiffres, dit où il en est. Pour lire ce statut sans attendre, prendre `Get Idoc Status`.
 
-        * un statut d'ERREUR échoue TOUT DE SUITE en nommant le code réel, le
-          dernier enregistrement (origine, identifiant de message, paramètres)
-          et jamais « encore en cours » ;
-        * un statut HORS barème n'est jamais un succès et n'est pas attendu
-          indéfiniment : échec qui nomme le code ;
-        * un délai dépassé nomme le dernier statut ET ce qui le fait
-          normalement avancer (30 : rien ne l'a expédié, WE14 ; 64 : BD87...).
+        Arguments :
+        - ``docnum`` : le numéro de l'IDoc, avec ou sans ses zéros de tête.
+        - ``expected`` : ``success``, par défaut, accepte les statuts de réussite (03, 12, 16, 41,
+          53). Sinon, un ou plusieurs codes : ``53``, ``03,12``, ou un code d'erreur quand c'est lui
+          qu'on attend.
+        - ``timeout`` : combien de temps attendre au plus, 30 secondes par défaut.
+        - ``poll`` : le temps entre deux lectures, 1 seconde par défaut.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``raise_on_failure`` : ``False`` rend le résultat au lieu d'échouer, pour examiner un
+          refus attendu.
 
-        Avec ``raise_on_failure=${False}`` le même dictionnaire est rendu sans
-        lever : le cas négatif s'asserte alors sur ``status``, ``category`` et
-        ``state``, pas sur un message. L'historique porte, par enregistrement,
-        le statut, l'origine, le message par identifiant, ses paramètres et le
-        TID.
+        Rend un dictionnaire : ``docnum``, ``status``, ``category``, ``state`` (``reached``,
+        ``error``, ``unmapped``, ``missing``, ``timeout`` ou ``unreadable``), ``reached``,
+        ``waited_seconds``, ``history`` (la liste des statuts successifs) et ``read_error``,
+        l'erreur de la dernière lecture, vide quand elle a abouti.
+
+        Échoue tout de suite sur un statut d'erreur, un statut inconnu de la bibliothèque, un IDoc
+        inexistant ou une lecture que SAP refuse ; une liaison réseau coupée est retentée. Au bout
+        du délai, le message dit ce qui fait d'ordinaire avancer l'IDoc : au statut 30, l'envoyer
+        par la transaction WE14 ; au statut 64, le traiter par BD87.
+
+        Un IDoc sortant s'arrête à 03, envoyé. Pour prouver que le destinataire l'a enregistré,
+        attendre 53 sur l'IDoc entrant, que trouve `Get Idoc Counterpart`.
 
         Exemple :
         | ${inbound}=    `Wait For Idoc Status`    6    expected=53    timeout=30s    alias=a4h
@@ -66,65 +72,78 @@ class RfcIdocWaitKeywords(RfcIdocKeywords):
         number = idoc.normalize_docnum(docnum)
         idoc_status.parse_expected(expected)
         seconds = timestr_to_secs(timeout)
-        step = max(0.1, timestr_to_secs(poll))
         started = time.monotonic()
         state: dict[str, Any] = {
-            "verdict": {"state": "missing", "status": "", "category": "unmapped"},
-            "error": None}
+            "verdict": {"state": "waiting", "status": "", "category": "unmapped"}, "history": []}
 
         def probe() -> bool:
-            try:
-                rows = self.read_rfc_table(
-                    "EDIDC", ["DOCNUM", "STATUS"], alias=alias,
-                    options=["DOCNUM EQ '%s'" % number])
-            except Exception as err:
-                state["error"] = str(err)
-                return False
-            state["error"] = None
+            rows = self.read_rfc_table("EDIDC", ["DOCNUM", "STATUS"], alias=alias,
+                                       options=["DOCNUM EQ '%s'" % number])
             state["verdict"] = idoc_status.wait_verdict(
                 rows[0].get("STATUS", "") if rows else "", expected)
-            return state["verdict"]["state"] != "waiting"
+            if state["verdict"]["state"] == "waiting":
+                return False
+            state["history"] = self._idoc_history(number, alias)
+            return True
 
-        poll_until(probe, seconds, step)
+        lost: Optional[Exception] = None
+        refused = False
+        try:
+            lost = rfc_channel.poll_rfc(probe, seconds, timestr_to_secs(poll))
+        except Exception as error:   # noqa: BLE001 : relevé plus bas, ou rendu à qui l'a demandé
+            lost, refused = error, True
         verdict = state["verdict"]
-        waited = round(time.monotonic() - started, 2)
-        history = self._idoc_history(number, alias)
         outcome = verdict["state"]
-        if outcome == "waiting" or (state["error"] and outcome == "missing"):
-            outcome = "timeout"
+        if outcome == "waiting":
+            outcome = "unreadable" if refused else "timeout"
+        waited = round(time.monotonic() - started, 2)
+        if outcome == "timeout" and lost is None:
+            try:
+                state["history"] = self._idoc_history(number, alias)
+            except Exception as error:   # noqa: BLE001 : le délai dépassé reste le verdict
+                lost = error
+        must_raise = _as_bool(raise_on_failure)
+        if must_raise and lost is not None and outcome in ("unreadable", "reached"):
+            raise lost
         result: dict[str, Any] = {
             "docnum": number, "status": verdict["status"],
             "category": verdict["category"], "state": outcome,
             "reached": outcome == "reached", "waited_seconds": waited,
-            "history": history}
-        if outcome == "reached" or not _as_bool(raise_on_failure):
+            "history": state["history"], "read_error": str(lost or "")}
+        if outcome == "reached" or not must_raise:
             return result
-        if outcome == "timeout":
-            message = idoc_status.format_wait_timeout(
-                number, timeout, verdict, history, expected)
-            if state["error"]:
-                message += " Dernière erreur RFC : %s." % state["error"]
-            raise AssertionError(message)
-        raise AssertionError(
-            idoc_status.format_wait_failure(number, verdict, history, expected))
+        message = (idoc_status.format_wait_timeout(number, timeout, verdict, state["history"], expected)
+                   if outcome == "timeout" else
+                   idoc_status.format_wait_failure(number, verdict, state["history"], expected))
+        if lost is not None:
+            message += " Dernière erreur RFC : %s." % lost
+        raise AssertionError(message)
 
     def get_idoc_counterpart(self, docnum: IdocNumberInput, timeout: str = "30s",
                              poll: str = "1s",
                              alias: str = "default") -> dict[str, Any]:
-        """Retrouve l'IDoc LIÉ à ``docnum`` : le numéro de l'autre IDoc dont un
-        enregistrement de statut porte le même TID tRFC (``EDIDS-TID``).
-        Rend ``{"docnum", "tid", "counterpart", "counterpart_direction",
-        "counterpart_status"}``.
+        """Trouve l'IDoc entrant né d'un IDoc sortant, quand un système SAP s'envoie un document à
+        lui-même.
 
-        Sur A4H, le statut 03 d'un sortant et le premier statut de l'entrant
-        que son bouclage crée portent le MÊME TID (deux chaînes sur deux) ;
-        aucune heuristique d'horodatage n'est utilisée, deux envois dans la
-        même seconde ne se départageraient pas. L'entrant naît dans la seconde
-        du 03 : l'attente jusqu'à ``timeout`` couvre ce délai.
+        L'envoi crée un second IDoc, avec son propre numéro et son propre statut : le premier dit
+        que le document est parti, le second qu'il a été traité. Le keyword relie les deux par
+        l'identifiant de l'envoi, que SAP inscrit dans leur historique. Il marche dans les deux
+        sens, tant que les deux IDocs sont dans le système de la connexion.
 
-        Échecs actionnables : IDoc sans TID (il n'a pas été expédié, son
-        statut est nommé), aucun entrant après le délai (tRFC, moniteur
-        SM58), plusieurs candidats (listés).
+        Arguments :
+        - ``docnum`` : le numéro de l'un des deux, avec ou sans ses zéros de tête.
+        - ``timeout`` : combien de temps attendre l'autre au plus, 30 secondes par défaut.
+        - ``poll`` : le temps entre deux lectures, 1 seconde par défaut.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``docnum``, ``tid`` (l'identifiant de l'envoi), ``counterpart`` (le
+        numéro de l'autre IDoc), ``counterpart_direction`` (``1`` sortant, ``2`` entrant) et
+        ``counterpart_status``, son statut à cet instant. Pour attendre qu'il soit traité, donner
+        son numéro à `Wait For Idoc Status`.
+
+        Échoue tout de suite quand l'IDoc n'a pas encore été envoyé, en donnant son statut. Échoue
+        au bout du délai quand l'autre n'arrive pas : la transaction SM58 montre les envois bloqués.
+        Échoue aussi quand plusieurs correspondent, en les listant.
 
         Exemple :
         | ${link}=    `Get Idoc Counterpart`    5    alias=a4h
@@ -157,13 +176,14 @@ class RfcIdocWaitKeywords(RfcIdocKeywords):
             found["by_tid"] = by_tid
             return bool(by_tid)
 
-        poll_until(probe, timestr_to_secs(timeout), max(0.1, timestr_to_secs(poll)))
+        lost = rfc_channel.poll_rfc(probe, timestr_to_secs(timeout), timestr_to_secs(poll))
         by_tid = found["by_tid"]
         if not by_tid:
             raise AssertionError(
                 "Aucun IDoc lié à %s (TID %s) après %s : l'envoi tRFC n'a pas "
-                "créé son vis-à-vis (moniteur SM58, destination du port)."
-                % (number, ", ".join(tids), timeout))
+                "créé son vis-à-vis (moniteur SM58, destination du port).%s"
+                % (number, ", ".join(tids), timeout,
+                   " Dernière erreur RFC : %s." % lost if lost else ""))
         candidates = sorted({other for others in by_tid.values() for other in others})
         if len(candidates) > 1:
             raise AssertionError(

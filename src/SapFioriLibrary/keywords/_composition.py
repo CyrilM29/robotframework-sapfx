@@ -34,33 +34,31 @@ class CompositionKeywords:
     # -- sonde de composition (perception des pages hybrides) ------------------
 
     def get_page_composition(self, include_frames: bool = True):
-        """Sonde la *composition technologique* de la page courante : la
-        perception d'une page HYBRIDE (shell UI5 + iframe WebGUI + widget web
-        générique cohabitant dans le même écran).
+        """Dit avec quelles technologies la page est faite, et quels keywords prendre pour chaque zone.
 
-        Retourne un dict JSON-safe (utilisable à travers rf-mcp) :
+        Deux écrans SAP qui se ressemblent peuvent être construits différemment : une application
+        SAPUI5, une transaction WebGUI, des Web Components, ou un mélange dans un même launchpad.
+        C'est la lecture à faire en premier devant un écran inconnu, ou quand un contrôle visible
+        reste introuvable. `Choisir le bon moteur` décrit chaque famille.
 
-        * ``ui5_runtime`` / ``ui5_version`` / ``ui5_controls`` : runtime UI5
-          classique présent (moteurs *role*/*xpath* utilisables) ;
-        * ``wc_hosts`` : hôtes UI5 Web Components (moteur *wc*) ;
-        * ``webgui_elements`` : éléments ``lsdata`` SAP GUI for HTML (moteur *sid*) ;
-        * ``frameworks`` : indices React/Angular/Vue (moteur *dom*) ;
-        * ``engines`` : les moteurs recommandés pour CETTE région, dans
-          l'ordre d'essai de `Resolve Ui5 With Fallback` ;
-        * ``frames`` : chaque iframe du document avec son sélecteur Browser
-          réutilisable (`Set Ui5 Frame` / `Push Ui5 Frame`) et, si
-          ``include_frames`` (défaut), SA composition sondée à son tour
-          (champ ``composition``). C'est là que l'hybridation se voit : un
-          launchpad Work Zone rapporte un shell sans contrôles et une app
-          UI5 par frame. Une frame insondable porte un champ ``error`` au
-          lieu de faire échouer la perception (best-effort). La descente
-          fait UN niveau : pour aller plus profond, `Push Ui5 Frame` puis
-          re-sonder.
+        Arguments :
+        - ``include_frames`` : ``True`` (par défaut) regarde aussi à l'intérieur des cadres, où un
+          launchpad ouvre souvent ses applications. ``False`` les liste sans y entrer.
 
-        Respecte `Set Ui5 Frame` / `Push Ui5 Frame` : la sonde part de la
-        portée courante. Lecture seule, le pendant hybride de `Get Ui5 Page
-        Tree`, à appeler en premier sur un écran inconnu pour savoir QUEL
-        moteur adresser où.
+        Rend un dictionnaire :
+        - ``engines`` : les familles de keywords à employer, dans l'ordre : ``role`` et ``xpath``
+          (ceux qui portent ``Ui5``), ``sid`` (WebGUI), ``wc`` (Web Components), ``dom`` (tout autre
+          HTML).
+        - ``url``, ``title``, ``ui5_runtime`` (SAPUI5 est-il là), ``ui5_version`` (``None`` quand la
+          page ne la donne pas).
+        - ``ui5_controls``, ``wc_hosts``, ``webgui_elements`` : combien d'éléments de chaque sorte.
+        - ``wc_hosts_light`` et ``frameworks`` : des précisions pour le diagnostic.
+        - ``frames`` : pour chaque cadre, ``selector`` (à donner à `Push Ui5 Frame`), ``src``,
+          ``visible``, et sa propre ``composition``, ou ``error`` s'il ne se lit pas.
+
+        Un seul niveau de cadres est lu ; pour descendre, entrer dans le cadre et recommencer. La
+        lecture n'attend pas : sur une page qui se dessine, les nombres sont provisoires. Échoue
+        quand aucune page n'est ouverte.
 
         Exemple :
         | ${composition}=    `Get Page Composition`

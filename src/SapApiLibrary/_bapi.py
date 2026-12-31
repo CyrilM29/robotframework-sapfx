@@ -32,31 +32,32 @@ class BapiKeywords(RfcKeywords):
     def call_bapi(self, function_name: RfcFunctionNameInput, alias: str = "default",
                   return_key: str = "RETURN", accept: OptionalNameListInput = None,
                   **params: Any) -> Any:
-        """Appelle une *BAPI* et vérifie sa table ``RETURN`` (BAPIRET2) :
-        un message de type ``E`` / ``A`` / ``X`` = échec listant les messages
-        bloquants (décision par TYPE, jamais par texte localisé : convention
-        n°3) et rappelant `Rollback Bapi Transaction`. Sinon retourne le
-        résultat complet (dict pyrfc). Le pattern SAP de préparation de
-        données robuste : `Call Bapi` puis `Commit Bapi Transaction`.
+        """Appelle une BAPI et échoue si l'un de ses messages est une erreur.
 
-        ``accept`` : identifiants de refus TOLÉRÉS (``R11/E/657``, liste ou
-        chaîne à virgules), pour un geste idempotent comme un nettoyage qui
-        retire un rôle peut-être déjà absent. Un refus toléré est journalisé,
-        tout autre refus échoue ; un identifiant mal formé ou d'un type non
-        bloquant est refusé AVANT l'appel. Pour ASSERTER un refus, utiliser
-        `Bapi Should Fail With Message Id`.
+        Une BAPI est un module fonction que SAP publie pour un objet de gestion : créer une
+        commande, lire un utilisateur. Elle ne signale pas ses erreurs en échouant, elle les écrit
+        dans une table de messages, d'ordinaire ``RETURN``. Le keyword lit cette table et juge
+        chaque message sur son type (``E``, ``A`` ou ``X`` pour un refus), jamais sur son texte.
+        Pour vérifier un refus attendu, prendre `Bapi Should Fail With Message Id`.
 
-        Piège mesuré (A4H, 2026-09-26, deux fois sur deux) : une BAPI
-        d'ÉCRITURE Business Partner sur une connexion qui a LU ce partenaire
-        plus tôt, sans commit ni rollback depuis, réécrit l'objet depuis son
-        tampon et EFFACE en silence ce que l'écran a changé entre-temps, sans
-        document de modification. Appeler `Rollback Bapi Transaction` juste
-        avant une BAPI d'écriture ferme ce risque.
+        Arguments :
+        - ``function_name`` : le nom de la BAPI, ``BAPI_FLIGHT_GETLIST`` par exemple.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``return_key`` : le nom de la table de messages, ``RETURN`` par défaut. Un autre nom, que
+          la BAPI ne rend pas, fait échouer l'appel en listant ce qu'elle rend.
+        - ``accept`` : les refus à tolérer, par identifiant (``R11/E/657``), en liste ou séparés par
+          des virgules. Utile à un nettoyage qui retire un objet peut-être déjà absent.
+        - ``params`` : les paramètres de la BAPI, en arguments nommés. Un nombre s'écrit ``${3}``.
 
-        Les valeurs passent telles quelles : un paramètre entier de la BAPI
-        attend un entier Robot (``${3}``), une chaîne ``3`` est refusée par le
-        binding. Rien n'est converti à dessein, un champ caractère numérique
-        comme ``0400`` perdrait ses zéros.
+        Rend tout ce que la BAPI renvoie, dans un dictionnaire.
+
+        Rien n'est encore enregistré : les modifications attendent `Commit Bapi Transaction`, et
+        `Rollback Bapi Transaction` les abandonne. C'est aussi le geste à faire après un échec.
+
+        Deux pièges. Une BAPI sans table ``RETURN`` passe avec un avertissement : rien n'a été jugé,
+        et ``return_key`` attend le vrai nom de sa table. Une BAPI qui modifie un objet déjà lu sur
+        la même connexion peut le réécrire tel qu'elle l'avait en mémoire, en effaçant ce qu'un
+        écran a changé depuis : appeler `Rollback Bapi Transaction` juste avant.
 
         Exemple :
         | ${detail}=    `Call Bapi`    BAPI_USER_GET_DETAIL    alias=a4h    USERNAME=DEVELOPER
@@ -66,6 +67,12 @@ class BapiKeywords(RfcKeywords):
         """
         accepted = bapi_return.expected_message_ids(accept) if accept else []
         result = self.call_rfc(function_name, alias=alias, **params)
+        unjudged = bapi_return.missing_return_table(function_name, return_key, result)
+        if unjudged and return_key != "RETURN":
+            raise AssertionError(unjudged + " Rollback Bapi Transaction abandonne ce que l'appel a pu "
+                                            "préparer.")
+        if unjudged:
+            logger.warn(unjudged)
         messages = bapi_return.iter_bapi_messages(result, return_key)
         tolerated, blocking = bapi_return.split_by_identity(
             bapi_return.failing_messages(messages), accepted)
@@ -84,20 +91,32 @@ class BapiKeywords(RfcKeywords):
                                          return_key: str = "RETURN",
                                          rollback: bool = True,
                                          **params: Any) -> dict[str, Any]:
-        """Vérifie qu'une BAPI REFUSE avec l'*identifiant de message*
-        attendu dans sa table ``RETURN`` (``R11/E/579``) et retourne la fiche
-        du refus : ``{function, message_id, messages}``, chaque message avec
-        son ``message_id``, JSON-safe.
+        """Appelle une BAPI qui doit refuser, et vérifie l'identifiant du message de refus.
 
-        Le miroir, pour la table ``RETURN``, de `Rfc Should Fail With Message
-        Id` (qui ne voit que les exceptions RFC) : classe, type et numéro
-        désignent le refus exact sans toucher à son libellé (convention n°3).
+        Sert à vérifier qu'une règle tient : une BAPI (un module fonction publié pour un objet de
+        gestion) doit refuser un partenaire inconnu ou une valeur interdite. L'identifiant réunit la
+        classe, le type et le numéro du message, ``R1/E/201`` par exemple, et ne dépend pas de la
+        langue.
 
-        Deux échecs distincts : la BAPI n'a rien refusé (le refus attendu ne
-        se produit plus), ou elle a refusé avec un AUTRE identifiant (les
-        deux sont nommés). ``rollback`` (défaut vrai) annule la LUW APRÈS
-        l'appel, dans tous les cas : une BAPI qui réussit là où un refus était
-        attendu ne doit jamais laisser une écriture en attente de commit.
+        Arguments :
+        - ``expected_message_id`` : l'identifiant attendu, un seul, de type ``E``, ``A`` ou ``X``.
+        - ``function_name`` : le nom de la BAPI.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``return_key`` : le nom de la table de messages de la BAPI, ``RETURN`` par défaut.
+        - ``rollback`` : vrai par défaut : tout est annulé après l'appel, pour qu'une BAPI qui
+          réussirait par erreur n'écrive rien.
+        - ``params`` : les paramètres de la BAPI, en arguments nommés. Un nombre s'écrit ``${3}``.
+
+        Rend un dictionnaire : ``function``, ``message_id`` et ``messages``, la liste de tous les
+        messages de la BAPI avec leurs clés ``type``, ``id``, ``number``, ``message`` et
+        ``message_id``.
+
+        Échoue quand la BAPI ne refuse rien, quand elle refuse avec un autre message, en donnant les
+        deux, et quand elle ne rend pas la table de messages nommée.
+
+        L'annulation porte sur toute la connexion : une modification faite par un `Call Bapi`
+        précédent et pas encore enregistrée est perdue aussi. L'enregistrer avant, ou passer
+        ``rollback=False``.
 
         Exemple :
         | ${refusal}=    `Bapi Should Fail With Message Id`    R1/E/201    BAPI_BUPA_ROLES_GET_2
@@ -123,6 +142,9 @@ class BapiKeywords(RfcKeywords):
             raise
         if _as_bool(rollback):
             self.rollback_bapi_transaction(alias)
+        unjudged = bapi_return.missing_return_table(function_name, return_key, result)
+        if unjudged:
+            raise AssertionError(unjudged)
         messages = bapi_return.iter_bapi_messages(result, return_key)
         failing = bapi_return.failing_messages(messages)
         if not failing:
@@ -136,11 +158,22 @@ class BapiKeywords(RfcKeywords):
 
     def commit_bapi_transaction(self, alias: str = "default",
                                 wait: bool = True) -> Any:
-        """``BAPI_TRANSACTION_COMMIT`` sur la connexion RFC ``alias`` :
-        rend durables les écritures des BAPIs précédentes. ``wait=True``
-        (défaut) attend la fin de la mise à jour (``WAIT='X'``) : le réglage
-        sûr pour enchaîner une vérification. La table RETURN est vérifiée
-        comme dans `Call Bapi`.
+        """Enregistre dans SAP les modifications des BAPI appelées sur cette connexion.
+
+        SAP garde les modifications d'une BAPI en attente, dans une unité de travail (LUW), jusqu'à
+        cet appel. Sans lui, la commande qu'on croit avoir créée n'existe pas dans la base.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser, la même que pour `Call Bapi` (voir `Donner un nom
+          à une connexion`).
+        - ``wait`` : vrai par défaut : le keyword attend que la base soit à jour, et une relecture
+          aussitôt après est fiable. ``False`` rend la main sans attendre.
+
+        Rend le dictionnaire que SAP renvoie. Échoue si l'enregistrement signale une erreur.
+
+        Il n'y a pas de retour en arrière : `Rollback Bapi Transaction` n'annule plus rien ensuite.
+        Pour défaire, il faut appeler la BAPI inverse, celle qui supprime ou qui remet l'ancienne
+        valeur.
 
         Exemple :
         | `Commit Bapi Transaction`    alias=a4h
@@ -149,10 +182,21 @@ class BapiKeywords(RfcKeywords):
         return self.call_bapi("BAPI_TRANSACTION_COMMIT", alias=alias, **params)
 
     def rollback_bapi_transaction(self, alias: str = "default") -> Any:
-        """``BAPI_TRANSACTION_ROLLBACK`` sur la connexion RFC ``alias`` :
-        annule la LUW en cours (le réflexe après un `Call Bapi` en échec, un
-        teardown sûr des préparations de données interrompues, et la remise
-        à zéro du tampon avant une BAPI d'écriture, voir `Call Bapi`).
+        """Abandonne les modifications de BAPI qui n'ont pas encore été enregistrées sur cette
+        connexion.
+
+        Trois moments où l'appeler : après un `Call Bapi` qui a échoué, dans un teardown pour ne
+        rien laisser en attente, et juste avant une BAPI qui modifie un objet déjà lu sur la même
+        connexion, pour qu'elle reparte de l'état réel de la base.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser, la même que pour `Call Bapi` (voir `Donner un nom
+          à une connexion`).
+
+        Rend le dictionnaire que SAP renvoie.
+
+        Ce que `Commit Bapi Transaction` a enregistré n'est pas défait. Pour le retirer, il faut la
+        BAPI inverse.
 
         Exemple :
         | `Rollback Bapi Transaction`    alias=a4h

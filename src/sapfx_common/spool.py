@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from .robot_args import as_optional_int
+
 #: Refus XBP par identifiant de message (classe/type/numéro, non localisés).
 XM_ALREADY_LOGGED_ON = "XM/E/022"
 XM_NOT_LOGGED_ON = "XM/E/028"
@@ -56,6 +58,17 @@ class JobStepNotFoundError(AssertionError):
 
 class SpoolPageOutOfRangeError(AssertionError):
     """La plage demandée commence après la dernière page (``XM/E/273``)."""
+
+
+def step_number(value: Any) -> int:
+    """Le rang d'une étape, compté à partir de 1 (vide : la première). 0 ou moins
+    ne désigne aucune étape, et n'est jamais lu comme la première."""
+    number = as_optional_int(value, "step")
+    if number is None:
+        return 1
+    if number < 1:
+        raise ValueError("step=%d : les étapes d'un job se comptent à partir de 1." % number)
+    return number
 
 
 def validate_page_range(first_page: int, last_page: int) -> None:

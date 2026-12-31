@@ -50,6 +50,8 @@ def describe_tabs(elements: Iterable[Any], tabstrip_id: str,
         element_id = _text(getattr(element, "id", ""))
         if getattr(element, "type", "") != "GuiTab" or not element_id.startswith(prefix):
             continue
+        if "/" in element_id[len(prefix):]:
+            continue                    # l'onglet d'une barre imbriquée dans un onglet de celle-ci
         tabs.append({"id": element_id, "key": tab_key(element_id),
                      "text": _text(getattr(element, "text", "")).strip(),
                      "selected": bool(selected) and element_id == selected})

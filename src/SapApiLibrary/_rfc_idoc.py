@@ -40,30 +40,38 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
                              sender_port: Optional[str] = None,
                              ready_for_dispatch: bool = True,
                              alias: str = "default") -> dict[str, Any]:
-        """Crée un IDoc SORTANT et rend ``{"docnum", "status", "message_type",
-        "idoc_type", "segment_count", "created_date", "created_time"}``.
+        """Crée dans SAP un IDoc sortant, le document qu'un système SAP envoie à un autre.
 
-        ``segments`` : liste imbriquée ``[{"segment": "E1SCU_CHG", "fields":
-        {"CUSTOMERNUMBER": "00004691"}, "children": [...]}]`` (ou ``"data"``
-        pour une donnée brute) ; liste, JSON ou littéral Python. Le découpage
-        de chaque segment est LU dans le dictionnaire, et l'arbre est
-        confronté à la syntaxe du type AVANT toute écriture : segment
-        étranger, mauvais parent, trop d'occurrences, segment obligatoire
-        absent, champ inconnu ou valeur trop longue échouent en nommant la
-        cause.
+        Le document est enregistré, pas envoyé : c'est la transaction WE14 qui expédie les IDocs au
+        statut 30. Un IDoc est fait de segments, des lignes nommées qui s'emboîtent ; `Describe Idoc
+        Type` montre lesquels, et `Describe Idoc Segment` leurs champs. Voir `Jobs de fond et
+        IDocs`.
 
-        ``docnum`` est le numéro que rend la CLÔTURE, jamais l'identifiant
-        provisoire de l'ouverture (mesuré : ils diffèrent, 0004 contre 0007).
-        Avec ``ready_for_dispatch`` (défaut), l'IDoc est posé au statut 30
-        (prêt à l'expédition) après avoir vérifié qu'un profil sortant existe
-        pour (destinataire, type de message) : sans profil, le refus tombe
-        AVANT l'écriture plutôt qu'un statut d'erreur découvert plus tard.
-        L'expédition (30 vers 03) reste le geste du moniteur WE14.
+        Arguments :
+        - ``message_type`` : le type de message, ce que le document veut dire (``TXTRAW``).
+        - ``idoc_type`` : le type d'IDoc, sa structure (``TXTRAW01``).
+        - ``receiver_port`` : le port de sortie, tel que la transaction WE21 le nomme.
+        - ``receiver_partner``, ``receiver_partner_type`` : le système destinataire et son genre,
+          ``LS`` (système logique) par défaut.
+        - ``segments`` : une liste de dictionnaires, chacun avec ``segment`` (le nom), ``fields``
+          (les valeurs) et, s'il en a, ``children`` (les segments emboîtés).
+        - ``sender_partner``, ``sender_port`` : l'émetteur ; par défaut, le système logique du
+          mandant et ``SAP`` suivi de l'identifiant du système. Comme les autres noms, ils passent
+          en majuscules.
+        - ``ready_for_dispatch`` : vrai par défaut : l'IDoc est mis au statut 30, prêt à partir. Il
+          faut alors un profil partenaire (`Ensure Idoc Outbound Profile`). ``False`` le laisse au
+          statut 01.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        ``sender_partner`` par défaut : le système logique du mandant ;
-        ``sender_port`` : ``SAP`` + identifiant système. ``REFINT`` et
-        ``ARCKEY`` n'existent pas ici (le module les refuse) : un marqueur
-        d'exécution se met dans la donnée d'un segment.
+        Rend un dictionnaire : ``docnum`` (le numéro, à garder), ``status``, ``message_type``,
+        ``idoc_type``, ``segment_count``, ``created_date`` et ``created_time``.
+
+        Échoue avant toute écriture sur un segment ou un champ inconnu, mal placé ou manquant, sur
+        une valeur trop longue, et sans profil. Si SAP refuse le document plus tard, l'IDoc existe
+        déjà : le message donne son numéro.
+
+        Pour revenir en arrière, `Delete Idoc`. Un texte propre au test, placé dans un segment, aide
+        à le retrouver.
 
         Exemple :
         | &{fields}=    Create Dictionary    TLINE=Hello from an example
@@ -73,6 +81,8 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
         | ...    ${segments}    receiver_partner_type=LS    alias=a4h
         | Log    ${idoc}[docnum]
         """
+        # le numéro rendu est celui de la CLÔTURE ; l'identifiant de l'ouverture est provisoire et
+        # en diffère.
         specs = idoc.parse_segments(segments)
         attributes = self.get_rfc_connection_attributes(alias)
         client = attributes.get("client", "")
@@ -120,11 +130,21 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
 
     def describe_idoc_segment(self, segment: str,
                               alias: str = "default") -> dict[str, Any]:
-        """Le découpage d'un segment lu dans le dictionnaire :
-        ``{"segment", "length", "fields": [{"name", "offset", "length",
-        "type"}]}``, offsets en caractères. C'est la source de vérité de
-        `Create Outbound Idoc` : un découpage recopié de mémoire écrit la
-        valeur dans le champ voisin sans la moindre erreur.
+        """Donne les champs d'un segment d'IDoc, avec leur longueur et leur position.
+
+        Un segment est une ligne nommée d'un IDoc, le document que les systèmes SAP s'échangent. À
+        lire avant de remplir ``fields`` dans `Create Outbound Idoc` : les noms sont ceux que le
+        système connaît.
+
+        Arguments :
+        - ``segment`` : le nom du segment, ``E1TXTRW`` par exemple. La transaction WE31 les montre.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``segment``, ``length`` (la longueur totale) et ``fields``, une liste
+        de dictionnaires ``name``, ``offset``, ``length`` et ``type``. Les longueurs sont en
+        caractères, et ``offset`` se compte à partir de 0.
+
+        Échoue quand le segment n'existe pas dans ce système.
 
         Exemple :
         | ${segment}=    `Describe Idoc Segment`    E1TXTRW    alias=a4h
@@ -136,8 +156,25 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
 
     def describe_idoc_type(self, idoc_type: str,
                            alias: str = "default") -> list[dict[str, Any]]:
-        """L'arbre de segments d'un type d'IDoc (``EDI_IDOC_SYNTAX_GET``) :
-        ``[{"segment", "parent", "min", "max", "mandatory", "level"}]``.
+        """Donne les segments d'un type d'IDoc, et comment ils s'emboîtent.
+
+        Un type d'IDoc est la structure d'un document échangé entre systèmes SAP : quels segments il
+        contient, dans quel ordre, combien de fois. À lire avant d'écrire ``segments`` pour `Create
+        Outbound Idoc`.
+
+        Arguments :
+        - ``idoc_type`` : le type d'IDoc, ``TXTRAW01`` par exemple. La transaction WE30 les montre.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend une liste, un dictionnaire par segment :
+        - ``segment`` : son nom ;
+        - ``parent`` : le segment qui le contient, vide à la racine ;
+        - ``mandatory`` : vrai quand il est obligatoire ;
+        - ``min``, ``max`` : combien de fois il peut apparaître (999999999 veut dire sans limite) ;
+        - ``level`` : son niveau dans l'arbre.
+
+        Pour les champs d'un segment, `Describe Idoc Segment`. Échoue quand le type n'existe pas
+        dans ce système.
 
         Exemple :
         | ${syntax}=    `Describe Idoc Type`    TXTRAW01    alias=a4h
@@ -147,16 +184,28 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
 
     def set_idoc_status(self, docnum: IdocNumberInput, status: Any, alias: str = "default",
                         repid: str = "SAPFX") -> dict[str, Any]:
-        """Pose un statut sur un IDoc (``EDI_DOCUMENT_OPEN_FOR_PROCESS``,
-        ``EDI_DOCUMENT_STATUS_SET``, ``EDI_DOCUMENT_CLOSE_PROCESS``, commit) et
-        rend ``{"docnum", "status_before", "status"}``. La date et l'heure de
-        l'enregistrement sont celles du SERVEUR (lues sur le contrôle de
-        l'IDoc), jamais celles du poste.
+        """Ajoute un statut à un IDoc, sans attendre que SAP le fasse.
 
-        REFUSE tout statut de catégorie succès (03, 12, 16, 41, 53) : un test
-        qui poserait lui-même son succès ne prouverait rien. Les statuts qui
-        se posent sont ceux du pipeline, en pratique 30 (prêt à
-        l'expédition).
+        Le statut d'un IDoc est un code de deux chiffres qui dit où il en est. En pratique, ce
+        keyword sert à passer au statut 30, prêt à partir, un IDoc créé avec
+        ``ready_for_dispatch=False``.
+
+        Arguments :
+        - ``docnum`` : le numéro de l'IDoc, avec ou sans ses zéros de tête.
+        - ``status`` : le code à écrire.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``repid`` : l'origine inscrite à côté du statut dans l'historique, ``SAPFX`` par défaut,
+          30 caractères au plus.
+
+        Rend un dictionnaire : ``docnum``, ``status_before`` et ``status``.
+
+        Les statuts de réussite (03, 12, 16, 41, 53) sont refusés : un test qui les écrirait
+        lui-même ne prouverait rien. Échoue aussi quand l'IDoc n'existe pas, ou qu'un autre
+        utilisateur le tient verrouillé.
+
+        L'ancien statut reste dans l'historique de l'IDoc. Pour le remettre, rappeler le keyword
+        avec ``status_before``, sauf si c'était une réussite. L'heure inscrite est celle de la
+        dernière modification de l'IDoc, pas celle de l'appel.
 
         Exemple :
         | ${result}=    `Set Idoc Status`    ${idoc}[docnum]    02    alias=a4h
@@ -189,18 +238,34 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
 
     def read_idoc_segments(self, docnum: IdocNumberInput, alias: str = "default",
                            decode: bool = False) -> list[dict[str, Any]]:
-        """Lit les segments d'un IDoc (``EDI_DOCUMENT_OPEN_FOR_READ``,
-        ``EDI_SEGMENTS_GET_ALL``, ``EDI_DOCUMENT_CLOSE_READ``, toujours
-        refermé, même sur échec) : ``[{"segment", "segnum", "parent", "level",
-        "data"}]``, ``data`` sans les blancs de fin. Avec ``decode``, chaque
-        segment porte en plus ``fields`` (champ par champ, découpage du
-        dictionnaire). ``EDID4`` n'est pas lisible par ``Read Rfc Table`` (un
-        champ de 1000 caractères), d'où ce chemin.
+        """Lit le contenu d'un IDoc, segment par segment.
+
+        Sert à vérifier ce qu'un IDoc transporte vraiment, reçu ou envoyé. `Read Rfc Table` ne sait
+        pas lire ce contenu, dont les lignes sont trop longues pour lui.
+
+        Arguments :
+        - ``docnum`` : le numéro de l'IDoc, avec ou sans ses zéros de tête.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``decode`` : ``True`` découpe chaque segment champ par champ. Sans lui, le segment est un
+          seul texte.
+
+        Rend une liste, un dictionnaire par segment, dans l'ordre du document :
+        - ``segment`` : son nom ;
+        - ``segnum``, ``parent`` : son numéro et celui du segment qui le contient, sur six chiffres
+          (``000000`` à la racine) ;
+        - ``level`` : son niveau dans l'arbre ;
+        - ``data`` : son contenu, sans les espaces de fin ;
+        - ``fields`` : un dictionnaire ``{champ: valeur}``, avec ``decode=True`` seulement.
+
+        La liste est vide quand l'IDoc n'a pas de segment. Échoue quand l'IDoc n'existe pas, ou
+        qu'un autre utilisateur le tient verrouillé.
 
         Exemple :
         | ${segments}=    `Read Idoc Segments`    6    alias=a4h    decode=True
         | Should Be Equal    ${segments}[0][segment]    E1SCU_CHG
         """
+        # `EDID4` n'est pas lisible par `RFC_READ_TABLE` (un champ de 1000 caractères), d'où la
+        # lecture par les fonctions d'IDoc.
         number = idoc.normalize_docnum(docnum)
         try:
             self.call_rfc("EDI_DOCUMENT_OPEN_FOR_READ", alias=alias,
@@ -239,16 +304,29 @@ class RfcIdocKeywords(RfcIdocProfileKeywords):
 
     def delete_idoc(self, docnum: IdocNumberInput, allowed_message_types: NameListInput,
                     alias: str = "default") -> dict[str, Any]:
-        """Supprime un IDoc (``EDI_DOCUMENT_DELETE`` puis commit) et rend
-        ``{"docnum", "deleted", ...}``. ``allowed_message_types`` est
-        OBLIGATOIRE (liste blanche, une liste vide refuse tout) : un IDoc d'un
-        autre type de message est refusé en nommant les deux. Idempotent : un
-        IDoc déjà absent rend ``{"deleted": False}``. Mesuré sur A4H :
-        les statuts 03, 51, 56 et 62 se suppriment sans exception.
+        """Supprime un IDoc de SAP, définitivement.
+
+        À mettre dans le teardown d'une suite qui crée des IDocs. La suppression est enregistrée
+        aussitôt, et rien ne ramène le document : lire d'abord ce qu'on veut garder.
+
+        Arguments :
+        - ``docnum`` : le numéro de l'IDoc, avec ou sans ses zéros de tête.
+        - ``allowed_message_types`` : les types de message qu'on accepte de supprimer, en liste ou
+          séparés par des virgules. C'est la protection contre un mauvais numéro : un IDoc d'un
+          autre type est refusé, et une liste vide refuse tout.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire. Après une suppression : ``docnum``, ``deleted`` (vrai),
+        ``message_type``, ``status_before`` et ``direction`` (``1`` sortant, ``2`` entrant). Si
+        l'IDoc n'existait déjà plus : ``docnum``, ``deleted`` (faux) et ``reason``, sans échec.
+
+        Un IDoc envoyé au même système en a créé un second, entrant : le chercher avec `Get Idoc
+        Counterpart` avant de supprimer le premier.
 
         Exemple :
         | ${deletion}=    `Delete Idoc`    ${idoc}[docnum]    allowed_message_types=TXTRAW    alias=a4h
         """
+        # la suppression a marché sans exception depuis les statuts 03, 51, 56 et 62.
         number = idoc.normalize_docnum(docnum)
         rows = self.read_rfc_table(
             "EDIDC", ["DOCNUM", "STATUS", "DIRECT", "MESTYP"], alias=alias,

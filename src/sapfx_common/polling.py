@@ -19,22 +19,41 @@ from typing import Callable, Optional, TypeVar
 T = TypeVar("T")
 
 
-def poll_until(check: Callable[[], T], timeout_secs: float, step: float = 0.2) -> T:
+def error_headline(error: BaseException) -> str:
+    """La première ligne d'une erreur rencontrée par une sonde, pour le message d'une attente
+    vaine ; le nom de son type quand elle ne dit rien."""
+    lines = str(error).strip().splitlines()
+    return lines[0] if lines else type(error).__name__
+
+
+def poll_until(check: Callable[[], T], timeout_secs: float, step: float = 0.2,
+               at_least: int = 1) -> T:
     """Répète ``check()`` jusqu'à ce qu'il retourne une valeur *truthy* ou que
     ``timeout_secs`` soit écoulé. Retourne la dernière valeur obtenue (truthy en
     cas de succès, falsy en cas d'expiration) : l'appelant décide du message
     d'échec. ``check`` ne doit pas lever : envelopper les sondes COM/JS fragiles
     dans un try/except retournant falsy.
 
-    Sonde au moins une fois, même avec un délai nul ou négatif.
+    Sonde au moins ``at_least`` fois (1 par défaut), même avec un délai nul ou négatif :
+    un verdict qui demande deux lectures de suite en a besoin de deux, quel que soit le
+    délai donné. La pause ne dépasse pas le temps qui reste, sauf entre deux lectures qui
+    se confirment : leur écart fait leur valeur.
     """
     deadline = time.monotonic() + float(timeout_secs)
+    probes = 0
     while True:
         result = check()
         if result:
             return result
-        if time.monotonic() >= deadline:
+        probes += 1
+        left = deadline - time.monotonic()
+        if probes >= at_least and left <= 0:
             return result
+        if at_least == 1 and left <= step:
+            # La dernière sonde. Un réveil un rien trop tôt en ajoutait une autre, à quelques
+            # microsecondes : deux lectures « de suite » qui ne confirmaient rien.
+            time.sleep(left)
+            return check()
         time.sleep(step)
 
 
@@ -77,6 +96,7 @@ def retry_until(action: Callable[[], T], timeout_secs: float, step: float = 0.5)
         try:
             return action()
         except Exception:
-            if time.monotonic() >= deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise
-            time.sleep(step)
+            time.sleep(min(step, left))

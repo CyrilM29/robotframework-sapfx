@@ -34,8 +34,11 @@ from __future__ import annotations
 import datetime
 from typing import Any, Mapping, Optional
 
-from sapfx_common.robot_args import NameListInput
-from sapfx_common import robot_args, security_baseline, security_surface
+from robot.api import logger
+
+from sapfx_common.robot_args import NameListInput, OptionalNameListInput
+from sapfx_common import rfc_reads, robot_args, security_baseline, security_surface, user_provisioning
+from sapfx_common.rfc_tables import abap_quote
 
 from ._rfc_security import RfcSecurityKeywords
 
@@ -52,6 +55,12 @@ SENSITIVE_ICF_PATTERNS = ("webgui", "its", "soap", "bsp", "nwbc", "public",
 DEFAULT_AUDIT_WINDOW_DAYS = 365
 
 
+def _judged_day(today: Optional[str]) -> str:
+    """Le jour ``AAAAMMJJ`` demandé, sinon celui du POSTE : le serveur peut
+    vivre à une autre date, que l'appelant lit et donne."""
+    return rfc_reads.normalize_date(today or datetime.date.today(), "today")
+
+
 class RfcSurfaceKeywords(RfcSecurityKeywords):
     """Mixin de :class:`SapApiLibrary` : la surface d'attaque par RFC."""
 
@@ -61,31 +70,35 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     def read_account_usability(self, alias: str = "default",
                                client: Optional[str] = None,
                                today: Optional[str] = None) -> dict[str, Any]:
-        """Lit TOUS les comptes du mandant de connexion et dit lesquels sont
-        réellement *utilisables*.
+        """Dit quels comptes du mandant peuvent se connecter, et pourquoi les autres ne le peuvent pas.
 
-        Rend le résumé de ``security_surface.summarize_accounts`` :
-        ``{"total", "usable", "unusable", "by_status", "accounts"}``, chaque
-        fiche portant son statut (``active``, ``locked``, ``expired``,
-        ``not_yet_valid``, ``unknown``) et ses raisons.
+        Un compte sert s'il n'est pas verrouillé et si la date du jour tombe dans sa période de
+        validité. Un compte non verrouillé mais échu ne laisse donc entrer personne. Le keyword lit
+        tous les comptes du mandant de la connexion, sans rien modifier. Pour les seuls comptes
+        livrés par SAP, prendre `Read Standard Users Status`.
 
-        *Ce que ce keyword mesure et que la lecture du verrouillage ne mesure
-        pas.* Sur la cible, les six comptes du mandant sont tous non
-        verrouillés, donc `Read Standard Users Status` rapporte « aucun compte
-        verrouillé », ce qui est exact. Deux d'entre eux portent une date de
-        fin de validité échue depuis vingt mois et ne peuvent plus servir : la
-        surface réelle est de quatre comptes, pas six. Les deux lectures
-        répondent à deux questions, et seule celle-ci répond à « qui peut
-        entrer ».
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``client`` : un numéro de mandant à recopier dans le résultat. Il ne change pas le mandant
+          lu, qui reste celui de la connexion.
+        - ``today`` : la date à laquelle juger la validité, au format ``AAAAMMJJ``. Sans elle, le
+          jour du poste qui joue le test, pas celui du serveur SAP.
 
-        ``today`` (``AAAAMMJJ``) est calculé ici et passé à la logique pure,
-        qui ne lit jamais l'horloge : c'est ce qui rend le classement
-        reproductible en test. Un appelant peut le forcer pour rejouer un
-        relevé daté.
+        Rend un dictionnaire :
+        - ``total`` : le nombre de comptes ;
+        - ``usable`` et ``unusable`` : les noms, dans deux listes ;
+        - ``by_status`` : les noms par statut, ``active``, ``locked``, ``expired``,
+          ``not_yet_valid`` ou ``unknown`` (date illisible) ;
+        - ``accounts`` : une fiche par compte, avec son statut et toutes les raisons (``reasons``) ;
+        - ``client``, ``as_of`` (la date retenue) et ``hash_versions`` (le nombre de comptes par
+          format de stockage du mot de passe).
 
-        ``client`` ne CHANGE pas le mandant lu (la lecture porte sur celui de
-        la connexion) : il est reporté dans le résumé pour qu'un artefact dise
-        de quel mandant il parle.
+        Un compte à la fois verrouillé et échu est rangé sous ``locked`` ; ses deux raisons restent
+        dans sa fiche.
+
+        Un serveur de test vit parfois des semaines derrière le poste : un compte encore valable
+        pour lui est alors dit échu. Donner dans ce cas à ``today`` la ``date`` que rend `Get Abap
+        System Time`.
 
         Exemple :
         | ${accounts}=    `Read Account Usability`    alias=a4h
@@ -94,7 +107,7 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
         rows = self.read_rfc_table(
             "USR02", ["BNAME", "UFLAG", "CLASS", "USTYP", "GLTGV", "GLTGB",
                       "TRDAT", "CODVN"], alias=alias)
-        today = str(today or datetime.date.today().strftime("%Y%m%d"))
+        today = _judged_day(today)
         comptes = []
         for row in rows:
             lock = security_baseline.classify_user_lock(row.get("UFLAG"))
@@ -121,28 +134,32 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     # Exposition web : déclaré n'est pas servi
     # ------------------------------------------------------------------ #
     def read_icf_exposure(self, alias: str = "default",
-                          sensitive_patterns: Any = None) -> dict[str, Any]:
-        """Lit la *surface d'exposition web* : services déclarés, services
-        actifs, et ce que les actifs exposent.
+                          sensitive_patterns: OptionalNameListInput = None) -> dict[str, Any]:
+        """Compte les adresses web que le système SAP déclare et celles qui sont actives, et signale
+        les plus sensibles.
 
-        Rend ``{"declared", "active", "active_without_ssl", "with_stored_user",
-        "sensitive_active", "exposure_ratio", "virtual_hosts"}``.
+        SAP sert ses adresses web par l'ICF, un arbre de services que l'on voit dans la transaction
+        SICF. Le keyword en dresse l'inventaire en lecture seule. Il décrit sans juger : c'est au
+        test de dire ce qui est de trop. Pour une adresse précise, prendre `Get Icf Node
+        Activation`.
 
-        *Pourquoi deux tables*, et c'est le piège du domaine : le drapeau
-        d'activation vit dans ``ICFSERVLOC`` et le nom lisible dans
-        ``ICFSERVICE``, jointes par l'identifiant de noeud. Lire la seconde
-        seule donne 3410 noeuds sans savoir lesquels répondent ; mesuré sur la
-        cible, 219 sont actifs, soit seize fois moins. Rapporter le grand
-        chiffre produit une surface que personne ne peut auditer.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``sensitive_patterns`` : les morceaux de nom à signaler, en liste ou séparés par des
+          virgules. Sans eux : ``webgui``, ``soap``, ``ping``, ``public`` et quelques autres.
 
-        ``with_stored_user`` isole les services qui portent un compte de
-        service : ceux-là s'exécutent sans authentifier leur appelant, ce qui
-        en fait la propriété la plus intéressante de l'inventaire. Elle ne se
-        déduit pas de l'activation et demande la seconde table.
+        Rend un dictionnaire :
+        - ``declared``, ``active`` et ``active_without_ssl`` : des nombres de services ;
+        - ``exposure_ratio`` : la part des services actifs, de 0 à 1 ;
+        - ``with_stored_user`` : les services actifs qui portent un compte enregistré et s'exécutent
+          donc sans demander à l'appelant qui il est ;
+        - ``sensitive_active`` : les services actifs dont le nom contient un des morceaux ;
+        - ``matched`` et ``unmatched`` : les services actifs dont la fiche descriptive a été
+          trouvée, ou non ;
+        - ``virtual_hosts`` : les hôtes virtuels, avec leur numéro et leur protocole.
 
-        Le keyword ne juge pas : il RAPPORTE. Ce qui est sensible dépend du
-        site, donc ``sensitive_patterns`` n'alimente qu'une liste de rappel à
-        côté de l'inventaire complet.
+        Vérifier que ``unmatched`` vaut 0 avant de conclure : sinon, les listes sont incomplètes. Un
+        service actif placé sous un parent inactif est compté, alors que SAP ne le sert pas.
 
         Exemple :
         | ${exposure}=    `Read Icf Exposure`    alias=a4h
@@ -190,7 +207,8 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
                 "named": trouvee is not None,
             })
 
-        motifs = sensitive_patterns or SENSITIVE_ICF_PATTERNS
+        motifs = robot_args.as_name_list(sensitive_patterns, "sensitive_patterns") \
+            or SENSITIVE_ICF_PATTERNS
         resume = security_surface.summarize_icf_exposure(noeuds, motifs)
         hotes = self.read_rfc_table("ICFVIRHOST",
                                     ["ICF_NAME", "HOSTNUMBER", "PROTOCOL"],
@@ -205,26 +223,25 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     # Commandes du système d'exploitation
     # ------------------------------------------------------------------ #
     def read_external_commands(self, alias: str = "default") -> dict[str, Any]:
-        """Inventorie les *commandes du système d'exploitation* déclarées
-        dans le système, et distingue celles qui acceptent des arguments
-        additionnels.
+        """Fait l'inventaire des commandes du système d'exploitation que SAP a le droit de lancer.
 
-        Rend ``{"total", "accepting_additional", "fixed", "customer_defined",
-        "customer_defined_accepting_additional", "by_os"}``.
+        Un administrateur déclare ces commandes dans SAP (transaction SM69), et les autorisations
+        disent qui peut les lancer. Une commande figée fait toujours la même chose. Une commande qui
+        accepte des arguments supplémentaires exécute en partie ce que l'appelant a écrit : c'est
+        elle qu'un audit regarde d'abord. Le keyword lit la liste, il ne lance rien.
 
-        *Pourquoi cette distinction porte tout le sens de l'inventaire* :
-        une commande dont l'appelant peut compléter les arguments à
-        l'exécution ne donne pas la même surface qu'une commande figée. C'est
-        l'écart entre « exécuter une sauvegarde » et « exécuter ce que
-        l'appelant voudra ». Mesuré sur la cible : 109 des 117 commandes
-        déclarées l'acceptent.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        Les commandes définies sur le système (espace de noms client) sont
-        isolées parce qu'elles ne viennent d'aucun standard et sont donc ce
-        qu'un audit regarde en premier. Sur la cible, il n'y en a aucune : un
-        inventaire vide MESURÉ, qui a valeur de résultat.
-
-        Le keyword ne lit aucun secret et n'exécute évidemment rien.
+        Rend un dictionnaire :
+        - ``total`` : le nombre de commandes ;
+        - ``accepting_additional`` et ``fixed`` : combien acceptent des arguments supplémentaires,
+          combien sont figées ;
+        - ``customer_defined`` : les noms des commandes ajoutées par l'entreprise, qui commencent
+          par ``Z``, ``Y`` ou ``/`` ;
+        - ``customer_defined_accepting_additional`` : parmi elles, celles qui acceptent des
+          arguments supplémentaires ;
+        - ``by_os`` : le nombre de commandes par système d'exploitation.
 
         Exemple :
         | ${commands}=    `Read External Commands`    alias=a4h
@@ -240,45 +257,43 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     def read_audit_log_coverage(self, alias: str = "default",
                                 window_days: int = DEFAULT_AUDIT_WINDOW_DAYS,
                                 today: Optional[str] = None) -> dict[str, Any]:
-        """Croise la configuration du journal d'audit et son *contenu réel*,
-        et rend le verdict de couverture.
+        """Dit si le journal d'audit de sécurité enregistre vraiment quelque chose, en lisant son
+        contenu.
 
-        Rend ``{"verdict", "configuration_verdict", "entries", "files",
-        "window_days", "consistent", "note", "entries_total",
-        "system_entries", "reported"}``, plus la configuration complète sous
-        ``configuration``. ``entries`` compte les entrées ATTRIBUÉES À UN
-        UTILISATEUR, celles sur lesquelles porte le verdict ;
-        ``system_entries`` les événements que le noyau écrit sans utilisateur
-        quel que soit le filtrage (démarrage et arrêt du serveur, changement
-        de support du journal) ; ``reported`` le nombre que le module annonce
-        lui-même (message ``SECAUDIT/201``).
+        Le journal d'audit de SAP garde la trace des connexions et des gestes sensibles. `Get Audit
+        Configuration` dit ce qui est réglé ; ce keyword y ajoute ce qui est écrit, et confronte les
+        deux. Lecture seule.
 
-        *Ce que ce keyword prouve et que `Get Audit Configuration` ne peut
-        que déduire.* La configuration dit « armé, dix emplacements déclarés,
-        aucun actif », d'où l'on conclut que le journal n'enregistre aucune
-        activité. La lecture du journal sur la fenêtre le CONSTATE ou le
-        dément : sur la 758, mesuré le 2026-11-17, les exécutions en
-        environnement de test de SE37 et SE24 par DEVELOPER y sont écrites
-        sans aucun filtre actif (verdict ``entries_without_filter``).
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``window_days`` : le nombre de jours à lire, 365 par défaut. Trop court, il ne trouve rien
+          sur un système peu utilisé.
+        - ``today`` : le dernier jour à lire, au format ``AAAAMMJJ``. Sans lui, le jour du poste qui
+          joue le test, pas celui du serveur SAP.
 
-        *Le piège qu'il corrige, et il était silencieux.* Jusqu'au 2026-11-17
-        ce keyword lisait ``RSAU_READ_LOG`` avec son seul intervalle. Or ce
-        module rend immédiatement zéro entrée quand on ne lui donne pas de
-        vecteur d'événements (source lue sur 754 et 758), même avec un
-        intervalle bien formé : il n'a donc jamais rien lu, et ses zéros
-        passaient pour une mesure. Il lit désormais ``RSAU_API_GET_LOG_DATA``,
-        qui rend toutes les entrées de l'intervalle sans sélection (167 sur
-        a4h, 290 sur abap2023 depuis la création des conteneurs) et annonce
-        lui-même combien il en a trouvé.
+        Rend un dictionnaire dont ``verdict`` est la conclusion :
+        - ``filtering_and_recording`` : le journal filtre et enregistre ;
+        - ``filtering_but_silent`` : des filtres sont actifs, rien n'est écrit ;
+        - ``armed_without_filter_and_silent`` : allumé, mais sans filtre et sans entrée ;
+        - ``entries_without_filter`` et ``entries_while_disabled`` : des entrées que la
+          configuration n'explique pas ;
+        - ``disabled_and_silent`` : éteint et vide ;
+        - ``not_measured`` : le journal n'a pas pu être lu.
 
-        Une lecture qui ÉCHOUE rend ``not_measured`` et jamais zéro, comme
-        une réponse sans sa table ``ET_LOG``, un message d'erreur dans
-        ``ET_RETURN`` ou un nombre annoncé différent du nombre rendu : sur un
-        contrôle d'audit, confondre « vide » et « non lu » est le faux positif
-        que tout ce domaine cherche à éviter.
+        Le verdict porte sur ``entries``, les entrées dues à un utilisateur ; ``system_entries``
+        compte à part les démarrages et arrêts du serveur. ``note`` explique le verdict en une
+        phrase, ``configuration`` porte le réglage complet.
+
+        Quand le serveur est en retard sur le poste, une fenêtre courte tombe en entier dans son
+        futur et le journal paraît vide, sans avertissement. Donner alors à ``today`` la ``date``
+        que rend `Get Abap System Time`.
+
+        Une lecture refusée ne fait pas échouer le keyword : sa cause est dans ``read_error``, vide
+        quand le journal a été lu, et dans un avertissement du rapport. Traiter ``not_measured``
+        comme un échec, et vérifier d'abord les droits du compte sur le journal.
 
         Exemple :
-        | ${coverage}=    `Read Audit Log Coverage`    alias=a4h    window_days=365    today=20261116
+        | ${coverage}=    `Read Audit Log Coverage`    alias=a4h    window_days=365    today=20261112
         | Should Be Equal    ${coverage}[verdict]    armed_without_filter_and_silent
         """
         configuration = self.get_audit_configuration(alias=alias)
@@ -290,13 +305,9 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
                 f"{window_days!r}. Via la frontière MCP tout arrive en chaîne, "
                 f"d'où la conversion explicite.") from None
 
-        end = (datetime.datetime.strptime(str(today), "%Y%m%d").date()
-               if today else datetime.date.today())
+        end = datetime.datetime.strptime(_judged_day(today), "%Y%m%d").date()
         start = end - datetime.timedelta(days=days)
-        counts: Optional[dict[str, int]] = None
-        files: Optional[int] = None
-        reported: Optional[int] = None
-        ok = True
+        out: Mapping[str, Any] = {}
         try:
             out = self.call_rfc(
                 "RSAU_API_GET_LOG_DATA", alias=alias,
@@ -304,30 +315,23 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
                              "TIM_FROM": "000000",
                              "DAT_TO": end.strftime("%Y%m%d"),
                              "TIM_TO": "235959"})
-            # La réponse doit PORTER sa table de sortie : une réponse vide ou
-            # de forme inattendue (module renommé sur une autre release, refus
-            # rendu sans exception) donnerait sinon zéro entrée et « lecture
-            # réussie », exactement le verdict de silence recherché.
-            if not isinstance(out, Mapping) or "ET_LOG" not in out:
-                ok = False
-            else:
-                reported, refused = security_surface.reported_audit_count(
-                    out.get("ET_RETURN") or [])
-                log = out.get("ET_LOG") or []
-                if refused or (reported is not None and reported != len(log)):
-                    ok = False
-                else:
-                    counts = security_surface.count_audit_log_entries(log)
-                    files = len(out.get("ET_FSTAT") or [])
-        except Exception:  # noqa: BLE001 - un refus n'est pas un journal vide
-            ok = False
+            # Une réponse vide ou de forme inattendue donnerait zéro entrée et
+            # « lecture réussie », exactement le verdict de silence recherché.
+            problem = security_surface.audit_read_problem(out)
+        except Exception as err:  # noqa: BLE001 - un refus n'est pas un journal vide
+            problem = str(err) or type(err).__name__
+        counts = None if problem else security_surface.count_audit_log_entries(out["ET_LOG"])
+        if problem:
+            logger.warn("Le journal d'audit de sécurité n'a pas pu être lu : %s" % problem)
 
         verdict = security_surface.corroborate_audit_coverage(
             configuration, counts["user"] if counts else None,
-            files_seen=files, window_days=days, read_succeeded=ok)
+            files_seen=None if problem else len(out.get("ET_FSTAT") or []),
+            window_days=days, read_succeeded=not problem)
+        verdict["read_error"] = problem
         verdict["entries_total"] = counts["total"] if counts else None
         verdict["system_entries"] = counts["system"] if counts else None
-        verdict["reported"] = reported
+        verdict["reported"] = security_surface.reported_audit_count(out.get("ET_RETURN"))[0]
         verdict["configuration"] = configuration
         return verdict
 
@@ -335,27 +339,27 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     # Relations de confiance RFC
     # ------------------------------------------------------------------ #
     def read_rfc_trust_surface(self, alias: str = "default") -> dict[str, Any]:
-        """Inventorie les *relations de confiance RFC* et la liste blanche
-        des rappels.
+        """Relève les relations de confiance RFC du système et sa liste de rappels autorisés.
 
-        Rend ``{"trusted_systems", "trusting_systems",
-        "callback_allowlist_entries", "trusted_ids", "trusting_ids",
-        "callback_destinations", "any_trust_configured"}``.
+        Une relation de confiance fait qu'un système SAP accepte les utilisateurs d'un autre sans
+        redemander de mot de passe : qui entre dans le second peut entrer dans le premier. La liste
+        des rappels dit quelles fonctions un système appelé peut lancer en retour. Lecture seule.
 
-        *Pourquoi cet inventaire vaut d'exister même vide*, et il l'est sur
-        la cible : sans lui, une campagne ne peut pas distinguer « aucune
-        relation de confiance n'est configurée » de « personne n'a regardé ».
-        Le jour où une relation apparaît, seule la première situation la rend
-        visible. Un inventaire vide mesuré est un résultat ; un inventaire
-        jamais lu est un angle mort, et c'est exactement ce qu'était cette
-        zone.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        *Le piège de lecture* : ``RFCTRUST`` ne porte PAS de champ
-        ``RFCSYSID``, contrairement à sa voisine ``RFCSYSACL``. Le demander
-        sort en ``TABLE_WITHOUT_DATA``, code qui accuse la table d'être vide,
-        et la conclusion « aucune relation de confiance » se trouve être
-        exacte sur cette cible, ce qui rend l'erreur invisible. Les champs
-        projetés ici sont ceux du contrat réel, relevé dans le dictionnaire.
+        Rend un dictionnaire :
+        - ``trusted_systems`` et ``trusted_ids`` : le nombre et les noms des systèmes lus dans la
+          table ``RFCTRUST`` ;
+        - ``trusting_systems`` et ``trusting_ids`` : la même chose pour la table ``RFCSYSACL`` ;
+        - ``callback_allowlist_entries`` et ``callback_destinations`` : le nombre de rappels
+          autorisés et les destinations concernées ;
+        - ``any_trust_configured`` : vrai dès qu'une des deux premières tables porte une ligne. Les
+          rappels n'y comptent pas.
+
+        Un inventaire vide est un résultat : la lecture a eu lieu et n'a rien trouvé. Une lecture
+        refusée, elle, fait échouer le keyword. Pour savoir qui fait confiance à qui, ouvrir les
+        transactions SMT1 et SMT2.
 
         Exemple :
         | ${trust}=    `Read Rfc Trust Surface`    alias=a4h
@@ -379,44 +383,69 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
     def count_authorization_object_usage(self, objects: NameListInput,
                                          alias: str = "default"
                                          ) -> dict[str, int]:
-        """Compte, par objet d'autorisation, le nombre de lignes de rôle qui
-        le portent.
+        """Compte combien de lignes de rôles portent un objet d'autorisation.
 
-        Rend ``{objet: nombre}`` dans l'ordre demandé. Ce n'est PAS un compte
-        de droits effectifs : c'est la taille de l'empreinte d'un objet dans
-        les rôles définis sur le système, la mesure qui dit si un objet
-        critique est partout ou nulle part.
+        Un objet d'autorisation est l'unité d'un droit SAP : ``S_TCODE`` contrôle le lancement des
+        transactions, ``S_RFC`` les appels à distance. Le nombre rendu dit si un objet sensible est
+        présent dans beaucoup de rôles ou dans aucun. Il ne dit pas qui détient le droit : un rôle
+        peut n'être attribué à personne. Pour cela, prendre `Check User Authorization` ou `Read Role
+        Assignments`.
 
-        La distinction compte : un rôle défini n'est pas un rôle attribué, et
-        ce keyword mesure le premier. Mesuré sur la cible, 60793 lignes de
-        rôle au total pour seulement neuf attributions effectives, donc lire
-        l'un pour l'autre surestime massivement.
+        Arguments :
+        - ``objects`` : les objets à compter, en liste ou séparés par des virgules :
+          ``S_TCODE,S_RFC``.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : le nom de chaque objet, en majuscules et dans l'ordre demandé, et son
+        nombre de lignes. 0 veut dire qu'aucun rôle ne porte l'objet. Les lignes supprimées d'un
+        rôle ne comptent pas.
+
+        Échoue si aucun objet n'est donné, ou si ce système ne connaît pas l'un d'eux : le message
+        nomme les inconnus. Vérifier leur orthographe dans la transaction SU21.
 
         Exemple :
         | ${usage}=    `Count Authorization Object Usage`    S_TCODE,S_RFC    alias=a4h
         | Should Be True    ${usage}[S_TCODE] > 0
         """
-        noms = robot_args.as_name_list(objects)
+        noms = user_provisioning.normalize_names(objects, "objects")
         if not noms:
             raise ValueError(
                 "Count Authorization Object Usage : aucun objet demandé.")
         comptes: dict[str, int] = {}
         for nom in noms:
-            rows = self.read_rfc_table("AGR_1251", ["AGR_NAME"], alias=alias,
-                                       options=f"OBJECT = '{nom}'")
-            comptes[nom] = len(rows)
+            rows = self.read_rfc_table("AGR_1251", ["AGR_NAME", "DELETED"], alias=alias,
+                                       options="OBJECT = %s" % abap_quote(nom))
+            comptes[nom] = len([r for r in rows if not str(r.get("DELETED", "")).strip()])
+        # zéro ligne ne distingue pas l'objet que personne n'utilise du nom mal écrit
+        inconnus = [nom for nom, compte in comptes.items()
+                    if not compte and self._authorization_object_fields(nom, alias) is None]
+        if inconnus:
+            raise AssertionError(
+                "Objet(s) d'autorisation inconnu(s) de ce système : %s. Vérifier leur "
+                "orthographe dans la transaction SU21." % ", ".join(inconnus))
         return comptes
 
     def read_role_assignments(self, alias: str = "default") -> dict[str, Any]:
-        """Lit les *attributions de rôles* effectives du mandant de
-        connexion, avec leur date de fin.
+        """Liste quels utilisateurs portent quels rôles dans le mandant de la connexion, avec les
+        dates.
 
-        Rend ``{"total", "assignments", "without_end_date", "by_user"}``.
+        Un rôle est un ensemble de droits que l'on attribue à des utilisateurs. Le keyword lit
+        toutes les attributions, y compris celles qui sont échues ou pas encore commencées :
+        comparer ``from`` et ``to`` à la date du jour pour ne garder que les valides. Pour un seul
+        utilisateur, `Get User Logon State` fait ce tri.
 
-        ``without_end_date`` isole les attributions sans échéance : sur la
-        cible, les neuf le sont toutes. Ce n'est pas un défaut en soi, c'est
-        une propriété à voir, parce qu'une attribution sans fin survit à la
-        raison qui l'a justifiée.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``total`` : le nombre d'attributions ;
+        - ``assignments`` : une fiche par attribution, avec ``role``, ``user``, ``from`` et ``to``,
+          les dates au format ``AAAAMMJJ`` ;
+        - ``without_end_date`` : les attributions sans date de fin, écrites ``UTILISATEUR:ROLE`` ;
+        - ``by_user`` : la liste des rôles de chaque utilisateur.
+
+        Une attribution sans date de fin reste en place après la raison qui l'a justifiée : c'est la
+        première liste à relire quand on contrôle les droits d'un système.
 
         Exemple :
         | ${assignments}=    `Read Role Assignments`    alias=a4h
@@ -444,20 +473,24 @@ class RfcSurfaceKeywords(RfcSecurityKeywords):
         }
 
     def read_forbidden_password_count(self, alias: str = "default") -> int:
-        """Compte les entrées de la *liste des mots de passe interdits*.
+        """Compte les mots de passe que l'administrateur a interdits dans SAP.
 
-        Zéro signifie qu'aucun mot de passe trivial n'est refusé par le
-        système, ce qui est la mesure sur la cible. La liste ne porte que des
-        empreintes, jamais de valeur lisible, donc le keyword ne rend qu'un
-        décompte : c'est tout ce qui est à la fois mesurable et utile.
+        SAP refuse à un utilisateur de choisir un mot de passe présent dans une liste tenue par
+        l'administrateur, la table ``USR40``. Le keyword compte les lignes de cette table et ne
+        montre pas leur contenu. Les autres règles, comme la longueur minimale, sont des paramètres
+        du serveur : les lire par `Read Profile Parameters`.
 
-        Le champ projeté est ``BCODE`` et non ``BNAME`` : cette table n'a pas
-        de colonne d'utilisateur, et demander la mauvaise colonne sort en
-        ``TABLE_WITHOUT_DATA``, code qui ferait conclure « liste vide » sans
-        avoir lu, avec ici la même réponse que la vérité.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un nombre entier. 0 veut dire que la liste est vide : aucun mot de passe n'est refusé
+        par cette voie.
 
         Exemple :
         | ${count}=    `Read Forbidden Password Count`    alias=a4h
         | Should Be Equal As Integers    ${count}    0
         """
+        # la table USR40 n'a pas de colonne d'utilisateur, d'où la projection de BCODE ; demander
+        # une colonne absente sort en TABLE_WITHOUT_DATA, que l'on lirait « liste vide » sans avoir
+        # rien lu.
         return len(self.read_rfc_table("USR40", ["BCODE"], alias=alias))

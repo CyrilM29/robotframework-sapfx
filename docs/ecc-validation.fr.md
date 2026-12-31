@@ -2,6 +2,9 @@
 
 # Validation ECC « live » : système ABAP (CAL ou Docker) + SAP GUI
 
+> Les dossiers `tests/` et `resources/` cités ici appartiennent à l'atelier du
+> mainteneur et ne font pas partie du dépôt public.
+
 Procédure de bout en bout pour exécuter `tests/robot/ecc_smoke.robot` contre un vrai
 système SAP (système A4H), avec le client **SAP GUI for Windows**.
 

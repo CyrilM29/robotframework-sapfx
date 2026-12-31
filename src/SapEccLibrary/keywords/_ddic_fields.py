@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from robot.api.deco import keyword
 
 from sapfx_common.argument_types import TableNameInput
+from sapfx_common.robot_args import displayed_count
 
 from ._diagnostics import _truthy
 from ._se16 import _SE16_MAX_HITS
@@ -18,9 +19,9 @@ _DD03L_TABLE = "DD03L"
 #: Colonnes DD03L consommées par le contrat de champs : même règle que pour
 #: DD02L, la lecture est RESTREINTE aux ids techniques (indépendants de la
 #: locale et du profil d'affichage ALV). Relevé live : la grille en expose 31,
-#: neuf suffisent à décrire un champ.
+#: neuf suffisent à décrire un champ ; ``AS4LOCAL`` dit de quelle version il vient.
 _DD03L_COLUMNS = ("FIELDNAME", "POSITION", "KEYFLAG", "ROLLNAME", "DATATYPE",
-                  "LENG", "DECIMALS", "DOMNAME", "CHECKTABLE")
+                  "LENG", "DECIMALS", "DOMNAME", "CHECKTABLE", "AS4LOCAL")
 
 
 class DdicFieldKeywords:
@@ -41,33 +42,40 @@ class DdicFieldKeywords:
     @keyword(tags=["touches:transaction:SE16"])
     def read_ddic_table_fields(self, table: TableNameInput, active_only: bool = True,
                                max_fields: int = 200, timeout=None):
-        """Champs d'une table du dictionnaire (DD03L), en liste de dicts.
+        """Lit la liste des champs d'une table SAP : noms, types, longueurs et clés.
 
-        Ouvre DD03L dans le Data Browser, filtre sur ``TABNAME`` (et
-        ``AS4LOCAL=A``, la version active, quand ``active_only``), exécute et
-        lit la grille RESTREINTE aux colonnes techniques consommées
-        (``FIELDNAME``, ``POSITION``, ``KEYFLAG``, ``ROLLNAME``, ``DATATYPE``,
-        ``LENG``, ``DECIMALS``, ``DOMNAME``, ``CHECKTABLE``). Les lignes sont
-        rendues triées par position : la lecture est déterministe et
-        indépendante de l'ordre d'affichage.
+        Utile pour vérifier qu'un champ existe, avec le bon type, ou pour comparer une table entre
+        deux systèmes. Le keyword interroge le dictionnaire de données, où SAP décrit ses tables, en
+        ouvrant SE16 sur la table ``DD03L``. Il ne fait que lire, mais il quitte la transaction en
+        cours. Pour lire le contenu d'une table, passer par `Reach Se16 Selection Screen`.
 
-        Les critères sont résolus par NOM via `Get Se16 Selection Criteria`,
-        jamais par position : c'est ce qui rend le keyword insensible au choix
-        des champs de sélection persistant par utilisateur, sans avoir besoin
-        de la sonde canari que la classification DD02L doit, elle, exécuter.
+        Arguments :
+        - ``table`` : le nom de la table, ``SCARR`` par exemple.
+        - ``active_only`` : par défaut, seule la version active de la table est lue. ``False``
+          ajoute les autres versions, une modification pas encore activée par exemple ; la clé
+          ``AS4LOCAL`` dit alors de quelle version vient chaque ligne.
+        - ``max_fields`` : le nombre maximal de lignes à lire, 200 par défaut. Il doit dépasser le
+          nombre de champs.
+        - ``timeout`` : combien de temps attendre chaque écran au plus ; sans lui, le délai par
+          défaut (voir `Attendre SAP`).
 
-        Garde-fous « jamais vert et faux » :
-        un plafond de lecture ATTEINT est un échec (une troncature ne doit
-        jamais être muette), une grille absente hors écran de sélection nomme
-        `Use ALV Grid In Data Browser`, et un résultat VIDE est un échec (la
-        table est inconnue de DD03L) au lieu d'un contrat de champs vide qui
-        passerait pour une table sans champ. Lecture seule.
+        Rend une liste de dictionnaires, un par champ, dans l'ordre de la table. Les clés sont les
+        colonnes de ``DD03L`` : ``FIELDNAME``, ``POSITION``, ``KEYFLAG`` (``X`` pour un champ clé),
+        ``ROLLNAME`` (l'élément de données), ``DATATYPE``, ``LENG``, ``DECIMALS``, ``DOMNAME`` (le
+        domaine), ``CHECKTABLE`` (la table des valeurs admises) et ``AS4LOCAL`` (``A`` pour la
+        version active).
+
+        Échoue quand la table est inconnue, quand ``max_fields`` est atteint (l'augmenter) et quand
+        l'utilisateur n'a pas accès à SE16. Si SE16 affiche ses résultats sans grille, appeler `Use
+        ALV Grid In Data Browser` une fois : le réglage reste.
 
         Exemple :
         | ${fields}=    `Read Ddic Table Fields`    SCARR
         | Should Be Equal    ${fields}[1][FIELDNAME]    CARRID
         | Should Be Equal    ${fields}[1][KEYFLAG]    X
         """
+        # les critères de DD03L sont trouvés par leur nom, donc la lecture ne dépend pas des champs
+        # de sélection que l'utilisateur a choisis dans SE16.
         name = str(table).strip().upper()
         if not name:
             raise AssertionError("read_ddic_table_fields: no table name given.")
@@ -107,7 +115,9 @@ class DdicFieldKeywords:
                 "The object is unknown to the dictionary (or has no active "
                 "version): check its name and its class in DD02L before "
                 "asking for its field contract." % name)
-        return sorted(rows, key=lambda row: (str(row.get("POSITION", "")),
+        # la position se compare en NOMBRE : affichée sans zéros de tête, 10 passait devant 2
+        return sorted(rows, key=lambda row: (displayed_count(row.get("POSITION")),
+                                             str(row.get("AS4LOCAL", "")),
                                              str(row.get("FIELDNAME", ""))))
 
     @staticmethod

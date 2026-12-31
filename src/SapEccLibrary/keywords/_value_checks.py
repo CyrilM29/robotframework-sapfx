@@ -16,6 +16,8 @@ génère (Ctrl+Alt+A). Ce qui a changé :
 """
 from typing import TYPE_CHECKING, Any
 
+from robot.api import logger
+
 from sapfx_common.gui_element_id import GuiElementIdInput
 
 _TEXT_TYPES = ("GuiTextField", "GuiCTextField", "GuiComboBox", "GuiTitlebar",
@@ -34,10 +36,23 @@ class ValueCheckKeywords:
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def element_value_should_be(self, element_id: GuiElementIdInput, expected_value, message=None):
-        """Échoue si la valeur de ``element_id`` (voir `Get Value`) n'est pas
-        exactement ``expected_value``. Pour une case ou un bouton radio,
-        ``expected_value`` vaut ``checked`` ou ``unchecked`` (casse
-        indifférente). ``message`` remplace le message d'écart.
+        """Vérifie que la valeur d'un élément est exactement celle qu'on attend.
+
+        La valeur est lue une seule fois. Quand elle change après une réponse de SAP, prendre `Wait
+        Until Element Value Is`. Pour ne vérifier qu'une partie du texte, prendre `Element Value
+        Should Contain`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``expected_value`` : la valeur attendue, majuscules et espaces compris. Pour une case ou
+          un bouton radio, ``checked`` ou ``unchecked``. Pour une liste déroulante, le libellé de
+          l'entrée choisie.
+        - ``message`` : le texte de l'échec, à la place du texte habituel.
+
+        L'échec donne la valeur attendue et la valeur lue. Une date ou un nombre s'attend au format
+        de l'utilisateur SAP : ``1.234,50`` chez l'un, ``1,234.50`` chez l'autre. `Read Date Field`
+        lit une date sans dépendre de ce format. Une grille, un arbre et un champ de mot de passe ne
+        se vérifient pas ainsi : le keyword échoue en donnant leur type.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -60,12 +75,25 @@ class ValueCheckKeywords:
         self._explicit_pause()
 
     def element_value_should_contain(self, element_id: GuiElementIdInput, expected_value, message=None):
-        """Hérité de robotframework-sapguilibrary et gardé pour la compatibilité.
+        """Vérifie qu'un texte attendu se trouve dans la valeur d'un élément.
 
-        Échoue si la valeur de ``element_id`` (voir `Get Value`) ne contient
-        pas ``expected_value``. Réservé aux éléments à texte (champ, libellé,
-        bouton, onglet, combo, barre de titre ou de statut). ``message``
-        remplace le message d'écart.
+        Pratique sur un texte long ou variable, un message ou un titre par exemple. Pour une valeur
+        entière, `Element Value Should Be` vérifie davantage.
+
+        Arguments :
+        - ``element_id`` : l'identifiant d'un élément qui affiche du texte : champ, libellé, bouton,
+          onglet, liste déroulante, titre, barre de statut (voir `Trouver l'identifiant d'un
+          élément`).
+        - ``expected_value`` : le texte à trouver, avec les mêmes majuscules.
+        - ``message`` : le texte de l'échec, à la place du texte habituel.
+
+        Échoue quand le texte n'y est pas, en donnant la valeur lue, et sur une case ou un bouton
+        radio, qui n'ont pas de texte à chercher. Un texte attendu vide ne vérifie rien : le keyword
+        passe, avec un avertissement dans le journal. Pour vérifier qu'une valeur est vide, prendre
+        `Element Value Should Be` avec ``${EMPTY}``.
+
+        Un message de la barre de statut est traduit. `Status Message Should Be` le reconnaît à son
+        numéro, dans toutes les langues.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    SCARR
@@ -73,6 +101,12 @@ class ValueCheckKeywords:
         """
         _type, actual = self._checkable_value(
             element_id, "element value should contain", _TEXT_TYPES)
+        if not str(expected_value):
+            # le contrat repris de robotframework-sapguilibrary laisse passer ce cas : le dire
+            logger.warn(
+                "Element Value Should Contain n'a rien vérifié sur '%s' : le texte attendu est "
+                "vide, et toute valeur contient un texte vide. Donner un texte, ou prendre Element "
+                "Value Should Be pour vérifier que l'élément est vide." % element_id)
         if str(expected_value) not in actual:
             self.take_screenshot()
             raise AssertionError(message or (

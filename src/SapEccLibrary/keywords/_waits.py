@@ -25,9 +25,12 @@ from sapfx_common.com_safety import (
     describe_com_failure,
     is_dead_server_error,
     is_disconnected_error,
+    raise_if_session_is_lost,
 )
 from sapfx_common.polling import poll_until, retry_call
 from sapfx_common.gui_element_id import GuiElementIdInput
+
+from .._no_session import NoSapSessionError
 
 
 class WaitKeywords:
@@ -39,22 +42,26 @@ class WaitKeywords:
         # Contrat du composite (SapEccLibrary), pour mypy seulement : les
         # keywords annotés (type GuiElementId) font vérifier leurs corps.
         session: Any
+        def click_element(self, *args: Any, **kwargs: Any) -> Any: ...
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def wait_until_busy_done(self, timeout=None):
-        """Bloque jusqu'à ce que le serveur SAP ait fini de traiter la requête en cours.
+        """Attend que SAP GUI ait fini de travailler et accepte de nouveau une action.
 
-        Sonde ``session.Busy`` jusqu'à ce qu'il soit ``False`` ou que ``timeout``
-        soit écoulé. ``timeout`` accepte les chaînes de temps Robot (``30s``,
-        ``500 ms``) ; utilise ``default_timeout`` de la bibliothèque par défaut.
+        C'est l'attente de tous les jours, à la place d'un ``Sleep``. À appeler après chaque geste
+        qui part au serveur (Entrée, un enregistrement, l'exécution d'un rapport) et avant de lire
+        l'écran obtenu. `Run Transaction` l'appelle déjà.
 
-        À appeler après toute action déclenchant un aller-retour serveur (Entrée,
-        Sauvegarde, ouverture d'une transaction) avant de faire des assertions sur
-        l'écran résultant.
+        Arguments :
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre SAP`). Un rapport long demande un délai à lui, ``5 min`` par exemple.
 
-        Une session FERMÉE (proxy COM déconnecté : ``/nex``, SAP Logon arrêté)
-        échoue tout de suite en le disant, sans capture : elle ne reviendra
-        pas, et l'attente sondait jusqu'ici un objet mort pendant tout le délai.
+        SAP GUI disponible ne dit pas quel écran il affiche : un message d'erreur rend la main aussi
+        vite qu'un succès. Pour vérifier l'écran, ajouter `Current Screen Should Be` ou `Wait Until
+        Element Present`.
+
+        Échoue quand SAP travaille encore au bout du délai. Quand la session est fermée, il échoue
+        tout de suite, sans attendre.
 
         Exemple :
         | `Send Vkey`    0
@@ -65,6 +72,8 @@ class WaitKeywords:
         def idle():
             try:
                 busy = self.session.Busy
+            except NoSapSessionError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 # session momentanément indisponible pendant l'aller-retour :
                 # on retente, MAIS on garde la dernière cause pour le message
@@ -103,24 +112,36 @@ class WaitKeywords:
             )
 
     def wait_until_element_present(self, element_id: GuiElementIdInput, timeout=None, interval="0.2s"):
-        """Attend que ``element_id`` existe sur l'écran courant.
+        """Attend qu'un élément apparaisse à l'écran.
 
-        Retourne l'élément résolu (objet COM) pour permettre l'enchaînement. Lève
-        une exception après ``timeout`` si l'élément n'apparaît pas.
+        À prendre quand on sait ce que l'écran suivant doit montrer : un champ, un bouton, ou une
+        fenêtre comme ``wnd[1]``. Pour attendre seulement que SAP ait fini, `Wait Until Busy Done`
+        ne demande aucun identifiant. Pour poser la question sans attendre, prendre `Element Is
+        Present`.
 
-        ATTENTION sous rf-mcp (exécution hors thread principal) : ne faites jamais
-        *retourner* cet objet COM par un keyword appelé depuis l'agent (RPC_E_WRONG_
-        THREAD à la sérialisation). En fin de lot piloté par rf-mcp, préférez
-        `Element Should Be Present` (qui n'a pas de valeur de retour) comme dernière
-        étape ; les runs Robot classiques ne sont pas concernés.
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre SAP`).
+        - ``interval`` : le temps entre deux lectures, 0,2 seconde par défaut.
+
+        Rend l'objet SAP GUI de l'élément, qui ne sert à rien dans un test : ignorer cette valeur,
+        et lire le contenu avec `Get Value`.
+
+        Échoue quand l'élément n'est pas apparu à temps, en nommant l'écran affiché à ce moment-là.
+        C'est la première chose à regarder : le plus souvent, SAP est resté sur un autre écran que
+        celui attendu.
 
         Exemple :
         | `Wait Until Element Present`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    timeout=10s
         """
+        # l'objet COM rendu ne doit pas traverser rf-mcp (RPC_E_WRONG_THREAD à la sérialisation) ;
+        # en dernière étape d'un lot piloté par un agent, prendre Element Should Be Present.
         element = poll_until(
             lambda: self._find(element_id, raise_on_missing=False),
             self._timeout_secs(timeout), step=timestr_to_secs(interval))
         if element is None:
+            self._require_answering_session(element_id)
             self.take_screenshot()
             raise AssertionError(self._with_screen_identity(
                 "Element '%s' did not appear within %s seconds.%s"
@@ -130,9 +151,22 @@ class WaitKeywords:
         return element
 
     def wait_until_element_value_is(self, element_id: GuiElementIdInput, expected, timeout=None, interval="0.2s"):
-        """Attend que la valeur retournée par `Get Value` pour ``element_id`` soit
-        égale à ``expected``. Utile pour les panneaux de statut mis à jour après
-        une sauvegarde.
+        """Attend qu'un champ affiche la valeur voulue.
+
+        Pour un écran que SAP met à jour après coup : un statut, un compteur, un total recalculé.
+        Pour une comparaison immédiate, `Element Value Should Be` suffit.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``expected`` : la valeur attendue, exactement celle que rend `Get Value`, majuscules et
+          espaces compris. Pour une case ou un bouton radio, ``checked`` ou ``unchecked``.
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre SAP`).
+        - ``interval`` : le temps entre deux lectures, 0,2 seconde par défaut.
+
+        Le keyword relit l'écran, il ne le rafraîchit pas : quand SAP n'affiche la nouvelle valeur
+        qu'après un bouton d'actualisation, c'est au test de le presser. Échoue au bout du délai, en
+        donnant la dernière valeur lue.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -149,6 +183,7 @@ class WaitKeywords:
 
         if not poll_until(value_matches, self._timeout_secs(timeout),
                           step=timestr_to_secs(interval)):
+            self._require_answering_session(element_id)
             self.take_screenshot()
             raise AssertionError(
                 "Element '%s' value was '%s', expected '%s' after %s seconds."
@@ -156,14 +191,23 @@ class WaitKeywords:
             )
 
     def click_element_with_retry(self, element_id: GuiElementIdInput, retries: int = 3, interval="0.3s"):
-        """Clique sur ``element_id`` en retentant les échecs transitoires.
+        """Clique sur un élément dès qu'il est là et que SAP est disponible, en plusieurs essais.
 
-        Sur SAP GUI, un clic peut échouer ponctuellement parce que l'élément n'est
-        pas encore (re)matérialisé après un aller-retour, ou que le pont COM est
-        momentanément indisponible. On vérifie la présence puis on clique, jusqu'à
-        ``retries`` fois espacées de ``interval`` ; la dernière erreur est relevée si
-        tous les essais échouent. Préférer ce keyword à un `Click Element` nu sur les
-        écrans qui se redessinent (ALV, dialogues asynchrones).
+        Pour les écrans qui se redessinent, où un bouton disparaît un instant avant de revenir.
+        Partout ailleurs, `Click Element` suffit et dit plus vite ce qui ne va pas.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``retries`` : le nombre d'essais, 3 par défaut.
+        - ``interval`` : le temps entre deux essais, 0,3 seconde par défaut.
+
+        Un essai regarde si l'élément est à l'écran et si SAP a fini de travailler. Le clic, lui,
+        part une seule fois : une erreur survenue après son départ fait échouer le keyword, qui ne
+        recommence pas. Il n'attend pas la réponse du serveur : `Wait Until Busy Done` vient après.
+
+        Échoue quand l'élément n'est pas prêt au dernier essai, en disant pourquoi. Pour une attente
+        en secondes plutôt qu'en nombre d'essais, prendre `Wait Until Element Present`, puis `Click
+        Element`.
 
         Exemple :
         | `Click Element With Retry`    wnd[0]/tbar[1]/btn[7]
@@ -171,33 +215,40 @@ class WaitKeywords:
         | ${screen}=    `Get Current Screen`
         | Should Be Equal    ${screen}[program]    /1BCDWB/DBT000
         """
-        def attempt():
-            element = self._find(element_id, raise_on_missing=False)
-            if element is None:
+        def ready():
+            if self._find(element_id, raise_on_missing=False) is None:
                 raise LookupError("element '%s' is not present" % element_id)
-            self.click_element(element_id)
+            if self.session.Busy:
+                raise RuntimeError("SAP is still busy")
 
         try:
-            retry_call(attempt, attempts=retries, interval=timestr_to_secs(interval))
+            retry_call(ready, attempts=retries, interval=timestr_to_secs(interval))
         except Exception as last:
+            self._require_answering_session(element_id)
             self.take_screenshot()
             raise AssertionError(
                 "Could not click '%s' after %s attempts. Last error: %s"
                 % (element_id, retries, last)
             )
+        # hors des essais : une erreur levée ici peut suivre un clic déjà parti,
+        # et un second enregistrement serait pire que l'échec
+        self.click_element(element_id)
 
     def set_default_timeout(self, timeout):
-        """Change le ``default_timeout`` de la bibliothèque et retourne l'ancienne valeur.
+        """Change le délai par défaut des keywords qui attendent SAP.
 
-        ``default_timeout`` est le repli utilisé par chaque keyword ``Wait
-        Until ...`` (et par les attentes de connexion) quand aucun ``timeout``
-        explicite n'est passé, fixé à l'import de la bibliothèque, ajustable
-        ici en cours de suite. Accepte les chaînes de temps Robot (``30s``,
-        ``2 min``). L'ancienne valeur est retournée dans le même format,
-        prête à être restaurée en teardown (voir l'exemple).
+        Ce délai s'applique partout où ``timeout`` n'est pas donné, et à l'ouverture d'une connexion
+        (voir `Attendre SAP`). À augmenter dans le setup d'une suite qui parle à un système lent.
+        Pour une seule attente longue, donner plutôt son ``timeout`` au keyword concerné.
 
-        Portée : l'instance de bibliothèque (scope ``SUITE``), le réglage ne
-        déborde jamais sur la suite suivante.
+        Arguments :
+        - ``timeout`` : le nouveau délai, écrit comme partout dans Robot Framework : ``45s``, ``2
+          min``.
+
+        Rend l'ancien délai, ``30 seconds`` par exemple, à garder dans une variable pour le remettre
+        ensuite. Le réglage vaut jusqu'à la fin de la suite ; la suivante repart du délai d'origine.
+        Quelques keywords ont leur propre délai et l'ignorent, `Open Sap Logon` par exemple : leur
+        explication le dit.
 
         Exemple :
         | ${previous}=    `Set Default Timeout`    2 min
@@ -209,15 +260,19 @@ class WaitKeywords:
         return previous
 
     def set_explicit_wait(self, speed):
-        """Fixe la pause observée APRÈS chaque action SAP GUI (saisie, clic,
-        touche...) et retourne l'ancienne valeur. Réservé aux démonstrations et
-        au débogage : pour attendre l'écran, `Wait Until Busy Done` et `Wait
+        """Ajoute une pause fixe après chaque action, pour suivre un test à l'œil.
+
+        Sert à une démonstration ou à la mise au point, quand SAP va trop vite pour qu'on voie ce
+        qui se passe. À ne pas employer pour attendre SAP : une pause fixe est trop courte un jour
+        de lenteur et perd du temps tous les autres. Prendre alors `Wait Until Busy Done` ou `Wait
         Until Element Present`.
 
-        Accepte un nombre de secondes (``1``, ``1.5``) ou une durée Robot
-        (``3 seconds``, ``500 ms``, ``2 min``) ; une durée négative ou illisible
-        est refusée. L'ancienne valeur est retournée dans le même format,
-        prête à être restaurée en teardown.
+        Arguments :
+        - ``speed`` : la durée de la pause, en secondes (``1.5``) ou écrite comme un délai (``500
+          ms``). ``0`` la supprime.
+
+        Rend l'ancienne pause, à garder pour la remettre ensuite. La pause reste jusqu'au prochain
+        appel qui la change. Une durée négative ou illisible est refusée.
 
         Exemple :
         | ${previous}=    `Set Explicit Wait`    500 ms
@@ -244,15 +299,19 @@ class WaitKeywords:
             time.sleep(delay)
 
     def set_poll_interval(self, interval):
-        """Change le ``poll_interval`` de la bibliothèque et retourne l'ancienne valeur.
+        """Règle le temps que la bibliothèque laisse passer entre deux lectures quand elle attend SAP.
 
-        ``poll_interval`` est le délai entre deux sondages de `Wait Until Busy
-        Done` (l'attente invoquée après quasi chaque action) : élargissez-le en
-        cours de suite pour une connexion à un serveur distant/lent (moins
-        d'accès COM), resserrez-le pour une session locale réactive. Accepte
-        les chaînes de temps Robot (``0.5s``, ``250 ms``) ; retourne l'ancienne
-        valeur dans le même format, restaurable comme pour `Set Default
-        Timeout`. Portée : l'instance de bibliothèque (scope ``SUITE``).
+        La valeur d'origine est 0,1 seconde. L'allonger allège un poste chargé ou un accès lent ;
+        chaque attente peut alors durer un peu plus que nécessaire. Pour changer la durée maximale
+        d'une attente, c'est `Set Default Timeout`.
+
+        Arguments :
+        - ``interval`` : le temps entre deux lectures, ``0.5s`` ou ``250 ms`` par exemple.
+
+        Rend l'ancienne valeur, à garder pour la remettre ensuite. Le réglage vaut jusqu'à la fin de
+        la suite, pour `Wait Until Busy Done`, la vérification des écrans et des fenêtres, et la
+        fermeture des connexions. Les keywords qui ont leur propre ``interval``, comme `Wait Until
+        Element Present`, l'ignorent.
 
         Exemple :
         | ${previous}=    `Set Poll Interval`    0.5s
@@ -263,21 +322,30 @@ class WaitKeywords:
         return previous
 
     def element_is_present(self, element_id: GuiElementIdInput):
-        """``True`` si ``element_id`` existe sur l'écran courant, ``False``
-        s'il est absent : une SONDE, qui ne capture jamais l'écran et ne lève
-        jamais pour une absence (``findById`` sous sa forme silencieuse).
+        """Dit si un élément est à l'écran, sans attendre et sans faire échouer le test.
 
-        Le remplaçant de ``Run Keyword And Return Status    Element Should Be
-        Present`` : cette forme capture l'écran à chaque absence, si bien
-        qu'un popup « facultatif » (connexion multiple, par exemple) laissait
-        une capture dans chaque run VERT (relevé le 2026-09-28). Une session
-        ILLISIBLE lève au lieu de valoir ``False`` : une absence et une panne
-        ne se confondent pas.
+        Fait pour un ``IF`` : un dialogue qui ne s'ouvre qu'une fois sur deux, un bouton qui dépend
+        des droits. Pour exiger la présence, prendre `Element Should Be Present` ; pour l'attendre,
+        `Wait Until Element Present` ; pour vérifier une disparition, `Element Should Not Be
+        Present`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+          ``wnd[1]`` teste la présence d'une fenêtre ouverte par-dessus l'écran.
+
+        Rend vrai ou faux, d'après l'écran à cet instant. Appelé trop tôt après un clic, il répond
+        faux pour un élément qui va arriver : placer `Wait Until Busy Done` avant. Un identifiant
+        mal écrit donne toujours faux, lui aussi.
+
+        Échoue seulement quand la session SAP ne répond pas, parce qu'on ne peut alors rien
+        conclure.
 
         Exemple :
         | ${popup}=    `Element Is Present`    wnd[1]
         | Should Not Be True    ${popup}
         """
+        # remplace ``Run Keyword And Return Status Element Should Be Present``, qui écrivait une
+        # capture à chaque absence, donc une image par run vert pour une fenêtre facultative.
         try:
             element = self.session.findById(element_id, False)
         except Exception as exc:   # noqa: BLE001 : re-levé en nommant la cause
@@ -295,13 +363,26 @@ class WaitKeywords:
         ``raise_on_missing`` est False."""
         try:
             element = self.session.findById(element_id, False)
-        except Exception:
+        except NoSapSessionError:       # rien à attendre : aucun écran ne viendra
+            raise
+        except Exception as exc:
+            if is_dead_server_error(exc):
+                raise_if_session_is_lost(exc, "rien ne dit si l'élément '%s' est à l'écran" % element_id)
             element = None
         if element is None and raise_on_missing:
             self.take_screenshot()
             raise ValueError(self._with_screen_identity(
                 "Cannot find element with id '%s'." % element_id))
         return element
+
+    def _require_answering_session(self, element_id):
+        """Avant d'accuser l'écran au bout d'une attente : la session répond-elle encore ? Fermée
+        depuis l'écran de connexion, elle rend une ``AttributeError`` de proxy, que l'attente a
+        relue jusqu'au délai."""
+        try:
+            self.session.findById(element_id, False)
+        except Exception as exc:  # noqa: BLE001 (seule une session perdue compte ici)
+            raise_if_session_is_lost(exc, "rien ne dit si l'élément '%s' est à l'écran" % element_id)
 
     def _session_is_gone(self):
         """Vrai si la session active a DISPARU du moteur de scripting : son id

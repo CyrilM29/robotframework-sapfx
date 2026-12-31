@@ -21,6 +21,7 @@ import urllib.request
 from typing import Any, Optional
 
 from sapfx_common import rfc_channel, touch_log
+from sapfx_common.gateway_status import TOKEN_REFUSED_MARKER
 from sapfx_common.policy_gate import gate_for
 from sapfx_common.secrets import reveal_secret
 from sapfx_common.session_context import current_execution_namespace
@@ -28,6 +29,7 @@ from sapfx_common.session_context import current_execution_namespace
 from ._http import (
     _BODY_EXCERPT,
     _QUERY_QUOTE,
+    _READ_REFUSED_HTTP,
     _ApiSession,
     _RequestError,
     _SameOriginRedirectHandler,
@@ -35,6 +37,7 @@ from ._http import (
     _decompress,
     _has_query_param,
     _header,
+    _service_root_path,
     _url_origin,
 )
 
@@ -389,7 +392,8 @@ class _ApiCore:
                         csrf_fetch_headers: Optional[dict] = None
                         ) -> tuple[int, dict, bytes]:
         """Une écriture avec token CSRF, obtenu d'abord si la session n'en a
-        pas (GET sur ``csrf_fetch_path``, défaut le chemin visé ; $batch
+        pas (GET sur ``csrf_fetch_path``, défaut le chemin visé puis la racine du
+        service quand il ne se lit pas ; $batch
         fetche sur la racine du service : GET sur $batch n'existe pas).
         ``csrf_fetch_headers`` s'ajoute à ce GET : l'API des outils ABAP refuse
         en 406 l'``Accept`` JSON de la session sur ``/sap/bc/adt/discovery``.
@@ -401,9 +405,9 @@ class _ApiCore:
         auparavant tomber le token à vide sans un mot, et l'écriture sans
         token revenait en 403 présenté comme une interdiction."""
         if session.csrf_token is None:
-            _, headers, _ = self._request(
-                alias, "GET", csrf_fetch_path or path, None,
-                headers={**(csrf_fetch_headers or {}), "X-CSRF-Token": "Fetch"})
+            headers = self._fetch_token_headers(
+                alias, path, csrf_fetch_path,
+                {**(csrf_fetch_headers or {}), "X-CSRF-Token": "Fetch"})
             session.csrf_token = _header(headers, "x-csrf-token") or ""
         extra = {"Content-Type": "application/json"}
         if extra_headers:
@@ -412,6 +416,28 @@ class _ApiCore:
             extra["X-CSRF-Token"] = session.csrf_token
         return self._request(alias, method, path, query, headers=extra, body=body,
                              _policy_checked=True)
+
+    def _fetch_token_headers(self, alias: str, path: str, fetch_path: Optional[str],
+                             headers: dict) -> dict:
+        """Les en-têtes de la réponse qui porte le jeton de sécurité. Une liste peut
+        accepter une création et refuser d'être lue : le jeton, commun à la session, se
+        demande alors à la racine du service. Une adresse choisie par l'appelant
+        (``fetch_path``) reste la seule demandée."""
+        try:
+            return self._request(alias, "GET", fetch_path or path, None, headers=headers)[1]
+        except _RequestError as err:
+            if fetch_path or err.status not in _READ_REFUSED_HTTP:
+                raise
+            try:
+                return self._request(alias, "GET", _service_root_path(path), None,
+                                     headers=headers)[1]
+            except _RequestError as root_err:
+                raise _RequestError(
+                    "Rien n'a été écrit : le jeton de sécurité que SAP exige avant une "
+                    "écriture n'a pu être lu ni à l'adresse visée, ni à la racine du "
+                    "service. Vérifier le chemin du service et le droit de "
+                    "l'utilisateur de l'appeler.\n%s\n%s" % (err, root_err),
+                    root_err.status, root_err.headers) from root_err
 
     def _ensure_oauth_token(self, session: _ApiSession) -> str:
         """Token OAuth2 client credentials valide de la session : réutilisé
@@ -438,9 +464,10 @@ class _ApiCore:
             excerpt = _decompress(err.headers, err.read())[
                 :_BODY_EXCERPT].decode("utf-8", errors="replace")
             raise AssertionError(
-                "Le token endpoint %s a refusé le client (HTTP %d) : %s "
+                "%sLe token endpoint %s a refusé le client (HTTP %d) : %s "
                 "(vérifier client_id/client_secret/oauth_scope)."
-                % (session.token_url, err.code, excerpt))
+                % (TOKEN_REFUSED_MARKER + ". " if err.code in (400, 401) else "",
+                   session.token_url, err.code, excerpt))
         except urllib.error.URLError as err:
             raise AssertionError(
                 "Token endpoint %s injoignable : %s." % (session.token_url,

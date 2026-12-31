@@ -2,6 +2,10 @@
 
 # Testing without a SAP system
 
+> The `tests/`, `resources/`, `scripts/` and `tools/` folders and
+> `requirements.txt` cited here belong to the maintainer's workbench and are not
+> part of the public repository.
+
 You can make real progress on this project with **zero SAP access**. Three tiers,
 from "works right now" to "full fidelity".
 
@@ -30,9 +34,9 @@ API drives a genuine system. **Full step-by-step procedure: [ecc-validation.md](
   `sapse/abap-cloud-developer-trial` is absent from the 23 public repositories
   of the `sapse` namespace and the Docker Hub API answers 404; SAP had a
   community mirror unpublished in May 2026 (the image is licensed for personal
-  use, not redistribution); and the older AS ABAP developer editions are
-  **withdrawn from Docker Hub AND from SAP CAL on 30 September 2026**, so the
-  CAL fallback this page used to recommend is going away too. If you already
+  use, not redistribution); and SAP announced the withdrawal of the older AS ABAP
+  developer editions **from Docker Hub AND from SAP CAL for 30 September 2026**:
+  check the CAL catalog before counting on that fallback. If you already
   hold an image, keep it: a `docker save` to an external disk is the only
   guaranteed continuity. What remains freely available, with an ordinary SAP
   account: the **SAP BTP trial** (90 days, ABAP environment with RAP and Fiori
@@ -43,8 +47,8 @@ API drives a genuine system. **Full step-by-step procedure: [ecc-validation.md](
 - **Pin the MAC address at creation** (`docker run --mac-address …`). The SAP
   hardware key derives from it, and since Docker 29 an unpinned container draws
   a new MAC at **every start**: the licence you requested yesterday is void this
-  morning. Measured on a second system: key `Y1778494144` unpinned,
-  `H0425704182` once pinned, then stable across a full stop/start cycle.
+  morning. Measured on a second system: the key changes while the address is
+  unpinned, then stays the same across a full stop/start cycle once it is pinned.
 - Enable scripting once the system is up:
   - Server: write the parameters into the **instance profile**
     (`/sapmnt/<SID>/profile/<SID>_D00_<host>`), not through `RZ11`. An `RZ11`
@@ -62,6 +66,13 @@ API drives a genuine system. **Full step-by-step procedure: [ecc-validation.md](
   `TimeoutError` and points you at connectivity, where there is nothing to find.
   Measured: 2.2 s on the first catalogue call, 0.1 s on the second. Replay
   before diagnosing.
+- **Warm the server up before a web run.** Right after a start, a page that loads
+  its SAPUI5 files one by one (an Overview Page: 226 files) opened about a hundred
+  ABAP contexts of 8 MB each and filled the 1.4 GB of extended memory of a trial
+  container: 18 to 20 files came back as HTTP 500 and the page never finished
+  drawing. The same page took 3.7 s once the server had its files in cache. Open
+  the heavy pages once, wait a minute, reload, then start the suites; and play one
+  suite at a time on such a container.
 - **Installing SAP GUI also provisions the RFC runtime** (observed 2026-08-27,
   SAP GUI 8.00). Its « SAP NWRFC x64 Shared » component puts `sapnwrfc.dll` and
   the `icu*50` libraries into `C:\Windows\System32`, so the prebuilt `pyrfc`
@@ -100,7 +111,7 @@ and tested entirely against public demo pages.
 |------|-----|------|
 | Validate the added logic now | `pytest tests/unit` (fake COM) | free, instant |
 | Real ECC GUI navigation | ABAP Platform Trial Docker (**discontinued by SAP, see above**) | free + your hardware |
-| Full S/4HANA scenarios | SAP CAL (30-day; the older ABAP editions leave CAL on 2026-09-30) | cloud hosting only |
+| Full S/4HANA scenarios | SAP CAL (30-day; withdrawal of the older ABAP editions announced for 2026-09-30) | cloud hosting only |
 | Real Fiori launchpad, real IAS login | SAP BTP trial (90 days, **no SAP GUI**) | free, account required |
 | Real S/4HANA Cloud OData v2 and v4 | api.sap.com sandbox (API key in a header) | free, account required |
 | Fiori / web locators | OpenUI5 Demo Kit | free |

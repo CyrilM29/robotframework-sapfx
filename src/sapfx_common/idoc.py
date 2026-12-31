@@ -28,6 +28,8 @@ import ast
 import json
 from typing import Any, Mapping, Optional, Sequence
 
+from .idoc_profiles import technical_name
+
 #: Longueur maximale de ``EDIDD-SDATA`` (la donnée d'un segment).
 SDATA_LENGTH = 1000
 
@@ -333,13 +335,13 @@ def control_record(client: str, message_type: str, idoc_type: str,
     champs d'``EDIDC`` avant l'appel."""
     record = {
         "MANDT": str(client).strip(), "DIRECT": "1",
-        "MESTYP": str(message_type).strip(), "IDOCTP": str(idoc_type).strip(),
-        "RCVPOR": str(receiver_port).strip(),
-        "RCVPRT": str(receiver_partner_type).strip(),
-        "RCVPRN": str(receiver_partner).strip(),
-        "SNDPOR": str(sender_port).strip(),
-        "SNDPRT": str(sender_partner_type).strip(),
-        "SNDPRN": str(sender_partner).strip(),
+        "MESTYP": technical_name(message_type), "IDOCTP": technical_name(idoc_type),
+        "RCVPOR": technical_name(receiver_port),
+        "RCVPRT": technical_name(receiver_partner_type),
+        "RCVPRN": technical_name(receiver_partner),
+        "SNDPOR": technical_name(sender_port),
+        "SNDPRT": technical_name(sender_partner_type),
+        "SNDPRN": technical_name(sender_partner),
         "OUTMOD": str(output_mode).strip()}
     limits = {"MESTYP": 30, "IDOCTP": 30, "RCVPOR": 10, "RCVPRT": 2,
               "RCVPRN": 10, "SNDPOR": 10, "SNDPRT": 2, "SNDPRN": 10, "OUTMOD": 1}

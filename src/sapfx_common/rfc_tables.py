@@ -17,6 +17,7 @@ fausse le découpage de sa ligne ; choisir un délimiteur absent des données
 """
 from __future__ import annotations
 
+import difflib
 from typing import Any, Mapping, Sequence
 
 from sapfx_common import __version__ as _package_version
@@ -284,6 +285,25 @@ def _format_undelivered(table: str, fields: Sequence[str]) -> str:
             "demande." % (", ".join(fields), table))
 
 
+#: Les codes par lesquels ``RFC_READ_TABLE`` refuse un champ inconnu. Le premier
+#: accuse la table (« does not contain data »), qui a pourtant des lignes.
+_UNKNOWN_FIELD_CODES = ("TABLE_WITHOUT_DATA", "FIELD_NOT_VALID")
+
+
+def _format_unknown_fields(table: str, requested: Sequence[str], known: Sequence[str]) -> str:
+    """Les champs demandés que la table n'a pas, avec les plus proches de ceux
+    qu'elle a ; vide quand tous existent, ou quand on ne connaît pas les siens."""
+    names = [name for name in known if not name.startswith(".")]
+    missing = [name for name in requested if name not in names]
+    if not names or not missing:
+        return ""
+    close = [match for name in missing for match in difflib.get_close_matches(name, names)]
+    offered = ("Champs proches : %s" % ", ".join(dict.fromkeys(close)) if close
+               else "Ses champs : %s%s" % (", ".join(names[:20]), "..." if len(names) > 20 else ""))
+    return ("Cause : %s n'a pas de champ %s (elle peut très bien avoir des lignes). %s. "
+            "Remède : corriger fields." % (table, ", ".join(missing), offered))
+
+
 def _et_data_unsafe_fields(result: Mapping[str, Any]) -> list[str]:
     """Les champs du résultat qu'``ET_DATA`` mettrait en forme de façon
     irréversible (décimaux, dates, heures) : ``CHAMP (type)``."""
@@ -386,9 +406,9 @@ def job_wait_verdict(counts: Mapping[str, int]) -> dict[str, Any]:
     ``{"state": "missing"|"aborted"|"waiting"|"done", "detail": str}``.
 
     ``aborted`` prime (au moins un run annulé = échec à remonter), puis
-    ``waiting`` (un run encore dans le pipeline P/S/Y/R), puis ``done``
-    (au moins un ``F`` et plus rien en attente). ``missing`` = aucune ligne :
-    le job n'existe pas (encore) sous ce nom.
+    ``waiting`` (un run encore dans le pipeline P/S/Y/R, ou un statut inconnu
+    de la carte), puis ``done`` (des ``F`` et rien d'autre). ``missing`` =
+    aucune ligne : le job n'existe pas (encore) sous ce nom.
 
     Exemple :
     | ${grouped}=    Group Job Statuses    ${rows}
@@ -407,7 +427,7 @@ def job_wait_verdict(counts: Mapping[str, int]) -> dict[str, Any]:
     if any(counts.get(status) for status in PENDING_JOB_STATUSES):
         return {"state": "waiting",
                 "detail": "Job encore dans le pipeline : %s." % described}
-    if counts.get("F"):
+    if set(counts) == {"F"}:
         return {"state": "done", "detail": "Terminé : %s." % described}
     return {"state": "waiting",
             "detail": "Statuts inattendus, on continue d'attendre : %s." % described}

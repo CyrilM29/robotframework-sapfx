@@ -255,7 +255,9 @@ def expected_mismatches(identity: Mapping[str, Any],
 # trois chiffres, un dynpro s'écrit ``PROGRAMME/NNNN``).
 _SYSTEM_AND_CLIENT = re.compile(r"\b([A-Z0-9]{3})\s*\((\d{3})\)")
 _THREE_DIGITS = re.compile(r"\b(\d{3})\b")
-_DYNPRO = re.compile(r"\b([A-Z0-9_/]+)/(\d{3,4})\b")
+# Sans `\b` devant : il laisserait tomber le `/` initial d'un programme de namespace
+# (`/IWFND/R_MGW_REGISTRATION/0100`).
+_DYNPRO = re.compile(r"(?<![A-Z0-9_/])([A-Z0-9_/]+)/(\d{3,4})\b")
 
 
 def webgui_identity(texts: Mapping[str, Any]) -> dict[str, str]:

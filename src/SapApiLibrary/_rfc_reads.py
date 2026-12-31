@@ -36,37 +36,45 @@ class RfcReadKeywords(XbpSessionMixin):
                               tcode: Optional[str] = None,
                               include_items: bool = True,
                               rowcount: int = 0) -> list[dict[str, Any]]:
-        """Lit les *documents de modification* (CDHDR, postes CDPOS) d'une
-        classe d'objet : l'assertion d'audit « la modification a bien été
-        journalisée », sans écran. Retourne une liste d'en-têtes JSON-safe
-        (``OBJECTCLAS``, ``OBJECTID``, ``CHANGENR``, ``USERNAME``, ``UDATE``,
-        ``UTIME``, ``TCODE``, ``CHANGE_IND``), chacun portant ses postes sous
-        ``items`` (``TABNAME``, ``FNAME``, ``CHNGIND``, ``VALUE_NEW``,
-        ``VALUE_OLD``) quand ``include_items`` est vrai.
+        """Lit l'historique des modifications d'un objet SAP : qui a changé quoi, quand et par quelle
+        transaction.
 
-        ``object_class`` est la classe de documents (``IDENTITY``,
-        ``ADRESSE``, ``MATERIAL`` …), ``object_id`` / ``username`` / ``tcode``
-        restreignent, ``date_from`` (``YYYYMMDD`` ou ``YYYY-MM-DD``) borne
-        dans le temps, ``rowcount`` plafonne les EN-TÊTES lus.
+        SAP écrit un document de modification quand on change certains objets, un partenaire ou un
+        article par exemple. À prendre pour prouver qu'une modification a laissé sa trace. `Filter
+        Change Documents` filtre ensuite le résultat.
 
-        Piège encodé, payé live (A4H, 2026-08-29) : une projection CDPOS
-        portant ``VALUE_NEW`` ET ``VALUE_OLD`` (254 caractères chacun) dépasse
-        le tampon de 512 octets de ``RFC_READ_TABLE`` et sort en
-        ``DATA_BUFFER_EXCEEDED`` (AD/E/559), code qui ne nomme pas la cause.
-        Les postes sont donc lus en DEUX projections fusionnées sur la clé
-        (``sapfx_common.rfc_reads.merge_change_items``). NB : sur un ECC
-        classique pré-S/4, CDPOS vit dans le cluster CDCLS et n'est pas
-        lisible par ``RFC_READ_TABLE`` ; sur S/4 (mesuré : release 754) les
-        deux tables sont transparentes.
+        Arguments :
+        - ``object_class`` : la famille d'objets : ``BUPA_BUP`` pour un partenaire, ``MATERIAL``
+          pour un article.
+        - ``object_id`` : l'objet, avec ses zéros de tête : ``0000000001``. Toujours le donner quand
+          on le connaît : sans lui ni aucun autre critère, toute la famille est lue. Respecter ses
+          majuscules et ses minuscules.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``username`` et ``tcode`` : ne garder qu'un utilisateur ou une transaction.
+        - ``date_from`` : ne rien lire avant cette date, ``AAAAMMJJ`` ou ``AAAA-MM-JJ``.
+        - ``include_items`` : faux pour se passer du détail des champs.
+        - ``rowcount`` : le nombre de documents au plus ; 0 les lit tous.
+
+        Rend une liste de documents, vide quand rien ne correspond. Chacun porte ``CHANGENR`` (son
+        numéro), ``USERNAME``, ``UDATE``, ``UTIME``, ``TCODE``, ``OBJECTCLAS``, ``OBJECTID``,
+        ``CHANGE_IND`` et ``items``, le détail. Un élément du détail porte la table (``TABNAME``),
+        la clé de la ligne (``TABKEY``), le champ (``FNAME``), le geste (``CHNGIND``) et les deux
+        valeurs (``VALUE_OLD``, ``VALUE_NEW``).
+
+        Sur un SAP ECC, le détail est rangé dans une table que ce canal ne sait pas lire : si la
+        lecture échoue, passer ``include_items=False``.
 
         Exemple :
         | ${documents}=    `Read Change Documents`    BUPA_BUP    object_id=0000000001    alias=a4h
         | Should Not Be Empty    ${documents}
         """
+        # les postes sont lus en deux projections parce que VALUE_NEW et VALUE_OLD ensemble
+        # dépassent le tampon de 512 octets de RFC_READ_TABLE (DATA_BUFFER_EXCEEDED, AD/E/559), un
+        # code qui ne nomme pas la cause.
+        family = str(object_class).strip().upper()
         options = rfc_reads.build_options([
-            ("OBJECTCLAS", str(object_class).strip()),
-            ("OBJECTID", object_id), ("USERNAME", username),
-            ("TCODE", tcode)])
+            ("OBJECTCLAS", family), ("OBJECTID", object_id),
+            ("USERNAME", rfc_reads.sap_name(username)), ("TCODE", rfc_reads.sap_name(tcode))])
         if date_from is not None:
             rfc_reads.append_clause(options, "UDATE GE '%s'"
                                     % rfc_reads.normalize_date(date_from, "date_from"))
@@ -76,15 +84,17 @@ class RfcReadKeywords(XbpSessionMixin):
             alias=alias, options=options, rowcount=int(rowcount))
         if not _as_bool(include_items) or not headers:
             return rfc_reads.attach_change_items(headers, [])
-        item_options = rfc_reads.build_options([
-            ("OBJECTCLAS", str(object_class).strip()),
-            ("OBJECTID", object_id)])
-        key_fields = ["CHANGENR", "TABNAME", "TABKEY", "FNAME", "CHNGIND"]
-        new_rows = self.read_rfc_table("CDPOS", key_fields + ["VALUE_NEW"],
-                                       alias=alias, options=item_options)
-        old_rows = self.read_rfc_table("CDPOS", key_fields + ["VALUE_OLD"],
-                                       alias=alias, options=item_options)
-        items = rfc_reads.merge_change_items(new_rows, old_rows)
+        # sans l'objet mais avec un autre critère, seuls les postes des documents retenus : lire
+        # ceux de toute la famille pour n'en garder que quelques-uns peut durer des minutes
+        narrowed = object_id is None and (len(options) > 1 or int(rowcount) > 0)
+        numbers = list(dict.fromkeys(h["CHANGENR"] for h in headers)) if narrowed else None
+        key_fields = list(rfc_reads.CHANGE_ITEM_KEY)
+        items: list[dict[str, str]] = []
+        for item_options in rfc_reads.change_item_options(family, object_id, numbers):
+            new_rows, old_rows = (
+                self.read_rfc_table("CDPOS", [*key_fields, value], alias=alias, options=item_options)
+                for value in ("VALUE_NEW", "VALUE_OLD"))
+            items += rfc_reads.merge_change_items(new_rows, old_rows)
         return rfc_reads.attach_change_items(headers, items)
 
     def filter_change_documents(self, documents: Any, since: Any = None,
@@ -92,18 +102,35 @@ class RfcReadKeywords(XbpSessionMixin):
                                 table: Any = None, key_suffix: Any = None,
                                 fields: OptionalNameListInput = None, indicator: Any = None,
                                 all_fields: bool = False) -> list[dict[str, Any]]:
-        """Filtre des documents rendus par `Read Change Documents`, HORS
-        ligne : le constat d'audit « un document POSTÉRIEUR à ``since``
-        journalise tel poste », sans ``Evaluate`` dans la suite.
+        """Ne garde, parmi des documents de modification déjà lus, que ceux qui portent le changement
+        cherché.
 
-        En-tête : ``since`` (numéro de document, comparaison numérique),
-        ``tcode``, ``change_ind``. Postes : ``table``, ``key_suffix`` (la clé
-        CDPOS commence par le mandant, d'où un SUFFIXE), ``fields`` (liste ou
-        chaîne à virgules), ``indicator`` (``I`` / ``U`` / ``E`` / ``D``) ;
-        ``all_fields=True`` exige que TOUS les ``fields`` soient journalisés
-        (le retrait d'une ligne porte ``VALID_FROM`` ET ``VALID_TO`` en
-        ``E``). Rend la liste des documents retenus. Aussi
-        `Latest Change Number`, le point de départ d'un tel constat.
+        À poser après `Read Change Documents`. Le filtrage se fait dans le test, sans nouvel appel à
+        SAP.
+
+        Arguments :
+        - ``documents`` : la liste rendue par `Read Change Documents`.
+        - ``since`` : un numéro de document ; seuls les suivants sont gardés. `Latest Change Number`
+          le donne avant le geste.
+        - ``tcode`` : la transaction qui a fait le changement.
+        - ``change_ind`` : l'indicateur du document lui-même (``CHANGE_IND``), ``U`` pour une mise à
+          jour.
+        - ``table`` : la table modifiée, ``BUT000`` par exemple.
+        - ``key_suffix`` : la fin de la clé de la ligne modifiée. La clé commence par le mandant,
+          donc on compare sa fin.
+        - ``fields`` : les champs modifiés, en liste ou séparés par des virgules ; un seul d'entre
+          eux suffit.
+        - ``indicator`` : le geste sur la ligne : ``I`` pour un ajout, ``U`` pour une modification,
+          ``D`` ou ``E`` pour une suppression.
+        - ``all_fields`` : vrai pour exiger que tous les champs de ``fields`` aient été modifiés.
+
+        Rend la liste des documents retenus, chacun avec son détail complet. ``table``,
+        ``key_suffix``, ``fields`` et ``indicator`` doivent être vrais pour une même ligne du
+        détail.
+
+        Le keyword n'échoue pas quand rien ne correspond : il rend une liste vide, à vérifier par
+        ``Should Not Be Empty``. Des documents lus avec ``include_items=False`` n'ont pas de détail,
+        et ces quatre critères ne trouvent alors rien.
 
         Exemple :
         | ${documents}=    `Read Change Documents`    BUPA_BUP    object_id=0000000001    alias=a4h
@@ -117,8 +144,18 @@ class RfcReadKeywords(XbpSessionMixin):
             all_fields=_as_bool(all_fields))
 
     def latest_change_number(self, documents: Any) -> int:
-        """Le plus grand numéro parmi des documents de `Read Change
-        Documents`, 0 s'il n'y en a aucun. Hors ligne.
+        """Rend le numéro du document de modification le plus récent d'une liste.
+
+        SAP numérote ses documents de modification dans l'ordre. Prendre ce numéro avant le geste à
+        vérifier, relire les documents après, puis le passer à `Filter Change Documents` dans
+        ``since`` : il ne reste que ce que le geste a produit. Comparer des heures obligerait à
+        tenir compte de l'écart entre l'horloge du poste et celle du serveur.
+
+        Arguments :
+        - ``documents`` : la liste rendue par `Read Change Documents`. Elle peut être vide.
+
+        Rend un nombre entier, 0 quand la liste est vide : dans ce cas, tous les documents lus
+        ensuite seront nouveaux.
 
         Exemple :
         | ${documents}=    `Read Change Documents`    BUPA_BUP    object_id=0000000001    alias=a4h
@@ -135,38 +172,38 @@ class RfcReadKeywords(XbpSessionMixin):
                         date_from: Optional[str] = None,
                         include_history: bool = False,
                         rowcount: int = 0) -> dict[str, Any]:
-        """Lit le *statut des IDocs* (EDIDC) et le juge par CODE : le test
-        d'intégration classique (« l'IDoc est parti / a été intégré »), sans
-        écran WE02. Retourne ``{"idocs": [...], "counts": {...}}`` : chaque
-        IDoc porte ``DOCNUM``, ``STATUS``, sa ``category`` (``success`` /
-        ``error`` / ``in_progress`` / ``unmapped``), ``DIRECT``, ``MESTYP``,
-        ``IDOCTP``, partenaires et horodatage ; ``counts`` compte par
-        catégorie, toutes présentes même à zéro.
+        """Dit où en sont des IDocs : partis, reçus, en erreur ou en cours.
 
-        Le barème est un ensemble EXPLICITE de statuts standard
-        (``sapfx_common.rfc_reads.IDOC_STATUS_CATEGORIES``) : un statut hors
-        barème est ``unmapped`` et n'est JAMAIS un succès, le même repli sûr
-        que l'attente des jobs de fond. On juge le code numérique, jamais le
-        texte localisé de TEDS1 (convention n°3).
+        Un IDoc est un message que SAP échange avec un autre système, une commande ou une facture
+        par exemple. Son avancement est un code à deux chiffres, que le keyword lit et classe. Pour
+        attendre qu'un IDoc arrive à destination, prendre `Wait For Idoc Status`.
 
-        ``message_type`` / ``idoc_type`` / ``direction`` (``1`` sortant, ``2``
-        entrant), ``date_from`` / ``docnum`` restreignent ; ``include_history``
-        accroche à chaque IDoc son historique EDIDS sous ``history`` (une
-        clause ``OR`` par numéro trouvé) ; chaque enregistrement porte le
-        statut, l'origine, le message par IDENTIFIANT, ses paramètres, le TID
-        qui relie un sortant à son entrant et l'utilisateur. NB : les images
-        du banc ne portent aucun IDoc à la livraison ; le barème est verrouillé
-        hors SAP et éprouvé live depuis la fiche scénario 8 (2026-10-01), qui
-        a mesuré 01, 30, 03 sur un sortant et 50, 64, 62, 53, 51, 56 sur un
-        entrant.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`). C'est le
+          premier argument : nommer tous les autres, ``docnum=5`` par exemple.
+        - ``docnum`` : le numéro d'un IDoc, avec ou sans ses zéros de tête.
+        - ``message_type`` et ``idoc_type`` : le type de message et le type d'IDoc.
+        - ``direction`` : ``1`` pour les IDocs sortants, ``2`` pour les entrants.
+        - ``date_from`` : ne rien lire avant cette date, ``AAAAMMJJ`` ou ``AAAA-MM-JJ``.
+        - ``include_history`` : vrai pour ajouter à chaque IDoc la suite de ses statuts, sous
+          ``history``.
+        - ``rowcount`` : le nombre d'IDocs au plus ; 0 les lit tous.
+
+        Rend un dictionnaire à deux entrées. ``idocs`` est la liste trouvée : numéro (``DOCNUM``),
+        statut (``STATUS``), sens, type, partenaires, date, et ``category``. ``counts`` donne le
+        nombre d'IDocs par catégorie : ``success``, ``error``, ``in_progress``, ou ``unmapped`` pour
+        un code que la bibliothèque ne connaît pas et ne compte donc jamais comme un succès.
+
+        Quand aucun IDoc ne correspond, le keyword n'échoue pas : vérifier que ``idocs`` n'est pas
+        vide avant de conclure que ``counts`` ne porte aucune erreur.
 
         Exemple :
         | ${status}=    `Get Idoc Status`    alias=a4h    docnum=5    include_history=True
         | Should Be Equal    ${status}[idocs][0][STATUS]    03
         """
         options = rfc_reads.build_options([
-            ("DOCNUM", docnum), ("MESTYP", message_type),
-            ("IDOCTP", idoc_type), ("DIRECT", direction)])
+            ("DOCNUM", docnum), ("MESTYP", rfc_reads.sap_name(message_type)),
+            ("IDOCTP", rfc_reads.sap_name(idoc_type)), ("DIRECT", direction)])
         if date_from is not None:
             rfc_reads.append_clause(options, "CREDAT GE '%s'"
                                     % rfc_reads.normalize_date(date_from, "date_from"))
@@ -204,32 +241,43 @@ class RfcReadKeywords(XbpSessionMixin):
                              date_from: Optional[str] = None,
                              with_problems_only: bool = False,
                              rowcount: int = 0) -> dict[str, Any]:
-        """Lit les *journaux applicatifs* (BALHDR, transaction SLG1 sans
-        écran) : ce qu'écrivent les traitements. Retourne ``{"headers":
-        [...], "totals": {...}}`` : chaque en-tête porte l'objet, le
-        sous-objet, le numéro externe, l'auteur, l'horodatage, le programme
-        et ses COMPTES de messages par sévérité (``total``, ``abort``,
-        ``error``, ``warning``, ``info``, ``success``, convertis en entiers
-        depuis les NUMC ``"000004"``) ; ``totals`` agrège.
+        """Compte les erreurs et les avertissements que des traitements SAP ont écrits dans le journal
+        d'application.
 
-        L'assertion est locale-safe par construction : on juge des COMPTES
-        par type de message, jamais des textes (convention n°3). Les textes
-        eux-mêmes vivent dans BALDAT sous forme compressée, illisible par
-        ``RFC_READ_TABLE`` : ce keyword dit COMBIEN et de quelle sévérité,
-        l'écran SLG1 reste la loupe pour lire le détail d'un journal désigné
-        par son ``LOGNUMBER``.
+        Beaucoup de programmes SAP y rangent leurs messages ; on le lit à l'écran par la transaction
+        SLG1. À prendre après un traitement pour vérifier qu'il n'a rien signalé. Le keyword donne
+        le nombre de messages par gravité, pas leur texte : pour le lire, ouvrir SLG1 avec le numéro
+        du journal.
 
-        ``with_problems_only`` ne rapporte que les journaux portant au moins
-        une erreur ou un abandon ; ``date_from`` borne dans le temps,
-        ``rowcount`` plafonne.
+        Arguments :
+        - ``log_object`` et ``subobject`` : le domaine du journal et son sous-domaine, comme dans
+          SLG1.
+        - ``external_number`` : l'identifiant que le programme donne à son journal, avec ses
+          majuscules et ses minuscules.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``user`` : l'utilisateur qui a lancé le traitement.
+        - ``date_from`` : ne rien lire avant cette date, ``AAAAMMJJ`` ou ``AAAA-MM-JJ``.
+        - ``with_problems_only`` : vrai pour ne garder que les journaux avec une erreur ou un
+          abandon.
+        - ``rowcount`` : le nombre de journaux au plus ; 0 les lit tous.
+
+        Rend un dictionnaire à deux entrées. ``headers`` est la liste des journaux : numéro
+        (``LOGNUMBER``), domaine, date, heure, auteur, programme, et ses nombres de messages
+        ``total``, ``abort``, ``error``, ``warning``, ``info`` et ``success``. ``totals`` additionne
+        ces nombres.
+
+        Zéro erreur peut aussi vouloir dire qu'aucun journal n'a été trouvé : vérifier d'abord que
+        ``headers`` n'est pas vide.
 
         Exemple :
         | ${logs}=    `Read Application Log`    log_object=RSTT    alias=a4h    rowcount=3
         | Should Not Be Empty    ${logs}[headers]
         """
+        # les textes des messages sont compressés dans BALDAT, illisibles par RFC_READ_TABLE ; le
+        # keyword ne rend donc que des comptes.
         options = rfc_reads.build_options([
-            ("OBJECT", log_object), ("SUBOBJECT", subobject),
-            ("EXTNUMBER", external_number), ("ALUSER", user)])
+            ("OBJECT", rfc_reads.sap_name(log_object)), ("SUBOBJECT", rfc_reads.sap_name(subobject)),
+            ("EXTNUMBER", external_number), ("ALUSER", rfc_reads.sap_name(user))])
         if date_from is not None:
             rfc_reads.append_clause(options, "ALDATE GE '%s'"
                                     % rfc_reads.normalize_date(date_from, "date_from"))
@@ -249,33 +297,34 @@ class RfcReadKeywords(XbpSessionMixin):
     def get_job_log(self, jobname: str, jobcount: str,
                     alias: str = "default",
                     external_user: Optional[str] = None) -> list[dict[str, str]]:
-        """Lit le *journal d'un job de fond* (le complément de `Wait For
-        Background Job`, qui n'a que le statut TBTCO) : lignes JSON-safe
-        avec identifiant de message (``MSGID`` / ``MSGNO``, le critère stable),
-        horodatage et texte pour le lecteur.
+        """Lit le journal d'un job de fond : les messages écrits pendant son exécution.
 
-        Passe par la chaîne *XBP*, l'interface officielle des ordonnanceurs
-        externes : ``BAPI_XMI_LOGON`` (interface ``XBP`` 3.0) puis
-        ``BAPI_XBP_JOB_JOBLOG_READ`` (table ``JOB_PROTOCOL``), chaque étape
-        jugée par TYPE de BAPIRET2, et ``BAPI_XMI_LOGOFF`` TOUJOURS exécuté
-        (une session XMI orpheline reste ouverte côté serveur, même hygiène
-        que les connexions). Depuis le 2026-10-01 la session XBP est PARTAGÉE
-        (``_xbp.py``) : une session déjà ouverte sur la connexion
-        (``XM/E/022`` au logon) est réutilisée au lieu de faire échouer la
-        lecture, et seule une session ouverte ici est refermée. Pourquoi pas
-        ``BP_JOBLOG_READ`` : mesuré live (A4H, 2026-08-29), ce module sort en
-        ``CALL_FUNCTION_NOT_REMOTE``, il n'est pas appelable à distance.
+        Un job de fond est un programme que SAP exécute sans écran (transaction SM37). Son journal
+        dit comment l'exécution s'est passée, et pourquoi elle a échoué. Le résultat imprimé du
+        programme est ailleurs : `Read Job Spool`. Pour attendre la fin du job, prendre `Wait For
+        Background Job`.
 
-        ``external_user`` est le nom d'utilisateur externe annoncé à XBP
-        (défaut : l'utilisateur de la connexion RFC). ``jobcount`` désigne le
-        RUN exact ; il se lit dans TBTCO (`Read Rfc Table`) ou dans
-        `Find Background Job Cases`.
+        Arguments :
+        - ``jobname`` : le nom du job.
+        - ``jobcount`` : le numéro de l'exécution. Un même nom de job a souvent tourné plusieurs
+          fois ; `Get Background Job Run` donne ce numéro.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le nom que SAP note comme demandeur de la lecture. Sans lui,
+          l'utilisateur de la connexion.
+
+        Rend une liste de dictionnaires, un par message, dans l'ordre du journal, avec la date,
+        l'heure, le texte et l'identifiant du message. Vérifier cet identifiant (``MSGID`` et
+        ``MSGNO``) : le texte change avec la langue.
+
+        Échoue si cette exécution n'existe pas.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_130542    alias=a4h
         | ${log}=    `Get Job Log`    ${run}[jobname]    ${run}[jobcount]    alias=a4h
         | Should Not Be Empty    ${log}
         """
+        # BP_JOBLOG_READ n'est pas appelable à distance (CALL_FUNCTION_NOT_REMOTE), d'où la chaîne
+        # XBP.
         external_user = self._xbp_external_user(alias, external_user)
         with self._xbp_session(alias):
             result = self.call_bapi(

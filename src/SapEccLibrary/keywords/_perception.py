@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from pythoncom import com_error
 
 from sapfx_common.com_safety import describe_com_failure, is_wrong_thread_error
-from sapfx_common.object_tree import OBJECT_TREE_PROPERTIES, ScreenElement, flatten_object_tree
+from sapfx_common.object_tree import (
+    OBJECT_TREE_PROPERTIES,
+    ScreenElement,
+    flatten_object_tree,
+    label_role,
+)
 from sapfx_common.perception_diff import diff_perception
 
 
@@ -41,17 +46,46 @@ _TRUTHY = ("1", "true", "yes", "on")
 
 # Le keyword qui sait LIRE chaque sous-type de shell : la matière du refus
 # actionnable de `Get Value` sur un shell.
+# Une propriété que le contrôle n'a pas : la liaison dynamique de pywin32 lève aussi IndexError
+# (``Tooltip`` du champ de commande, ``Changeable`` de la barre de titre, mesuré sur a4h).
+_NO_PROPERTY = (AttributeError, IndexError, com_error)
+
+
 def _safe(node, attr):
     try:
         return getattr(node, attr)
-    except (AttributeError, com_error):
+    except _NO_PROPERTY:
         return ""
+
+
+# Les contrôles auxquels SAP attache un libellé.
+_LABELLED_TYPES = ("GuiTextField", "GuiCTextField", "GuiPasswordField", "GuiComboBox",
+                   "GuiCheckBox", "GuiRadioButton")
+
+
+def _label_role(node):
+    """Ce que SAP dit d'un champ texte verrouillé ; aucun aller-retour pour le reste."""
+    if _safe(node, "Type") != "GuiTextField" or _safe(node, "Changeable"):
+        return None
+    return label_role("GuiTextField", False, _safe(node, "IsLeftLabel"),
+                      _safe(node, "IsOField"), _safe(node, "LeftLabel"))
+
+
+def _left_label_id(node):
+    """L'identifiant du libellé que SAP attache à un champ. ``GetObjectTree`` rend cet
+    identifiant, la marche COM l'objet lui-même."""
+    if _safe(node, "Type") not in _LABELLED_TYPES:
+        return ""
+    label = _safe(node, "LeftLabel")
+    if not label or isinstance(label, str):
+        return _relative_id(label)
+    return _relative_id(str(_safe(label, "Id") or ""))
 
 
 def _safe_int(node, attr):
     try:
         value = getattr(node, attr)
-    except (AttributeError, com_error):
+    except _NO_PROPERTY:
         return None
     try:
         return int(value)
@@ -64,8 +98,8 @@ def _relative_id(full_id):
     return _SESSION_PREFIX.sub("", full_id or "")
 
 
-def _replace_id(element, new_id):
-    return _dc_replace(element, id=new_id)
+def _replace_id(element, new_id, left_label=""):
+    return _dc_replace(element, id=new_id, left_label=left_label)
 
 
 def _walk(node):
@@ -147,7 +181,7 @@ class PerceptionKeywords:
                 # transitoire : repli sur la marche, on retentera
             else:
                 relative = [
-                    _replace_id(el, _relative_id(el.id))
+                    _replace_id(el, _relative_id(el.id), _relative_id(el.left_label))
                     for el in elements if _relative_id(el.id)
                 ]
                 if relative:
@@ -165,6 +199,8 @@ class PerceptionKeywords:
                 height=_safe_int(element, "Height"),
                 subtype=(str(_safe(element, "SubType") or "").strip()
                          if _safe(element, "Type") == "GuiShell" else ""),
+                names_a_field=_label_role(element),
+                left_label=_left_label_id(element),
             )
             for element in _walk(window)
             for eid in [_relative_id(_safe(element, "Id"))]
@@ -198,75 +234,68 @@ class PerceptionKeywords:
         return "# screen %(program)s/%(transaction)s/%(screen_number)s" % screen
 
     def get_current_screen(self):
-        """Identité TECHNIQUE de l'écran actif, sous forme de dictionnaire
-        JSON-safe : ``program``, ``transaction`` et ``screen_number`` (le
-        numéro de dynpro, en chaîne : ``"100"``).
+        """Dit quel écran SAP est affiché, par son programme, sa transaction et son numéro.
 
-        C'est l'ancre locale-safe d'un écran, jamais son titre, qui est
-        traduit. La même information figure sur la première ligne de
-        `Get Screen Signature` ; la découper en texte casse sur un programme
-        d'espace de noms (``/IWFND/…`` porte des barres obliques), d'où ce
-        keyword, promu d'un page object le 2026-09-29.
+        Ces trois noms techniques sont les mêmes dans toutes les langues de connexion, alors que le
+        titre de la fenêtre est traduit. C'est la bonne façon de reconnaître un écran dans un test.
+        Pour attendre un écran et faire échouer le test s'il n'arrive pas, prendre `Current Screen
+        Should Be` ; pour voir ce qu'il contient, `Get Screen Signature`.
 
-        Une session illisible échoue (``ScreenUnreadableError``) au lieu de
-        rendre des champs vides en succès.
+        Rend un dictionnaire de textes :
+        - ``program`` : le programme ABAP qui affiche l'écran, ``SAPLSETB`` par exemple ;
+        - ``transaction`` : le code de la transaction, ``SE16`` ;
+        - ``screen_number`` : le numéro de l'écran dans ce programme, ``230``.
+
+        Quand une fenêtre est ouverte par-dessus l'écran principal, c'est elle que décrit la
+        réponse. Le keyword lit l'écran à l'instant même : après un geste, attendre d'abord avec
+        `Wait Until Busy Done`. Échoue quand aucune session n'est ouverte ou qu'elle ne répond plus.
 
         Exemple :
         | ${screen}=    `Get Current Screen`
         | Should Be Equal    ${screen}[program]    SAPLSETB
         | Should Be Equal    ${screen}[screen_number]    230
         """
+        # découper en texte la première ligne de la signature casse sur un programme d'espace de
+        # noms (``/IWFND/...`` porte des barres obliques).
         return self._screen_info()
 
     def get_screen_signature(self, mode: Literal["full", "diff", "semantic"] = "full", include_geometry: bool = False,
                              pair_renames: bool = False):
-        """Retourne une vue texte de l'écran SAP GUI actif, ligne par ligne.
+        """Liste les éléments de l'écran SAP affiché, avec l'identifiant, le type et le texte de
+        chacun.
 
-        Première ligne : ``# screen <Program>/<Transaction>/<ScreenNumber>``.
-        Puis une ligne par contrôle : ``<id relatif>\\t<Type>\\t<texte>``. Les champs
-        éditables (saisie, cases, radios, listes) sont préfixés ``* `` pour qu'un
-        agent les repère immédiatement.
+        C'est par lui qu'on trouve l'identifiant d'un champ ou d'un bouton : amener SAP sur l'écran
+        voulu, au besoin à la main avec `Attach To Open Session`, passer le résultat à ``Log``,
+        chercher dans le journal le texte qu'on lit à l'écran, et recopier l'identifiant de sa ligne
+        dans `Click Element` ou `Input Text`. La vue sert aussi à comprendre pourquoi un élément
+        reste introuvable.
 
-        ``mode=diff`` retourne le *différentiel* depuis l'appel précédent de ce
-        keyword sur cette instance (lignes ``- `` disparues / ``+ `` apparues,
-        inchangé résumé en ``= N unchanged line(s)``) : après une action, c'est
-        « ce qui a changé » qui intéresse l'agent, pour une fraction des tokens.
-        Le premier appel en diff retourne la vue complète (rien à comparer).
-        L'écran est TOUJOURS relu en entier (jamais de cache d'état) ; seul le
-        rendu diffère. ``pair_renames=True`` (avec ``mode=diff``) active le
-        *diff intelligent* : les lignes disparues/apparues dont les ids se
-        ressemblent (scoring de ``sapfx_common.healing``) sont appariées en
-        ``~ ancien -> nouveau`` : un sous-écran renuméroté se lit comme un
-        renommage, pas comme deux blocs de lignes.
+        Arguments :
+        - ``mode`` : ``full``, par défaut, donne tout. ``semantic`` ne garde que les champs
+          modifiables, les boutons et les onglets, avec le libellé à donner aux keywords ``By
+          Label`` (``?`` s'il n'y en a pas de sûr). ``diff`` donne ce qui a changé dans cette
+          session depuis l'appel précédent.
+        - ``include_geometry`` : ``True`` ajoute la position et la taille, ``@gauche,haut LxH``, en
+          pixels.
+        - ``pair_renames`` : avec ``diff``, ``True`` réunit sur une ligne ``~ ancien -> nouveau`` un
+          élément dont seul l'identifiant a changé.
 
-        ``mode=semantic`` retourne la vue *formulaire* de l'écran : une ligne
-        par cible actionnable (champ modifiable ou bouton/onglet) portant son
-        localisateur humain *vérifié* (émis seulement s'il re-résout vers ce
-        seul élément, sinon ``?``), l'id technique, le type et la valeur
-        courante : ``* Table Name\\twnd[0]/usr/ctxtDATABROWSE-TABLENAME\\t
-        GuiCTextField\\t= T000``. C'est la perception la plus directement
-        actionnable pour un agent (chaque ligne se rejoue en ``Fill Field By
-        Label`` ou ``Click Button By Label``, ou par id) et la moins chère en
-        tokens. Cette vue ne participe pas à la mémoire du ``mode=diff``.
+        Rend un texte. La première ligne nomme l'écran : ``# screen SAPLSETB/SE16/230``, soit
+        programme, transaction et numéro. Puis une ligne par élément, colonnes séparées par des
+        tabulations. Une étoile signale un champ qu'on peut remplir ; un champ protégé n'en a pas.
+        En ``diff``, ``-`` marque ce qui a disparu et ``+`` ce qui est arrivé.
 
-        ``include_geometry=True`` ajoute une 4e colonne ``@gauche,haut LxH``
-        (coordonnées écran) aux contrôles qui en ont, utile pour situer un
-        champ ou déboguer un localisateur par libellé. Le format par défaut à
-        3 colonnes reste inchangé (contrat du filtrage rf-mcp).
-
-        La lecture passe par le chemin rapide ``GetObjectTree`` quand l'API est
-        disponible (un appel COM au lieu d'un par contrôle), avec repli
-        automatique sur la marche COM historique : voir ``_screen_elements``.
-
-        Lecture seule et indépendant de la locale (on n'expose que types et ids,
-        pas de message localisé). C'est le keyword de perception consommé par le
-        plugin rf-mcp pour que l'agent *voie* l'écran avant d'agir.
+        Une grille ou un arbre tient sur une ligne : `Read Grid` et `Read Tree Nodes` lisent leur
+        contenu. Seule la fenêtre active est décrite ; un dialogue ouvert cache donc l'écran
+        principal. Échoue quand la session ne répond pas.
 
         Exemple :
         | ${screen}=    `Get Screen Signature`
         | Should Contain    ${screen}    SAPLSETB/SE16/230
         | Should Contain    ${screen}    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
         """
+        # le format par défaut à trois colonnes est un contrat, le filtrage du plugin rf-mcp le lit
+        # ; la vue ``semantic`` n'entre pas dans la mémoire de ``diff``.
         header = self._screen_header()
 
         mode_normalized = str(mode).strip().lower()
@@ -278,7 +307,7 @@ class PerceptionKeywords:
         with_geometry = str(include_geometry).strip().lower() in _TRUTHY
         lines = [header]
         for element in elements:
-            mark = "* " if element.type in _EDITABLE_TYPES else "  "
+            mark = "* " if element.type in _EDITABLE_TYPES and element.changeable else "  "
             line = "%s%s\t%s\t%s" % (mark, element.id, element.display_type,
                                      (element.text or "").strip())
             if with_geometry and element.left is not None and element.top is not None:
@@ -305,47 +334,68 @@ class PerceptionKeywords:
     # (dernière perception de l'instance) et re-vérifiées avant chaque action.
 
     def get_open_windows(self):
-        """Retourne la pile de *fenêtres ouvertes* de la session : une liste de
-        dicts JSON-safe ``{id, type, title, modal}`` dans l'ordre de la session
-        (``wnd[0]`` d'abord ; ``modal`` vaut ``True`` pour les ``GuiModalWindow``).
+        """Liste les fenêtres ouvertes dans la session SAP, de l'écran principal à celle du dessus.
 
-        C'est le garde-fou du piège constaté live sur SESSION_MANAGER :
-        ``Run Transaction`` peut rapporter un succès (``Info.Transaction`` porte
-        déjà le tcode) alors qu'un *modal d'erreur est resté affiché* et
-        neutralise le champ OK-code. Vérifier ``modal`` ici (ou ``modal_open``
-        dans l'état applicatif rf-mcp, qui appelle ce keyword) avant d'enchaîner.
-        Lecture seule, indépendant de la locale (le titre est du contexte humain,
-        jamais une ancre d'assertion). Une fenêtre illisible est ignorée ; une
-        SESSION illisible lève :class:`ScreenUnreadableError` (une liste vide
-        en succès ferait conclure « aucune fenêtre ouverte » à un agent, relevé
-        live sous rf-mcp le 2026-09-07).
+        Une fenêtre modale est ouverte par-dessus l'écran principal, qu'elle bloque : tant qu'elle
+        est là, le reste du test agit dans le vide. À prendre quand une étape échoue sans raison
+        visible, pour voir ce qui recouvre l'écran. Pour en faire une vérification, `Modal Window
+        Should Be Open` et `Modal Window Should Not Be Open` attendent et font échouer le test.
+
+        Rend une liste de dictionnaires, l'écran principal d'abord :
+        - ``id`` : l'identifiant de la fenêtre, ``wnd[0]`` pour l'écran principal, ``wnd[1]`` pour
+          la première ouverte par-dessus ;
+        - ``type`` : ``GuiMainWindow`` ou ``GuiModalWindow`` ;
+        - ``title`` : son titre, dans la langue de connexion ;
+        - ``modal`` : vrai pour une fenêtre modale ;
+        - ``error`` : vide, ou la raison pour laquelle la fenêtre n'a pas pu être lue. Elle figure
+          quand même dans la liste, avec ce qu'on en sait.
+
+        Pour la refermer, `Dismiss Modal Window` ; pour voir ses boutons, `Get Modal Buttons`.
+        Échoue quand la session ne répond pas, plutôt que de rendre une liste vide.
 
         Exemple :
         | ${windows}=    `Get Open Windows`
         | Should Be Equal    ${windows}[0][id]    wnd[0]
         | Should Not Be True    ${windows}[0][modal]
         """
+        # une transaction peut être rapportée active alors qu'une fenêtre d'erreur reste ouverte et
+        # neutralise le champ de commande ; l'état applicatif rf-mcp appelle ce keyword pour
+        # ``modal_open``.
         windows = []
+        children, count = self._session_windows()
+        for rank in range(count):
+            window = self._window_entry(children, rank)
+            if window["error"]:
+                # partie pendant la lecture, elle n'est plus ouverte ; sinon elle est relue une
+                # fois, puis montrée telle quelle : la taire cachait ce qui bloque l'écran
+                children, now_open = self._session_windows()
+                if rank >= now_open:
+                    break
+                window = self._window_entry(children, rank)
+            windows.append(window)
+        return windows
+
+    def _session_windows(self):
+        """La collection des fenêtres de la session et leur nombre."""
         try:
             children = self.session.Children
-            count = children.Count
+            return children, children.Count
         except (AttributeError, com_error) as exc:
             raise ScreenUnreadableError(
                 "La session SAP GUI est illisible (Children) : %s"
                 % describe_com_failure(exc)) from exc
-        for index in range(count):
-            try:
-                window = children.ElementAt(index)
-            except (AttributeError, com_error):
-                continue
-            window_id = _relative_id(_safe(window, "Id"))
-            if not window_id:
-                continue
-            window_type = _safe(window, "Type") or ""
-            windows.append({
-                "id": window_id,
-                "type": window_type,
-                "title": (_safe(window, "Text") or "").strip(),
-                "modal": window_type == "GuiModalWindow",
-            })
-        return windows
+
+    @staticmethod
+    def _window_entry(children, rank):
+        """Ce qui se lit de la fenêtre de rang ``rank`` ; le rang seul dit déjà son
+        id et qu'elle recouvre l'écran principal."""
+        entry = {"id": "wnd[%d]" % rank, "type": "", "title": "", "modal": rank > 0, "error": ""}
+        try:
+            window = children.ElementAt(rank)
+            entry["id"] = _relative_id(window.Id) or entry["id"]
+            entry["type"] = str(window.Type or "")
+            entry["modal"] = entry["type"] == "GuiModalWindow"
+            entry["title"] = (window.Text or "").strip()
+        except (AttributeError, com_error) as exc:
+            entry["error"] = describe_com_failure(exc)
+        return entry

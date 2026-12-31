@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
-from decimal import Decimal, InvalidOperation
-from typing import Mapping
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Iterable, Mapping
 
 from sapfx_common import __version__ as _package_version
 from robot.api.deco import keyword
@@ -68,6 +68,11 @@ DECIMAL_FORMAT_LABELS: Mapping[str, str] = {
 }
 
 _ISO_DATE = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})\s*$")
+
+
+_SHOWN_DATES = {key: re.compile("^%s$" % re.sub(r"[DMY]+", lambda part: r"\d{%d}" % len(part.group()),
+                                                re.escape(label)))
+                for key, label in DATE_FORMAT_LABELS.items()}
 
 
 def normalize_date_key(key: object) -> str:
@@ -176,7 +181,8 @@ def format_number(value: object, decimal_format_key: object,
             "Nombre %r attendu en notation technique (point décimal, sans "
             "séparateur de milliers)." % (value,))
     if decimals is not None:
-        number = number.quantize(Decimal(1).scaleb(-int(decimals)))
+        # l'arrondi au pair, celui de Python par défaut, rendait 2 pour 2,5
+        number = number.quantize(Decimal(1).scaleb(-int(decimals)), rounding=ROUND_HALF_UP)
     sign = number.as_tuple().sign
     text = format(abs(number), "f")
     integer_part, _, fraction = text.partition(".")
@@ -222,6 +228,15 @@ def parse_number(text: str, decimal_format_key: object) -> str:
             "Nombre %r ne suit pas la notation décimale de l'utilisateur %s "
             "(DCPFM %r)." % (text, DECIMAL_FORMAT_LABELS[key], key))
     return ("-" if negative else "") + format(number, "f")
+
+
+def shown_date_key(texts: Iterable[object]) -> str:
+    """La clé ``DATFM`` des dates que l'écran montre ; vide quand il n'en montre aucune, ou
+    quand elles ne s'accordent pas. Le séparateur et la place de l'année suffisent : aucun des
+    six formats grégoriens n'écrit une date comme un autre."""
+    found = {key for text in texts for key, pattern in _SHOWN_DATES.items()
+             if pattern.match(str(text).strip())}
+    return found.pop() if len(found) == 1 else ""
 
 
 def describe_formats(date_format_key: object, decimal_format_key: object,

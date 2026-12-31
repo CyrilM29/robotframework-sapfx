@@ -3,7 +3,7 @@
 Le moteur *sid* (SAP GUI for HTML : le ``SID`` stable de ``lsdata``, plus
 la perception du canal : `Webgui Is Present`, `Get Webgui Element Count`,
 `List Webgui Menus` / `List Webgui Menu Items`), le
-moteur *wc* (UI5 Web Components en light-DOM, tags scopes compris,
+moteur *wc* (UI5 Web Components, tags scopes et shadow roots ouverts compris,
 ``name=`` lisant ``accessible-name`` / ``accessibleName``) et le moteur *dom*
 generique (zones NON-SAP d'une page hybride : CSS + texte + role ARIA calcule
 + nom accessible + attributs).
@@ -27,8 +27,6 @@ from .._ui5_js import (
     RESOLVE_WC_JS,
     WEBGUI_COUNT_PROBE_JS,
     WEBGUI_IDENTITY_PROBE_JS,
-    WEBGUI_MENU_ITEMS_PROBE_JS,
-    WEBGUI_MENUS_PROBE_JS,
     WEBGUI_SELECTION_PROBE_JS,
     sid_xpath,
 )
@@ -37,9 +35,8 @@ from .._ui5_runtime import (
     build_wc_selector,
     selector_to_json,
 )
+from ._base import accepted
 from sapfx_common.gui_element_id import GuiElementIdInput
-
-_MENU_BUTTON_SUFFIX = "-BtnChoiceMenu"      # le bouton rendu d'un menu de la barre WebGUI
 
 
 class EngineKeywords:
@@ -57,6 +54,7 @@ class EngineKeywords:
         ui5_timeout: Any
         def _pick_wc(self, *args: Any, **kwargs: Any) -> Any: ...
         def _resolve(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _observe_requests(self) -> None: ...
         def _scoped_selector(self, *args: Any, **kwargs: Any) -> Any: ...
         def _type_into(self, *args: Any, **kwargs: Any) -> Any: ...
         def _wait_visible(self, *args: Any, **kwargs: Any) -> Any: ...
@@ -64,17 +62,21 @@ class EngineKeywords:
     # -- moteur 'sid' SAP WebGUI (SAP GUI for HTML) ---------------------------
 
     def resolve_sid(self, sid: GuiElementIdInput):
-        """Résout un élément *SAP WebGUI* par son ``SID`` stable vers un sélecteur
-        Browser. Le SID est l'identifiant de script SAP GUI (``wnd[0]/usr/ctxtVBAK-VBELN``)
-        porté dans l'attribut ``lsdata`` de l'élément sur les pages WebGUI classiques /
-        SAP GUI for HTML, *pas* Fiori/UI5. Retourne un sélecteur ``xpath=``.
-        Respecte `Set Ui5 Frame` (page WebGUI embarquée dans un launchpad).
+        """Rend le sélecteur d'un élément du WebGUI, à donner à un keyword de la bibliothèque Browser.
 
-        Le sélecteur vise l'élément porteur le plus profond : dans une table
-        control, le WebGUI pose le SID d'une cellule sur la cellule ``TD`` ET sur
-        son contenu, et c'est le contenu qui est désigné (une seule correspondance,
-        là où le mode strict de Browser en refusait deux). Deux éléments distincts
-        non emboîtés portant le même SID restent une ambiguïté que Browser signale.
+        Le WebGUI est une transaction SAP GUI classique affichée dans le navigateur. Pour cliquer,
+        remplir, lire ou vérifier, `Click Sid`, `Fill Sid Input`, `Get Sid Value` et `Sid Should Be
+        Visible` sont plus directs. Celui-ci sert aux gestes qu'ils ne couvrent pas : survoler
+        (``Hover``), capturer un seul élément (``Take Screenshot``).
+
+        Arguments :
+        - ``sid`` : l'identifiant que l'élément porte dans SAP GUI, ``wnd[0]/tbar[1]/btn[8]`` par
+          exemple.
+
+        Rend un texte, ``xpath=...``. L'écran n'est pas consulté : un identifiant absent de la page
+        donne quand même un sélecteur, et c'est le keyword de Browser qui échoue ensuite. Seul un
+        identifiant mal formé échoue ici. Il commence par ``wnd[0]/``, ou par ``/app/`` quand il est
+        complet.
 
         Exemple :
         | ${selector}=    `Resolve Sid`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
@@ -83,16 +85,45 @@ class EngineKeywords:
         return self._scoped_selector(sid_xpath(sid))
 
     def click_sid(self, sid: GuiElementIdInput):
-        """Clique sur un élément SAP WebGUI par son SID.
+        """Clique sur un élément du WebGUI, désigné par l'identifiant qu'il porte dans SAP GUI.
+
+        Pour une transaction SAP GUI classique affichée dans le navigateur (voir `Choisir le bon
+        moteur`). Le keyword rend la main dès le clic, avant la réponse de SAP. Lire l'écran
+        aussitôt, c'est lire celui d'avant : enchaîner avec `Wait For Ui5 Idle`, ou avec `Webgui
+        Status Message Should Be` quand SAP répond par un message.
+
+        Arguments :
+        - ``sid`` : l'identifiant que l'élément porte dans SAP GUI, ``wnd[0]/tbar[1]/btn[8]`` par
+          exemple.
+
+        Attend l'élément le temps que la bibliothèque Browser accorde, puis échoue s'il est absent,
+        masqué ou couvert. Une fenêtre modale ouverte couvre tout l'écran : `Dismiss Webgui Windows`
+        la referme.
 
         Exemple :
         | `Click Sid`    wnd[0]/tbar[1]/btn[7]
         """
+        self._observe_requests()
         self._browser().click(self.resolve_sid(sid))
 
     def fill_sid_input(self, sid: GuiElementIdInput, text):
-        """Remplit un champ de saisie SAP WebGUI (par SID) avec ``text``, qui
-        accepte le type ``Secret`` : sa valeur n'est jamais journalisée.
+        """Remplit un champ du WebGUI, désigné par l'identifiant qu'il porte dans SAP GUI.
+
+        Pour une transaction SAP GUI classique affichée dans le navigateur (voir `Choisir le bon
+        moteur`). Aucune touche n'est pressée après la saisie : un bouton cliqué par `Click Sid`
+        envoie le champ à SAP. Pour lancer une transaction, `Run Webgui Transaction` remplit
+        lui-même le champ de commande.
+
+        Arguments :
+        - ``sid`` : l'identifiant du champ dans SAP GUI, ``wnd[0]/usr/ctxtDATABROWSE-TABLENAME`` par
+          exemple.
+        - ``text`` : le texte à saisir. Il remplace le contenu du champ ; ``${EMPTY}`` le vide. Un
+          mot de passe se donne avec le type ``Secret`` de Robot Framework, qui le garde hors du
+          journal.
+
+        Échoue quand le champ est absent ou n'accepte pas de saisie. Sur l'écran de sélection de
+        SE16, les identifiants changent d'un utilisateur à l'autre : les lire d'abord avec `Get
+        Webgui Selection Criteria`.
 
         Exemple :
         | `Fill Sid Input`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -100,23 +131,39 @@ class EngineKeywords:
         base = self.resolve_sid(sid)
         self._type_into(base, text)
 
-    def sid_should_be_visible(self, sid: GuiElementIdInput):
-        """Vérifie qu'un élément SAP WebGUI avec le SID donné est visible.
+    def sid_should_be_visible(self, sid: GuiElementIdInput, timeout=None):
+        """Attend qu'un élément du WebGUI soit visible à l'écran, et échoue s'il ne l'est pas à temps.
+
+        C'est la façon de vérifier que la bonne transaction ou le bon écran est affiché : prendre un
+        élément que lui seul possède. ``wnd[1]`` désigne la première fenêtre modale, ce qui vérifie
+        qu'elle s'est ouverte. Le contraire se vérifie avec `Sid Should Not Be Visible`.
+
+        Arguments :
+        - ``sid`` : l'identifiant que l'élément porte dans SAP GUI, ``wnd[0]/tbar[1]/btn[8]`` par
+          exemple.
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai de la bibliothèque
+          Browser, et non celui de cette bibliothèque.
+
+        L'élément est cherché dans la page affichée. Si le WebGUI est dans un cadre, y entrer
+        d'abord (voir `Une application dans un cadre`).
 
         Exemple :
         | `Sid Should Be Visible`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
         """
-        self._wait_visible(self.resolve_sid(sid))
+        self._wait_visible(self.resolve_sid(sid), timeout)
 
     def webgui_is_present(self):
-        """Y a-t-il une page *WebGUI* (SAP GUI for HTML) rendue dans la
-        portée courante ? Retourne ``True`` / ``False``, jamais d'échec : une
-        page injoignable répond ``False``. Le témoin est la présence
-        d'éléments porteurs de ``lsdata`` (l'attribut où vit le SID) : le
-        miroir sid de `Ui5 Runtime Is Present`, lecture pure sans injection.
-        Zéro élément ``lsdata`` = la session WebGUI n'est pas (ou plus)
-        rendue : c'est aussi l'assertion locale-indépendante de fin de
-        session après un log off (avec `Get Webgui Element Count`).
+        """Dit si une page WebGUI est affichée, sans jamais échouer.
+
+        Le WebGUI est une transaction SAP GUI classique affichée dans le navigateur. Le keyword sert
+        à choisir la suite d'un test selon la page obtenue, ou à constater la fin d'une session. Il
+        n'a pas d'argument et lit la page tout de suite.
+
+        Rend ``True`` ou ``False``. Un ``False`` a plusieurs causes possibles : la session est
+        terminée, la page n'est pas encore chargée, elle ne répond pas, ou le WebGUI est dans un
+        cadre où l'on n'est pas entré (voir `Une application dans un cadre`). Juste après une
+        navigation, attendre plutôt un élément avec `Sid Should Be Visible`. Pour une application
+        UI5, prendre `Ui5 Runtime Is Present`.
 
         Exemple :
         | ${webgui}=    `Webgui Is Present`
@@ -128,14 +175,19 @@ class EngineKeywords:
             return False
 
     def get_webgui_element_count(self, window=None):
-        """Nombre d'éléments WebGUI (porteurs de ``lsdata``) dans la portée
-        courante (0+). Sans argument : TOUS les éléments ``lsdata`` (rendus
-        ou non) : le témoin de fin de session après un log off (le compte
-        doit tomber à 0, assertion 100 % locale-indépendante). Avec
-        ``window=N`` : seuls les éléments VISIBLES de la fenêtre ``wnd[N]``
-        (``window=1`` = le popup courant, dont on attend la disparition après
-        fermeture). N'attend pas : c'est une mesure, à sonder dans un
-        ``Wait Until Keyword Succeeds``.
+        """Compte les éléments SAP d'une page WebGUI, ou ceux d'une de ses fenêtres.
+
+        Sert surtout à constater un vide : 0 sur toute la page veut dire que la session SAP n'est
+        plus affichée. La page est lue telle qu'elle est à cet instant, sans attente. Pour attendre
+        qu'une fenêtre se ferme, prendre `Sid Should Not Be Visible` avec ``wnd[1]``.
+
+        Arguments :
+        - ``window`` : le numéro d'une fenêtre, ``1`` pour la première fenêtre modale. Seuls ses
+          éléments visibles sont alors comptés. Sans lui, tous les éléments SAP de la page le sont,
+          visibles ou non.
+
+        Rend un nombre, 0 compris. Un 0 ne prouve pas que la session est finie : une page qui charge
+        encore en rend un aussi. `Log Off Webgui Session` ferme la session et vérifie qu'elle l'est.
 
         Exemple :
         | ${elements}=    `Get Webgui Element Count`
@@ -146,36 +198,31 @@ class EngineKeywords:
         return int(self._evaluate(WEBGUI_COUNT_PROBE_JS, arg=arg) or 0)
 
     def get_webgui_session_identity(self, timeout=None):
-        """L'identité du système derrière une session *WebGUI*.
+        """Lit le système, le mandant et l'utilisateur de la session WebGUI affichée.
 
-        Le miroir WebGUI de `Get System Identity` (canal écran) et de
-        `Get Rfc Connection Attributes` (canal RFC) : ``{system_id, client, user,
-        transaction, program, screen}``, lu dans la zone info système du
-        bandeau. Lecture PURE, sans injection ni navigation.
+        À appeler en début de test, avant toute écriture, pour prouver qu'on est sur le bon système.
+        L'adresse ouverte ne le prouve pas : un serveur peut renvoyer le navigateur vers un autre.
+        Le mandant (client) est la partie du système où la session travaille.
 
-        La garde qu'il sert : deux conteneurs d'un même poste répondent sur
-        deux ports en annonçant le même identifiant système, et l'ICF de l'un
-        REDIRIGE vers le nom d'hôte virtuel que les deux partagent (relevé le
-        2026-08-24). Viser le mauvais port ouvre donc une session parfaitement
-        fonctionnelle sur l'autre système, et tout ce qu'on en extrait est
-        lisible et faux.
+        Arguments :
+        - ``timeout`` : combien de temps attendre que le bandeau de la page porte ces informations.
+          Sans lui, une seule lecture a lieu, tout de suite.
 
-        Le bandeau se rend APRÈS les premiers éléments de l'écran : juste après
-        une connexion ou une navigation, donner ``timeout`` (``30s``). La
-        lecture attend alors l'identifiant système et ÉCHOUE s'il ne vient pas.
-        Sans ``timeout``, une seule lecture : un bandeau absent ou pas encore
-        rendu donne des clés vides, sans erreur ni moyen de distinguer les deux
-        cas (le journal le dit) ; une page illisible (navigation en cours, page
-        fermée) échoue.
-
-        Les valeurs se reconnaissent à leur FORME et non au libellé qui les
-        précède, lequel est traduit (convention 3) ; rien n'est deviné.
+        Rend un dictionnaire de textes : ``system_id``, ``client``, ``user``, ``transaction``,
+        ``program`` et ``screen``. Sans ``timeout``, les valeurs sont vides tant que le bandeau
+        n'est pas dessiné : donner ``20s`` par exemple juste après la connexion. Avec ``timeout``,
+        le keyword échoue si le système n'est toujours pas lisible au bout du délai, ce qui arrive
+        aussi quand la connexion n'a pas abouti.
 
         Exemple :
         | ${identity}=    `Get Webgui Session Identity`    timeout=30s
         | Should Be Equal    ${identity}[system_id]    A4H
         | Should Be Equal    ${identity}[client]    001
         """
+        # deux systèmes d'un même hôte peuvent annoncer le même identifiant, et le service web de
+        # l'un redirige vers le nom d'hôte virtuel que les deux partagent : viser le mauvais port
+        # ouvre une session qui marche, sur l'autre système. D'où la lecture du bandeau plutôt que
+        # de l'adresse.
         def read():
             brut = self._evaluate(WEBGUI_IDENTITY_PROBE_JS)
             return webgui_identity(brut if isinstance(brut, dict) else {})
@@ -204,101 +251,31 @@ class EngineKeywords:
                 % (timeout, last["identity"], last["error"]))
         return last["identity"]
 
-    def list_webgui_menus(self, window: int = 0):
-        """Ids DOM *visibles* des menus de la barre de menus WebGUI de la
-        fenêtre ``window`` (``wnd[N]/mbar/menu[i]…-BtnChoiceMenu``), dans
-        l'ordre du DOM. La structure d'ids et le suffixe de rendu sont un
-        savoir du canal WebGUI (relevés live 2026-07-18), pas d'un site : la
-        POSITION qui compte (System = avant-dernier, Help = dernier, la
-        convention SAP) reste à l'appelant. Liste vide = aucun menu visible :
-        le bandeau du WebGUI ne rend sa barre de menus qu'après son bouton
-        « More » (``css=[id$="-moreButton"] >> visible=true``, relevé le
-        2026-10-14 sur a4h, aucun nœud ``mbar`` avant), puis sonder dans un
-        ``Wait Until Keyword Succeeds``.
-
-        Exemple :
-        | ${menus}=    `List Webgui Menus`
-        | Should Not Be Empty    ${menus}
-        """
-        return list(self._evaluate(WEBGUI_MENUS_PROBE_JS,
-                                   arg=str(int(window))) or [])
-
-    def list_webgui_menu_items(self, menu_id, open_menu: bool = False):
-        """Items *directs et visibles* d'un menu WebGUI ouvert : ``menu_id``
-        est l'id rendu par `List Webgui Menus` (le suffixe ``-BtnChoiceMenu``
-        est accepté et retiré). Un item direct n'a plus aucun ``/`` après le
-        préfixe du menu (les sous-menus en ont) ; Log Off = dernier item du
-        menu System (convention SAP, à la charge de l'appelant). Liste vide =
-        menu pas (encore) ouvert.
-
-        ``open_menu=True`` ouvre le menu s'il est fermé, attend ses items (au
-        plus ``ui5_timeout``) et échoue s'ils ne viennent pas. Un menu déjà
-        ouvert n'est pas recliqué, ce qui le refermerait : ne pas le cliquer
-        soi-même juste avant. Le bandeau de la release 758 rassemble ces menus
-        sous un seul bouton « Menu », sans ces ids : `List Webgui Menus` y rend
-        une liste vide.
-
-        Exemple :
-        | ${menus}=    `List Webgui Menus`
-        | ${items}=    `List Webgui Menu Items`    ${menus}[-2]    open_menu=True
-        | Should Not Be Empty    ${items}
-        """
-        def read():
-            return list(self._evaluate(WEBGUI_MENU_ITEMS_PROBE_JS, arg=str(menu_id)) or [])
-
-        items = read()
-        if items or not open_menu:
-            return items
-        button = str(menu_id)
-        if not button.endswith(_MENU_BUTTON_SUFFIX):
-            button += _MENU_BUTTON_SUFFIX
-        self.click_dom_element(id=button)
-        failure = ""
-
-        def rendered():
-            nonlocal failure
-            try:
-                return read()
-            except Exception as error:  # noqa: BLE001 - page en cours de rendu, dite à l'échec
-                failure = " Dernière erreur : %s" % error
-                return []
-
-        items = poll_until(rendered, timestr_to_secs(self.ui5_timeout), step=self.poll_interval)
-        if not items:
-            raise AssertionError(
-                "Le menu WebGUI %s, cliqué, n'a montré aucun item en %s. Est-ce bien un id "
-                "rendu par List Webgui Menus sur l'écran courant ? Un menu cliqué juste avant "
-                "l'appel a pu être refermé par ce clic.%s" % (menu_id, self.ui5_timeout, failure))
-        return items
-
     def get_webgui_selection_criteria(self):
-        """Carte ``{CHAMP: SID}`` des critères de l'écran de sélection SE16
-        COURANT, côté *WebGUI*.
+        """Donne l'identifiant de chaque critère de l'écran de sélection de SE16, rangé par nom de
+        champ.
 
-        Le miroir web de `Get Se16 Selection Criteria` (canal écran), et il
-        existe pour la même raison : les critères sont POSITIONNELS
-        (``I1-LOW``, ``I2-LOW``...), leur ordre suit le choix des champs de
-        sélection, qui persiste par utilisateur, et le préfixe de type varie
-        d'un champ à l'autre (mesuré live le 2026-09-21 sur ``SNWD_PD`` :
-        ``txtI1-LOW`` pour ``NODE_KEY`` mais ``ctxtI2-LOW`` pour
-        ``PRODUCT_ID``). Un SID gravé dans une couche métier est donc faux de
-        deux façons, et il le devient en SILENCE : l'écran répond, un AUTRE
-        critère se remplit, et la lecture qui suit rend des lignes
-        parfaitement lisibles qui ne sont pas celles qu'on a demandées.
+        SE16 est la transaction qui affiche le contenu d'une table. Sur son écran de sélection, les
+        champs de saisie sont numérotés (``I1-LOW``, ``I2-LOW``), et leur ordre dépend des critères
+        que chaque utilisateur a choisis. Un identifiant écrit en dur dans un test peut donc remplir
+        un autre critère sans aucune erreur. Lire d'abord les identifiants avec ce keyword, puis
+        donner celui du champ voulu à `Fill Sid Input`.
 
-        La carte est DÉRIVÉE de la page : SE16 affiche en libellé le nom
-        TECHNIQUE du champ (``PRODUCT_ID``) et non son texte court traduit,
-        donc l'appariement reste indépendant de la langue (convention 3).
+        Le keyword n'a pas d'argument, lit la page tout de suite et ne modifie rien.
 
-        Lecture PURE : aucune injection, aucune saisie, rien de modifié.
-        Retourne un dict JSON-safe, jamais vide : un écran sans aucun critère
-        reconnaissable est un échec actionnable (l'écran de sélection n'est
-        probablement pas ouvert, ou la grille de résultats est déjà là).
+        Rend un dictionnaire : le nom technique du champ (``PRODUCT_ID``) donne l'identifiant de sa
+        valeur basse (``wnd[0]/usr/ctxtI2-LOW``). Échoue quand aucun critère n'est reconnu, parce
+        que l'écran de sélection n'est pas ouvert ou que les résultats sont déjà affichés, et quand
+        deux libellés se disputent le même champ. L'écran doit afficher les noms techniques des
+        champs, pas leurs libellés traduits.
 
         Exemple :
         | ${criteria}=    `Get Webgui Selection Criteria`
         | Dictionary Should Contain Key    ${criteria}    MTEXT
         """
+        # l'ordre des critères suit le choix de champs, persistant par utilisateur, et le préfixe de
+        # type varie d'un champ à l'autre (``txtI1-LOW`` pour NODE_KEY, ``ctxtI2-LOW`` pour
+        # PRODUCT_ID). La carte est donc dérivée de la page, jamais gravée.
         brut = self._evaluate(WEBGUI_SELECTION_PROBE_JS)
         perception = brut if isinstance(brut, dict) else {}
         criteres = selection_criteria(perception.get("labels") or [],
@@ -318,26 +295,26 @@ class EngineKeywords:
     # -- moteur Web Components (pages UI5 Web Components, hors registre UI5) ---
 
     def resolve_wc_control(self, index: int = 0, **selector_parts):
-        """Résout un *UI5 Web Component* (custom element ``ui5-*``) en sélecteur Browser.
+        """Attend un composant UI5 Web Components et rend son sélecteur, à donner à un keyword de la
+        bibliothèque Browser.
 
-        Troisième moteur de résolution, pour les pages « pur Web Components »
-        (ex. home SuccessFactors, apps ui5-webcomponents) où il n'y a PAS de
-        runtime UI5 classique : le registre est vide, `Resolve Ui5 Control` et
-        `Resolve Ui5 By Xpath` ne voient rien. Scanne les hôtes custom elements
-        du light DOM ; leurs internals vivent dans des shadow roots ouverts, que
-        le CSS de Playwright perce pour le clic/la saisie.
+        Les UI5 Web Components sont les balises HTML qui commencent par ``ui5-``. Une application
+        SAP Fiori classique n'en est pas faite : pour elle, prendre `Resolve Ui5 Control` (voir
+        `Choisir le bon moteur`). Pour cliquer, remplir ou lire, `Click Wc Control`, `Fill Wc Input`
+        et `Get Wc Text` sont plus directs. Celui-ci sert aux autres gestes : survoler (``Hover``),
+        lire un état (``Get Element States``), déposer un fichier.
 
-        Clés : ``tag`` (type court ``Button`` ou tag complet ``ui5-button``,
-        matche aussi les tags *scopés* ``ui5-button-<suffixe>``), ``text``
-        (sous-chaîne insensible à la casse ou ``/regex/`` sur le textContent),
-        ``name`` (*nom accessible* de l'hôte, accname simplifié :
-        ``aria-labelledby``, ``aria-label``, ``accessible-name`` /
-        ``accessibleName`` (la convention UI5 Web Components), label,
-        texte ; le localisateur au plus près de l'intention utilisateur),
-        ``properties`` (attributs/propriétés de l'hôte, mêmes règles de matching
-        que le moteur role), ``id`` / ``idSuffix``. Retourne un sélecteur
-        ``css=`` : un chemin light-DOM ancré à l'ancêtre à id le plus proche,
-        car les hôtes WC n'ont souvent pas d'id propre.
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le composant, en arguments nommés : ``tag=Button``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Rend un texte, ``css=...``. Seuls les composants visibles sont vus. ``tag=Button`` ne prend
+        que ce composant-là, jamais ``ButtonBadge``. Échoue quand rien ne correspond à la fin du
+        délai, ou quand ``index`` dépasse le nombre trouvé. Ne pas garder le sélecteur après un
+        changement de page : il décrit une place, qu'un autre composant peut occuper.
 
         Exemple :
         | ${selector}=    `Resolve Wc Control`    tag=Button    name=Settings
@@ -349,26 +326,52 @@ class EngineKeywords:
         if not paths:
             raise AssertionError(
                 "No ui5-* web component matched %s on the current page. This engine "
-                "scans light-DOM custom elements (tag prefix ui5-). For a classic "
+                "scans custom elements (tag prefix ui5-), open shadow roots included, "
+                "and tag= designates one component (Button is not ButtonBadge). For a classic "
                 "UI5 app, use Resolve Ui5 Control instead." % (selector,))
         return self._pick_wc(paths, int(index), description)
 
-    def wc_control_should_be_visible(self, **selector_parts):
-        """Vérifie qu'au moins un Web Component ``ui5-*`` correspond au sélecteur
-        et est rendu (rect non nul). Pendant WC de `Ui5 Control Should Be Visible`.
+    def wc_control_should_be_visible(self, *, timeout=None, **selector_parts):
+        """Attend qu'un composant UI5 Web Components soit visible, et échoue s'il ne l'est pas à temps.
+
+        Ces composants sont les balises HTML qui commencent par ``ui5-``. Pour un contrôle UI5
+        classique, prendre `Ui5 Control Should Be Visible` ; pour vérifier une disparition, `Wc
+        Control Should Not Be Visible`.
+
+        Arguments :
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre la page`).
+        - ``selector_parts`` : ce qui désigne le composant, en arguments nommés : ``tag=Button``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Un seul composant visible qui correspond suffit : pour en exiger un nombre précis, lire `Get
+        Wc Match Count`.
 
         Exemple :
         | `Wc Control Should Be Visible`    tag=Button    text=Button Text
         """
         selector = build_wc_selector(**selector_parts)
-        paths = self._resolve(RESOLVE_WC_JS, selector_to_json(selector), "wc %s" % selector)
+        paths = self._resolve(RESOLVE_WC_JS, selector_to_json(selector), "wc %s" % selector, timeout)
         if not paths:
             raise AssertionError(
                 "Expected a ui5-* web component matching %s, found none." % (selector,))
 
     def get_wc_match_count(self, **selector_parts):
-        """Nombre de Web Components ``ui5-*`` rendus qui correspondent au sélecteur
-        (0+). N'attend pas ; pendant WC de `Get Ui5 Match Count`.
+        """Compte les composants UI5 Web Components visibles qui correspondent à une description.
+
+        Ces composants sont les balises HTML qui commencent par ``ui5-``. La page est lue telle
+        qu'elle est à cet instant : le keyword n'attend pas. Pour attendre qu'un composant
+        apparaisse ou parte, prendre `Wc Control Should Be Visible` ou `Wc Control Should Not Be
+        Visible`.
+
+        Arguments :
+        - ``selector_parts`` : ce qui désigne les composants, en arguments nommés : ``tag=Button``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Rend un nombre, 0 compris. Un 0 ne prouve pas une absence : une page qui charge encore en
+        rend un aussi, et un composant présent mais masqué n'est pas compté.
 
         Exemple :
         | ${buttons}=    `Get Wc Match Count`    tag=Button
@@ -379,8 +382,23 @@ class EngineKeywords:
         return len(paths)
 
     def click_wc_control(self, index: int = 0, **selector_parts):
-        """Résout un Web Component ``ui5-*`` et clique dessus via Browser.
-        Re-résout à chaque tentative (*stale element*, cf. `Click Ui5 Control`).
+        """Clique sur un composant UI5 Web Components.
+
+        Ces composants sont les balises HTML qui commencent par ``ui5-``. Sur une application SAP
+        Fiori classique, prendre `Click Ui5 Control`. Le composant est attendu, puis cliqué ; si la
+        page se redessine à ce moment, il est cherché de nouveau. Le keyword n'attend pas l'effet du
+        clic : enchaîner avec `Wait For Ui5 Idle`.
+
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le composant, en arguments nommés : ``tag=Button``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Échoue quand rien ne correspond, ou quand le clic n'aboutit pas : le message porte la
+        dernière erreur. Quand plusieurs composants correspondent, leur nombre est écrit dans le
+        journal.
 
         Exemple :
         | `Click Wc Control`    tag=Button    name=Settings
@@ -393,12 +411,26 @@ class EngineKeywords:
             "click wc %s" % (selector_parts or "index %s" % index))
 
     def fill_wc_input(self, text, index: int = 0, **selector_parts):
-        """Résout un champ de saisie Web Component (``ui5-input`` …) et le remplit.
+        """Remplit un champ de saisie UI5 Web Components.
 
-        Le champ ``<input>`` réel vit dans le *shadow root* (ouvert) de l'hôte : le
-        sélecteur descend dedans via le CSS de Playwright, qui perce les shadow
-        roots ouverts. Re-résout puis ré-essaie en cas d'échec transitoire.
-        ``text`` accepte le type ``Secret`` : sa valeur n'est jamais journalisée.
+        Ces composants sont les balises HTML qui commencent par ``ui5-`` : ``ui5-input``,
+        ``ui5-textarea``... Pour un champ d'application SAP Fiori classique, prendre `Fill Ui5
+        Input`. Le keyword attend le composant et tape dans le champ qu'il contient.
+
+        Arguments :
+        - ``text`` : le texte à saisir. Il remplace le contenu du champ ; ``${EMPTY}`` le vide. Un
+          mot de passe se donne avec le type ``Secret`` de Robot Framework, qui le garde hors du
+          journal.
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le composant, en arguments nommés : ``tag=Input``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Aucune touche n'est pressée ensuite : une application qui réagit à Entrée attend encore, et
+        ``Keyboard Key`` de la bibliothèque Browser presse la touche. Échoue quand le composant ne
+        contient pas de champ de saisie, et tout de suite quand il en contient plusieurs : le
+        message donne leurs identifiants, à passer à `Fill Dom Input`.
 
         Exemple :
         | `Fill Wc Input`    ElementRegistry    tag=ShellBarSearch
@@ -414,7 +446,22 @@ class EngineKeywords:
         self._act_with_retry(_fill, "fill wc %s" % (selector_parts or "index %s" % index))
 
     def get_wc_text(self, index: int = 0, **selector_parts):
-        """Résout un Web Component ``ui5-*`` et retourne son texte visible.
+        """Lit le texte affiché par un composant UI5 Web Components.
+
+        Ces composants sont les balises HTML qui commencent par ``ui5-``. Pour un contrôle UI5
+        classique, prendre `Get Ui5 Text`. Le composant est attendu avant la lecture, mais son texte
+        est lu une seule fois : s'il doit changer après un geste, enchaîner d'abord avec `Wait For
+        Ui5 Idle`.
+
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le composant, en arguments nommés : ``tag=Button``,
+          ``text=``, ``name=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le bon
+          moteur`).
+
+        Rend un texte, vide quand le composant n'en affiche pas. Le contenu tapé dans un champ de
+        saisie n'en fait pas partie.
 
         Exemple :
         | ${label}=    `Get Wc Text`    tag=Button
@@ -425,34 +472,29 @@ class EngineKeywords:
     # -- moteur DOM générique (zones non-SAP d'une page hybride) ---------------
 
     def resolve_dom_element(self, index: int = 0, **selector_parts):
-        """Résout un *élément DOM générique* en sélecteur Browser : le 5e
-        moteur, pour les zones NON-SAP d'une page hybride.
+        """Attend un élément HTML ordinaire et rend son sélecteur, à donner à un keyword de la
+        bibliothèque Browser.
 
-        Un shell Fiori peut embarquer un widget React/Angular/vanilla (portlet
-        Work Zone, aide custom, composant maison) qu'aucun moteur SAP ne voit :
-        pas de registre UI5, pas d'hôte ``ui5-*``, pas de ``lsdata`` WebGUI.
-        Ce moteur le fait entrer dans la même grammaire que les autres,
-        polling jusqu'au rendu, chaîne de fallback (``dom=``) et télémétrie de
-        healing comprises, au lieu de retomber sur des sélecteurs Browser
-        bruts hors bibliothèque.
+        Pour les zones qui ne sont pas faites de contrôles SAP : une page de connexion, un composant
+        maison dans une application. Pour le reste, les autres familles de keywords décrivent mieux
+        la page ; `Get Page Composition` dit laquelle prendre. Pour cliquer, remplir ou lire, `Click
+        Dom Element`, `Fill Dom Input` et `Get Dom Text` sont plus directs.
 
-        Clés : ``css`` (sélecteur CSS de base restreignant le scan), ``tag``,
-        ``text`` (sous-chaîne insensible à la casse ou ``/regex/``), ``role``
-        (rôle ARIA *calculé* : attribut ``role`` explicite OU rôle implicite
-        de la sémantique HTML : ``button``, ``a[href]`` -> ``link``,
-        ``input[type=checkbox]`` -> ``checkbox``, ``h1`` à ``h6`` ->
-        ``heading`` … ; insensible à la casse), ``name`` (*nom accessible*,
-        accname simplifié : ``aria-labelledby``, ``aria-label``,
-        ``label[for]`` ou label englobant, ``alt``, texte… ; le localisateur au plus
-        près de l'intention utilisateur, comme le ``getByRole(name=…)`` de
-        Playwright), ``id`` / ``idSuffix``, ``properties`` (attributs, mêmes
-        règles de matching que les moteurs role/wc). Seuls les éléments RENDUS
-        (rect non nul) sont retournés. Respecte `Set Ui5 Frame` /
-        `Push Ui5 Frame`.
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne l'élément, en arguments nommés : ``role=``, ``name=``,
+          ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le
+          bon moteur`).
 
-        Sur une zone SAP, préférer TOUJOURS le moteur dédié (`Resolve Ui5
-        Control`, `Resolve Sid`, `Resolve Wc Control`), plus stable ; `Get
-        Page Composition` dit lequel s'applique où.
+        Le couple ``role=button`` et ``name=Enregistrer`` désigne l'élément comme un lecteur d'écran
+        l'annonce, sans rien dire du HTML. Un ``text=`` donné seul désigne l'élément le plus profond
+        qui porte ce texte, jamais les blocs autour. Une partie du texte suffit : ajouter ``role=``
+        ou ``tag=`` quand plusieurs éléments la portent.
+
+        Rend un texte, ``css=...``. Seuls les éléments visibles sont vus. Échoue quand rien ne
+        correspond à la fin du délai. Un ``css=`` mal écrit échoue tout de suite, avec la raison du
+        navigateur.
 
         Exemple :
         | ${selector}=    `Resolve Dom Element`    role=textbox    name=User
@@ -469,35 +511,78 @@ class EngineKeywords:
                 "which technologies this page hosts." % (selector,))
         return self._pick_wc(paths, int(index), description, noun="DOM element")
 
-    def dom_element_should_be_visible(self, **selector_parts):
-        """Vérifie qu'au moins un élément DOM générique correspond au sélecteur
-        et est rendu (rect non nul). Pendant DOM de `Ui5 Control Should Be Visible`.
+    def dom_element_should_be_visible(self, *, timeout=None, **selector_parts):
+        """Attend qu'un élément HTML ordinaire soit visible, et échoue s'il ne l'est pas à temps.
+
+        Pour les zones qui ne sont pas faites de contrôles SAP, une page de connexion par exemple.
+        Pour un contrôle UI5, prendre `Ui5 Control Should Be Visible` ; pour vérifier une
+        disparition, `Dom Element Should Not Be Visible`.
+
+        Arguments :
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre la page`).
+        - ``selector_parts`` : ce qui désigne l'élément, en arguments nommés : ``role=``, ``name=``,
+          ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le
+          bon moteur`).
+
+        ``text=`` donné seul est satisfait dès que le texte est affiché quelque part dans la page.
+        Pour vérifier un bouton ou un titre, ajouter ``role=`` ou ``tag=``. Un ``css=`` mal écrit
+        échoue tout de suite.
 
         Exemple :
         | `Dom Element Should Be Visible`    role=button    name=Log On
         """
         selector = build_dom_selector(**selector_parts)
         paths = self._resolve(RESOLVE_DOM_JS, selector_to_json(selector),
-                              "dom %s" % selector)
+                              "dom %s" % selector, timeout)
         if not paths:
             raise AssertionError(
                 "Expected a DOM element matching %s, found none." % (selector,))
 
     def get_dom_match_count(self, **selector_parts):
-        """Nombre d'éléments DOM rendus qui correspondent au sélecteur (0+).
-        N'attend pas ; pendant DOM de `Get Ui5 Match Count`.
+        """Compte les éléments HTML visibles qui correspondent à une description.
+
+        Pour les zones qui ne sont pas faites de contrôles SAP ; pour des contrôles UI5, prendre
+        `Get Ui5 Match Count`. La page est lue telle qu'elle est à cet instant : le keyword n'attend
+        pas. Pour attendre une apparition ou une disparition, prendre `Dom Element Should Be
+        Visible` ou `Dom Element Should Not Be Visible`.
+
+        Arguments :
+        - ``selector_parts`` : ce qui désigne les éléments, en arguments nommés : ``role=``,
+          ``name=``, ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir
+          `Choisir le bon moteur`).
+
+        Rend un nombre, 0 compris. Un 0 ne prouve pas une absence : une page qui charge encore en
+        rend un aussi. ``text=`` donné seul compte les éléments les plus profonds qui portent ce
+        texte ; avec un autre critère, les blocs qui le contiennent comptent aussi. Échoue sur un
+        ``css=`` mal écrit.
 
         Exemple :
         | ${fields}=    `Get Dom Match Count`    role=textbox
         | Should Be True    ${fields} >= 2
         """
         selector = build_dom_selector(**selector_parts)
-        paths = self._evaluate(RESOLVE_DOM_JS, arg=selector_to_json(selector)) or []
+        paths = accepted(self._evaluate(RESOLVE_DOM_JS, arg=selector_to_json(selector))) or []
         return len(paths)
 
     def click_dom_element(self, index: int = 0, **selector_parts):
-        """Résout un élément DOM générique et clique dessus via Browser.
-        Re-résout à chaque tentative (*stale element*, cf. `Click Ui5 Control`).
+        """Clique sur un élément HTML ordinaire, qui n'est pas un contrôle SAP.
+
+        Le bouton d'une page de connexion en est l'exemple courant. Sur une application SAP Fiori,
+        prendre `Click Ui5 Control`. L'élément est attendu, puis cliqué ; si la page se redessine à
+        ce moment, il est cherché de nouveau. Le keyword n'attend pas l'effet du clic : enchaîner
+        avec `Wait For Ui5 Idle`.
+
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne l'élément, en arguments nommés : ``role=``, ``name=``,
+          ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le
+          bon moteur`).
+
+        Préférer ``role=button`` avec ``name=`` à ``text=`` seul, qu'un titre ou un paragraphe peut
+        porter avant le bouton. Échoue quand rien ne correspond, ou quand le clic n'aboutit pas : le
+        message porte la dernière erreur.
 
         Exemple :
         | `Click Dom Element`    role=button    name=Log On
@@ -508,17 +593,27 @@ class EngineKeywords:
             "click dom %s" % (selector_parts or "index %s" % index))
 
     def fill_dom_input(self, text, index: int = 0, **selector_parts):
-        """Résout un champ de saisie DOM générique et le remplit avec ``text``.
+        """Remplit un champ de saisie HTML ordinaire, celui d'une page de connexion par exemple.
 
-        La cible peut être le champ ``<input>`` / ``<textarea>`` lui-même OU un
-        conteneur : le sélecteur émis matche d'abord l'élément résolu s'il est
-        saisissable, sinon descend vers son premier champ interne. Re-résout
-        puis ré-essaie en cas d'échec transitoire.
+        La page de connexion d'un système ABAP est du HTML, pas une application UI5 : c'est ici que
+        se remplissent son utilisateur et son mot de passe. Pour un champ d'application SAP Fiori,
+        prendre `Fill Ui5 Input`. Pour la page d'un fournisseur d'identité (SAP Cloud Identity,
+        Microsoft Entra ID), `Log In Via Identity Provider` fait toute la connexion.
 
-        ``text`` accepte le type ``Secret`` de Robot Framework 7.4, dont la
-        valeur n'est jamais journalisée : c'est par ce moteur que se remplit
-        le mot de passe d'une page de connexion ICF, qui n'est pas du UI5. Une
-        chaîne ordinaire est journalisée en clair par Browser.
+        Arguments :
+        - ``text`` : le texte à saisir. Il remplace le contenu du champ ; ``${EMPTY}`` le vide. Un
+          mot de passe se donne avec le type ``Secret`` de Robot Framework, qui le garde hors du
+          journal.
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le champ, en arguments nommés : ``role=``, ``name=``,
+          ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le
+          bon moteur`). Désigner le champ lui-même, ou un bloc qui n'en contient qu'un.
+
+        Si la page reprend le curseur pendant la frappe, la saisie est recommencée dans le bon
+        champ. Aucune touche n'est pressée ensuite : le formulaire part au clic sur son bouton,
+        `Click Dom Element`. Échoue quand le champ est introuvable ou refuse la saisie, et tout de
+        suite quand le bloc désigné porte plusieurs champs : le message donne leurs identifiants.
 
         Exemple :
         | `Fill Dom Input`    DEVELOPER    role=textbox    name=User
@@ -537,7 +632,22 @@ class EngineKeywords:
         self._act_with_retry(_fill, "fill dom %s" % (selector_parts or "index %s" % index))
 
     def get_dom_text(self, index: int = 0, **selector_parts):
-        """Résout un élément DOM générique et retourne son texte visible.
+        """Lit le texte affiché par un élément HTML ordinaire, qui n'est pas un contrôle SAP.
+
+        Pour un contrôle UI5, prendre `Get Ui5 Text`. L'élément est attendu avant la lecture, mais
+        son texte est lu une seule fois : s'il doit changer après un geste, enchaîner d'abord avec
+        `Wait For Ui5 Idle`.
+
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne l'élément, en arguments nommés : ``role=``, ``name=``,
+          ``text=``, ``tag=``, ``css=``, ``properties=``, ``id=`` ou ``idSuffix=`` (voir `Choisir le
+          bon moteur`).
+
+        Rend un texte, qui réunit tout ce que l'élément affiche : pour un titre seul, désigner le
+        titre et non son cadre. Sur un champ de saisie, c'est son contenu. Échoue quand rien ne
+        correspond à la fin du délai.
 
         Exemple :
         | ${label}=    `Get Dom Text`    role=button    name=Log On

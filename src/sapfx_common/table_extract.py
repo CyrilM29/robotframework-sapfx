@@ -15,8 +15,8 @@ Canal        Ce qui est rendu                    Ce qui est déclaré   Ce qui t
 ===========  ==================================  ===================  ==========================
 SAP GUI      toutes les lignes, mais les         ``RowCount``         des lignes VIDES
 (ALV)        cellules non défilées sont VIDES
-WebGUI       une page de 200 lignes,             ``totalRows`` du     *rien*
-(ITS)        renumérotées ``row[1]``...          ``lsdata``
+WebGUI       les premières lignes,               ``totalRows`` du     *rien*
+(ITS)        43 à 200 sur 2000                   ``lsdata``
 UI5          ``growingThreshold`` lignes         ``getLength()`` du   *rien*
 (sap.m)      (30 mesurées sur 4133)              binding
 RFC          ``ROWCOUNT`` lignes exactement      *rien du tout*,    *rien*
@@ -227,7 +227,7 @@ def table_extract_should_be_complete(extract: Mapping[str, Any],
             "RELEVÉ REFUSÉ (%s) : la source n'a DÉCLARÉ aucun total, donc la "
             "complétude de ces %d ligne(s) n'est pas mesurable. C'est le cas "
             "le plus dangereux : trois des quatre canaux rendent une lecture "
-            "partielle sans aucune trace (lignes propres et renumérotées), "
+            "partielle sans aucune trace (lignes propres et ordonnées), "
             "donc le fichier produit ressemblerait à un inventaire. Fournir "
             "declared_rows (Get Row Count sur une ALV, Get Ui5 Table Info sur "
             "une table UI5, Read Webgui Grid sur une grille WebGUI, "
@@ -251,8 +251,9 @@ def table_extract_should_be_complete(extract: Mapping[str, Any],
             "RELEVÉ REFUSÉ (%s) : %d ligne(s) lues pour %d DÉCLARÉES, il en "
             "manque %d. La source n'a matérialisé qu'une partie de son "
             "tableau : une ALV ne charge qu'au défilement, le WebGUI n'envoie "
-            "qu'une page renumérotée à partir de 1, une table UI5 s'arrête à "
-            "son seuil de croissance. Aucun fichier ne doit être écrit : il "
+            "que ses premières lignes, une table UI5 s'arrête à son seuil de "
+            "croissance. `Read Full Grid`, `Read Full Webgui Grid` et `Read "
+            "Full Ui5 Table` lisent la liste entière. Aucun fichier ne doit être écrit : il "
             "serait un extrait présenté comme un inventaire."
             % (source, lu, int(declare), int(declare) - lu))
 

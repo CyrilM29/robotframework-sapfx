@@ -49,10 +49,9 @@ bibliothèque libre, qui couvre les keywords, les attentes et les assertions.
 La *gestion* de test (plans, validations, traçabilité des exigences) vivait
 dans Solution Manager lui-même : ce rôle part vers SAP Cloud ALM ou l'ALM de
 votre choix ; les résultats Robot Framework (`output.xml`) s'intègrent à la
-plupart d'entre eux. Les contrats Enterprise Support incluent aussi une
-licence Tricentis ; ce projet est l'alternative open-source et code-first
-pour le code de test lui-même ; les deux peuvent coexister pendant la
-transition.
+plupart d'entre eux. Ce projet est l'alternative open-source et code-first
+pour le code de test lui-même ; il peut coexister avec un outillage commercial
+pendant la transition.
 
 ## Marques
 

@@ -29,8 +29,9 @@ def build_batch(operations: Iterable[dict[str, Any]],
     racine du service). Retourne ``(corps_bytes, content_type)``.
 
     ``atomic=True`` (défaut) : TOUTES les écritures partent dans un seul
-    changeset (unité atomique SAP), inséré à la position de la première
-    écriture ; les lectures gardent leur position. ``atomic=False`` : chaque
+    changeset (unité atomique SAP), à leur place ; une lecture placée ENTRE
+    deux écritures est refusée, un changeset n'en contient pas et la déplacer
+    rendrait un autre état que celui demandé. ``atomic=False`` : chaque
     écriture devient son propre changeset (échecs indépendants). Chaque
     écriture reçoit un ``Content-ID`` séquentiel (1, 2, …), réutilisable dans
     les corps suivants via la référence ``$<n>`` du protocole OData.
@@ -46,8 +47,15 @@ def build_batch(operations: Iterable[dict[str, Any]],
 
     blocks: list[str] = []
     pending_changeset: list[str] = []
-    for op in ops:
+    for number, op in enumerate(ops, start=1):
         if op["method"] == "GET":
+            if pending_changeset and len(pending_changeset) < len(writes):
+                raise ValueError(
+                    "Post Odata Batch : l'opération n°%d (GET %s) lit entre deux "
+                    "écritures, or avec atomic=True elles partent ensemble dans un "
+                    "changeset, qui ne contient pas de lecture. Placer cette lecture "
+                    "avant ou après toutes les écritures, ou donner atomic=False, qui "
+                    "rend les écritures indépendantes." % (number, op["path"]))
             blocks.append(_http_part(op, content_id=None))
         elif atomic:
             pending_changeset.append(_http_part(op, content_ids[id(op)]))

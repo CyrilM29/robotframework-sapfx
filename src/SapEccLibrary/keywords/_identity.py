@@ -112,23 +112,22 @@ class SystemIdentityKeywords:
         return values
 
     def open_system_status(self):
-        """Ouvre le modal « System: Status » PAR POSITION RÉSOLUE : le menu
-        System est l'avant-dernier de la barre et « Status... » l'AVANT-DERNIÈRE
-        entrée de ce menu (« Log Off » ferme la liste), une ancre mesurée sur
-        deux releases (754 : entrée 11 sur 13 ; 758 : entrée 10 sur 12). Rien
-        n'est gravé : l'entrée candidate doit en plus ouvrir un dialogue
-        (points de suspension, non localisés), sinon REFUS avant tout clic
-        (l'indice 11 gravé cliquait « Log Off » sur la 758). Le dialogue
-        atteint est VÉRIFIÉ structurellement (champ ``txtSYST-MANDT`` sur
-        ``wnd[1]``). Un modal déjà ouvert = refus (le refermer par `Dismiss
-        Modal Window`) ; statut RÉDUIT aux données du référentiel (le cas d'un
-        compte au rôle restreint, mesuré sur la 758) = refermé puis échec qui
-        le dit et renvoie au canal RFC ; dialogue inattendu = refermé puis
-        échec nommant la voie manuelle (`Select Menu Item` avec le chemin de textes de la langue
-        de session). Retourne l'id de l'entrée de menu CLIQUÉE (par exemple
-        ``wnd[0]/mbar/menu[5]/menu[10]`` sur SE16 de la release 758), la trace
-        de la résolution qu'un test peut confronter à un relevé indépendant du
-        menu ; le dialogue lui-même est ``wnd[1]``.
+        """Ouvre la fenêtre « System: Status » de SAP GUI, celle qui dit sur quel système et sous quel
+        utilisateur on est.
+
+        Le menu est trouvé par sa position, donc dans toutes les langues de connexion. Pour lire ces
+        informations sans s'occuper de la fenêtre, `Get System Identity` l'ouvre, la lit et la
+        referme. Prendre `Open System Status` quand le test a besoin de la fenêtre elle-même : la
+        photographier, ou y lire un champ que `Get System Identity` ne rend pas.
+
+        Rend l'identifiant de l'entrée de menu choisie, ``wnd[0]/mbar/menu[5]/menu[10]`` par
+        exemple. La fenêtre ouverte est ``wnd[1]`` ; elle bloque l'écran principal jusqu'à ce que
+        `Dismiss Modal Window` la referme.
+
+        Échoue quand une autre fenêtre est déjà ouverte par-dessus l'écran : la refermer d'abord.
+        Échoue aussi quand la barre de menus ne suit pas la disposition standard de SAP ; `Select
+        Menu Item`, avec les textes du menu, prend alors le relais. Un compte aux droits réduits
+        peut voir une fenêtre sans la partie système : le keyword la referme et le dit.
 
         Exemple :
         | ${entry}=    `Open System Status`
@@ -230,21 +229,31 @@ class SystemIdentityKeywords:
         return rows
 
     def get_system_identity(self, kernel: bool = True, components: bool = True):
-        """Lit l'IDENTITÉ du système joint dans « System > Status » et la rend
-        en dict JSON-safe : ``system_id``, ``client``, ``user``, ``language``,
-        ``server_name`` (``hôte_SID_instance``, décomposé en
-        ``application_host`` / ``instance_number``), ``product_version_text``,
-        ``installation_name``, base de données, puis, sauf ``kernel=False``,
-        ``kernel_release`` / ``kernel_patch_level`` / ``supported_sap_releases``
-        / ``ip_address`` (volatile), et, sauf ``components=False``, la liste
-        ``components`` avec ``basis_release`` / ``basis_sp_level`` (la ligne
-        ``SAP_BASIS`` : LA release ABAP, ce qui distingue deux systèmes qui
-        partagent un SID et un hôte, relevé live 2026-08-28). ``anchor`` isole
-        les clés comparables ; ``unread`` nomme les sections qui n'ont PAS pu
-        être lues, ``missing_fields`` les champs qu'un dialogue lu n'affichait
-        pas (une autre release peut en omettre), jamais remplacés par une
-        valeur plausible. Tous les modals ouverts sont refermés et leur
-        disparition vérifiée.
+        """Lit à l'écran l'identité du système SAP : son nom, son mandant, l'utilisateur, sa version.
+
+        De quoi noter dans le journal sur quel système une suite a tourné, ou choisir un chemin
+        selon la version. Le keyword ouvre les fenêtres de « System: Status », les lit et les
+        referme. Pour faire échouer la suite quand la cible n'est pas la bonne, prendre `System
+        Identity Should Be`.
+
+        Arguments :
+        - ``kernel`` : lire aussi le noyau, la couche technique sous les programmes ABAP. ``False``
+          évite d'ouvrir une fenêtre de plus.
+        - ``components`` : lire aussi les composants installés, qui donnent la version. ``False``
+          gagne encore du temps, mais ``basis_release`` reste vide.
+
+        Rend un dictionnaire, dont voici les clés les plus utiles :
+        - ``system_id``, ``client``, ``user``, ``language`` ;
+        - ``server_name``, ``application_host``, ``instance_number`` ;
+        - ``product_version_text``, ``basis_release``, ``basis_sp_level`` : la version du système et
+          son niveau de correctifs ;
+        - ``kernel_release``, ``kernel_patch_level`` ;
+        - ``components`` : une liste de dictionnaires, un par composant (``component``, ``release``,
+          ``sp_level``) ;
+        - ``unread``, ``missing_fields`` : ce qui n'a pas pu être lu.
+
+        Une clé vide n'est donc pas une réponse de SAP : regarder ``unread`` et ``missing_fields``,
+        qui disent ce qui manque. Échoue dans les mêmes cas qu'`Open System Status`.
 
         Exemple :
         | ${identity}=    `Get System Identity`
@@ -271,12 +280,27 @@ class SystemIdentityKeywords:
         return identity
 
     def system_identity_should_be(self, identity=None, **expected):
-        """Échoue si l'identité (``identity`` = le dict de `Get System
-        Identity`, relu sur l'écran quand absent) diverge des valeurs attendues
-        sur des clés d'ANCRE (``basis_release=754    kernel_release=777``
-        ``client=001``...) : chaque écart est listé avec la valeur réelle, une
-        clé absente de l'identité est un écart. Les clés volatiles (adresse IP,
-        transaction) sont refusées : elles ne prouvent rien.
+        """Vérifie qu'on est sur le bon système SAP, avant de jouer la suite dessus.
+
+        À placer dans le setup d'une suite qui écrit : deux systèmes peuvent porter le même nom, et
+        leur version les départage. Le keyword lit l'identité à l'écran avec `Get System Identity`,
+        qui la rend sans la juger.
+
+        Arguments :
+        - ``identity`` : un résultat de `Get System Identity` déjà obtenu. Sans lui, l'identité est
+          relue, ce qui ouvre et referme trois fenêtres.
+        - ``expected`` : les valeurs attendues, en arguments nommés : ``system_id=A4H``,
+          ``client=001``, ``basis_release=754``. Il en faut au moins une.
+
+        Les clés acceptées sont celles qui désignent un système : ``system_id``, ``client``,
+        ``basis_release``, ``basis_sp_level``, ``kernel_release``, ``kernel_patch_level``,
+        ``product_version_text``, ``server_name``, ``database_system`` et ``database_release``.
+        Toute autre est refusée, l'utilisateur et l'adresse IP par exemple : elle change sans que le
+        système change. Les valeurs se comparent en texte entier : ``basis_sp_level=7`` ne vaut pas
+        ``0007``.
+
+        Rend l'identité lue. Échoue en listant chaque écart, avec la valeur attendue et la valeur
+        lue.
 
         Exemple :
         | `System Identity Should Be`    basis_release=754    kernel_release=777    client=001

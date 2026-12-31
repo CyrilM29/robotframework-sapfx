@@ -52,6 +52,8 @@ back, `sapfx_common.table_extract` carries the shared
 re-reads deterministic JSON artifacts, and `sapfx_common.rap_preview` builds
 the Fiori Elements preview path of a RAP service.
 
+🌐 **[SAPFX project page](https://www.aicabra.com/sapfx-en.html)** on AI Cabra.
+
 📖 **[Keyword documentation](https://cyrilm29.github.io/robotframework-sapfx/)**:
 one reference page per library and one for the `sapfx_common` modules, every
 keyword with its arguments; each keyword of the three libraries also ends with
@@ -88,6 +90,37 @@ The SAP systems you can still test against for free (SAP has discontinued
 the ABAP Platform Trial Docker image), and the SAP-side prerequisites, are
 described in [docs/testing-without-sap.md](docs/testing-without-sap.md).
 
+**Upgrading from 0.8.8 or earlier**: two passwords could show where they
+should not, and version 0.8.9 closes both.
+
+- On a page that takes the focus back while it loads, such as the logon page
+  of an ABAP system, a password typed by `Log In Via Identity Provider`,
+  `Fill Ui5 Input`, `Fill Dom Input`, `Fill Wc Input` or `Fill Sid Input`
+  could land in another field, visible on the screen and in a screenshot.
+- The password of an SAProuter carried by a connection string (`/P/...`) was
+  repeated by `Open Connection By String` when it failed, and by
+  `Get Open Sap Gui Connections` and
+  `Sap Gui Should Have No Open Connection`.
+
+If that is your case, look for the password in your earlier screenshots,
+`output.xml` and `log.html` files, and change it if they were shared.
+
+This version also makes many keywords fail, and say why, where they used to
+give a wrong answer without a word: a suite that was green for a wrong reason
+can turn red. The changes you are most likely to meet:
+
+- `Status Message Should Be Success` fails on an empty status bar, and
+  `User Should Not Be Authorized` on a misspelled authorization field.
+- `Read Abap List` returns the whole list, not only the page on screen, and
+  `Read Ui5 Table` no longer shifts the values when a column is hidden.
+- `Wait Until Api Available` stops at the first refused logon: trying again
+  could lock the SAP account.
+- The background job keywords judge the client of the connection
+  (`client=*` for all of them).
+- `tag=` designates one UI5 Web Component, no longer its whole family, so a
+  count can go down.
+- `Run Transaction` refuses a code that starts with `/o`.
+
 **Upgrading from 0.8.7 or earlier**: `Log In Via Identity Provider`,
 `Fill Ui5 Input`, `Fill Dom Input` and `Fill Wc Input` wrote the value they
 typed in clear in `output.xml`, even given as a `Secret`. Version 0.8.8 no
@@ -122,9 +155,7 @@ Read The Clients Table In SE16
     Open Sap Logon
     Connect To Session With Retry
     Open Connection    ${CONNECTION}
-    Input Text        wnd[0]/usr/txtRSYST-BNAME    ${USER}
-    Input Password    wnd[0]/usr/pwdRSYST-BCODE    ${PASSWORD}
-    Send Vkey    0
+    Log In To Sap    ${USER}    ${PASSWORD}
     Scripting Should Be Fully Enabled
     Use ALV Grid In Data Browser
     Input Text    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -179,6 +210,12 @@ Count The Products
 - **Real synchronisation**, never fixed sleeps: `Wait Until Busy Done`,
   `Wait Until Element Present` (SAP GUI), `Wait For Ui5 Idle` (network,
   busy indicators and a continuous quiet period, on UI5 and non-UI5 pages).
+  The state a test waits for has its own keyword, without a retry loop: a popup
+  open or closed (`Wait For Ui5 Popup`), a control gone
+  (`Ui5 Control Should Not Be Visible`), a toast, a theme, the expected SAP GUI
+  screen (`Current Screen Should Be`), the rows an asynchronous update writes
+  (`Wait For Rfc Table Rows`, `Wait For Odata Entities`). A page that cannot be
+  read is never taken for an absence.
 - **Locale-independent assertions**: `Run Transaction` compares the transaction
   actually active with the one requested, never a translated text;
   `Get Status Message Identity` reads the message's class, type and number;
@@ -189,12 +226,35 @@ Count The Products
   title.
 - **Tables read as data**: ALV grids by column title (`Read Grid`,
   `Read Full Grid`, `Get Grid Column Titles`), table controls, trees, classic
-  ABAP lists, UI5 tables and SAP GUI for HTML grids; one extraction contract for
+  ABAP lists, UI5 tables and SAP GUI for HTML grids, read down to the last row by
+  `Read Full Ui5 Table` and `Read Full Webgui Grid`; one extraction contract for
   all channels, which refuses a partial reading instead of passing it for a
   complete one, and five export formats (CSV, JSON Lines, XLSX, SVG, Parquet).
-- **Human locators** (SAP GUI): `Fill Field By Label`, `Click Button By Label`,
-  `Read Field By Label`, by visible label and geometry; an ambiguity is always
-  reported with its candidates, never resolved by a silent first match.
+- **The row you mean, by a value it carries**: `Find Row By Column Value` (SAP
+  GUI), `Click Ui5 Table Row` (SAP Fiori) and `Double Click Webgui Grid Row` (a
+  classic transaction in the browser) go down to it, wherever a sort or a new
+  entry has moved it.
+- **Human locators**: on SAP GUI, `Fill Field By Label`, `Click Button By Label`,
+  `Read Field By Label`, by visible label and geometry; on SAP Fiori, `label=` in
+  any keyword that takes a control selector (`Click Ui5 Control    label=Go`). An
+  ambiguity is always reported with its candidates, never resolved by a silent
+  first match.
+- **A whole screen in one call**: `Fill Screen Fields` (SAP GUI), `Fill Ui5 Fields`
+  (SAP Fiori) and `Fill Webgui Fields` (a classic transaction in the browser) take
+  `Label=value` pairs, dates, checkboxes and lists included; `Read ...` and
+  `... Should Be` do the rest. `Fill Table Control Rows` (SAP GUI) and
+  `Add Ui5 Table Rows` (SAP Fiori) add the items of an order, row after row, by
+  column title. `Pick F4 Value`, `Pick Ui5 Value Help` and
+  `Pick Webgui F4 Value` pick a value in the input help of a field.
+- **A choice by its key, the same in every language**:
+  `Select Combo Box Entry By Key` (SAP GUI), `Select Ui5 Dropdown Entry By Key`
+  and `Select Ui5 Tab By Key` (SAP Fiori); `Set Ui5 Checked State` puts a
+  checkbox or a switch in the state you want.
+- **Classic transactions in the browser** (SAP GUI for HTML):
+  `Run Webgui Transaction` changes the transaction inside the open session,
+  `Webgui Status Message Should Be` judges the message by its type,
+  `Send Webgui Vkey` fails when the page does not pass the key on to SAP, and
+  `Log Off Webgui Session` ends the session.
 - **Five resolution engines on the web**: UI5 `role` and hierarchical `xpath`
   (`//Table//Button[@text='Edit']`), `sid` for SAP GUI for HTML, `wc` for UI5
   Web Components pages without a classic runtime, and `dom` (ARIA role and
@@ -229,7 +289,9 @@ Count The Products
   and service registry, the TLS certificate STRUST declares compared with the
   one the ICM serves, and the nature of an OData service (RAP, BOPF, Gateway
   or CAP) proven by its `$metadata` (`Get Odata Service Nature`).
-- **Several SAP GUI sessions** by alias in one suite, SAP Fiori launchpad
+- **Several SAP GUI sessions** by alias in one suite (`Log In To Sap` keeps the
+  other logons of the user unless you say otherwise, `Close Sap Gui Connection`
+  closes a connection and checks that it is gone), SAP Fiori launchpad
   navigation by intent and login through an identity provider, tile counters
   read as numbers (`Get Flp Tile Counter`), the Spaces and Pages mode read
   three ways (`Get Flp Spaces Mode`), and identity readings (release,
@@ -259,8 +321,11 @@ at each release.
 From now on, a public keyword leaves the open library only after a
 deprecation notice: its documentation starts with *DEPRECATED* and names its
 replacement (Robot Framework then warns at each call), this README lists it,
-and it is removed at the earliest two releases and 90 days later. No keyword
-is deprecated today.
+and it is removed at the earliest two releases and 90 days later.
+
+Deprecated today, since version 0.8.6: `Lookup Business Term` in the three
+libraries. Import `Library    sapfx_common.vocabulary` and call the keyword of
+the same name there: same arguments, same result.
 
 ## Beyond testing
 

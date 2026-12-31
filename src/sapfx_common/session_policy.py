@@ -18,11 +18,15 @@ Trois modes, du plus permissif au plus strict :
 
 Ce qui compte comme ÉCRITURE, par canal, et la limite de chacun :
 
-- **écran SAP GUI** : le geste d'enregistrement (touche virtuelle 11,
-  ``Ctrl+S``, et le bouton ``tbar[0]/btn[11]``). Un bouton qui valide sans
-  passer par lui (une suppression qui écrit aussitôt) n'est pas reconnu : la
-  liste des transactions permises est le second garde, l'autorisation SAP le
-  vrai ;
+- **écran SAP GUI** : le geste d'enregistrement, c'est-à-dire la touche
+  virtuelle 11 (``Ctrl+S``), le bouton ``tbar[0]/btn[11]``, et tout bouton
+  qui porte l'icône d'enregistrement (:data:`SAVE_ICON`) ou la touche qui le
+  presse. Le dialogue de création d'un ordre de transport (``SAPLSTR8/102``)
+  enregistre ainsi par Entrée. Ne sont PAS reconnus : une suppression qui
+  écrit aussitôt, une entrée de menu, un bouton de la barre d'un contrôle, un
+  « oui » à une question, et un programme qui laisse une trace technique (le
+  journal d'une extraction RSA3). La liste des transactions permises est le
+  second garde, l'autorisation SAP le vrai ;
 - **HTTP (OData)** : toute méthode autre que ``GET`` et ``HEAD``, sauf un
   ``$batch`` dont aucune partie n'écrit ;
 - **RFC** : tout module fonction hors de la liste de LECTURE. Un appel RFC
@@ -78,6 +82,11 @@ APPROVERS = ("agent", "human")
 SAVE_VKEY = 11
 SAVE_BUTTON_SUFFIX = "tbar[0]/btn[11]"
 
+#: ``GuiButton.IconName`` du bouton d'enregistrement, quelle que soit la langue.
+#: Mesuré le 2026-12-27 sur a4h (754) : SU3, attributs de variante, écran de
+#: sélection (``btn[11]``) et création d'un ordre de transport (``btn[0]``).
+SAVE_ICON = "F_SAVE"
+
 READ_HTTP_METHODS = frozenset({"GET", "HEAD"})
 
 #: Les modules fonction qu'appellent les keywords de LECTURE de SapApiLibrary
@@ -110,6 +119,7 @@ READ_FUNCTIONS = frozenset({
     "SSFR_GET_OWNCERTIFICATE", "SSFR_PARSE_CERTIFICATE", "ICM_GET_INFO",
     "SSFR_GET_CERTIFICATELIST",
     "SWNC_COLLECTOR_GET_AGGREGATES", "RPY_PROGRAM_READ", "BGRFC_CONF_READ_INB_DEST",
+    "BGRFC_CONF_INB_DEST_GET_NAMES", "BGRFC_CONF_SYS_READ",
     "ESH_DB_OVERVIEW", "RFC_GET_FUNCTION_INTERFACE",
     "BAPI_EXCHANGERATE_GETDETAIL", "BAPI_EXCHANGERATE_GETFACTORS",
     "MSS_GET_SY_DATE_TIME", "BAPI_APPLICATIONLOG_GETDETAIL", "SCWB_RFC_PING",
@@ -304,10 +314,14 @@ def is_write_request(method: str, path: str, body: Any = None) -> bool:
     return True
 
 
-def is_save_gesture(vkey: Optional[int] = None, element_id: Optional[str] = None) -> bool:
-    """Le geste d'enregistrement de SAP GUI : touche 11 (``Ctrl+S``) ou le
-    bouton ``tbar[0]/btn[11]`` d'une fenêtre."""
+def is_save_gesture(vkey: Optional[int] = None, element_id: Optional[str] = None,
+                    icon: str = "") -> bool:
+    """Le geste d'enregistrement de SAP GUI : touche 11 (``Ctrl+S``), le
+    bouton ``tbar[0]/btn[11]`` d'une fenêtre, ou un bouton (pressé, ou visé par
+    la touche) dont l'``icon`` est celle de l'enregistrement."""
     if vkey is not None and int(vkey) == SAVE_VKEY:
+        return True
+    if str(icon or "").strip().upper() == SAVE_ICON:
         return True
     return bool(element_id) and str(element_id).strip().endswith(SAVE_BUTTON_SUFFIX)
 

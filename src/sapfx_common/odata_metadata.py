@@ -63,6 +63,12 @@ def parse_metadata(xml_text: str) -> dict[str, Any]:
         raise ValueError(
             "Document $metadata illisible en XML (%s) : le chemin pointe-t-il "
             "bien la racine du service (…/<SERVICE>/$metadata) ?" % err)
+    if _local(root.tag) != "Edmx":
+        raise ValueError(
+            "Ce document n'est pas un $metadata OData (racine <%s>) : une page "
+            "de connexion ou d'erreur, le plus souvent. Vérifier le chemin du "
+            "service et les identifiants, avec Get Gateway Status."
+            % _local(root.tag))
 
     version = root.get("Version")
     entity_types: dict[str, dict[str, Any]] = {}

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from .robot_args import as_name_list
 
@@ -39,7 +39,13 @@ IMMEDIATE = "immediate"
 
 __all__ = ["JOB_NAME_MAX", "PROGRAM_MAX", "VARIANT_MAX", "PLANNED_STATUSES", "IF_PLANNED",
            "IMMEDIATE", "parse_start", "validate_job_schedule", "schedule_header",
-           "planned_runs", "planned_refusal"]
+           "RUN_FIELDS", "STEP_FIELDS", "planned_runs", "planned_refusal", "period_hours_of",
+           "planned_start", "planned_gaps", "step_users"]
+
+#: Ce qu'un run relu dans ``TBTCO`` et ses étapes dans ``TBTCP`` confrontent à la demande.
+RUN_FIELDS = ("JOBCOUNT", "STATUS", "SDLUNAME", "AUTHCKMAN", "SDLSTRTDT", "SDLSTRTTM", "PERIODIC",
+              "PRDMINS", "PRDHOURS", "PRDDAYS", "PRDWEEKS", "PRDMONTHS")
+STEP_FIELDS = ("STEPCOUNT", "PROGNAME", "VARIANT", "AUTHCKNAM")
 
 
 def parse_start(start: Any) -> Optional[datetime]:
@@ -108,7 +114,8 @@ def schedule_header(start: datetime, period_hours: int = 0) -> tuple[dict[str, s
 def planned_runs(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Les runs d'un nom qui attendent encore leur départ (``P``, ``S``)."""
     return [{"jobcount": str(r.get("JOBCOUNT", "")).strip(), "status": str(r.get("STATUS", "")).strip(),
-             "scheduled_by": str(r.get("SDLUNAME", "")).strip()}
+             "scheduled_by": str(r.get("SDLUNAME", "")).strip(),
+             "client": str(r.get("AUTHCKMAN", "")).strip()}
             for r in rows if str(r.get("STATUS", "")).strip() in PLANNED_STATUSES]
 
 
@@ -116,6 +123,88 @@ def planned_refusal(jobname: str, planned: list[dict[str, str]]) -> str:
     """Le refus nommé d'un doublon : un second run planifié du même nom
     tournerait deux fois (le collecteur de workload, par exemple)."""
     return ("Le job %s a déjà %d run(s) qui attend(ent) son départ (%s) : planification refusée pour ne "
-            "pas le doubler ; if_planned=keep rend le run existant." % (
-                jobname, len(planned), ", ".join("%s/%s par %s" % (p["jobcount"], p["status"],
-                                                                    p["scheduled_by"] or "?") for p in planned)))
+            "pas le doubler ; if_planned=keep rend le run existant s'il est celui demandé." % (
+                jobname, len(planned), ", ".join(
+                    "%s/%s par %s, mandant %s" % (p["jobcount"], p["status"], p["scheduled_by"] or "?",
+                                                  p["client"] or "?") for p in planned)))
+
+
+def _number(row: Mapping[str, Any], field: str) -> int:
+    return int(str(row.get(field) or "").strip() or 0)
+
+
+def period_hours_of(row: Mapping[str, Any]) -> Optional[int]:
+    """La période d'un run en heures entières : 0 pour un job unique, ``None``
+    quand elle ne s'écrit pas ainsi (minutes, mois, événement périodique)."""
+    if str(row.get("PERIODIC") or "").strip() != "X":
+        return 0
+    hours = _number(row, "PRDHOURS") + 24 * (_number(row, "PRDDAYS") + 7 * _number(row, "PRDWEEKS"))
+    if not hours or _number(row, "PRDMINS") or _number(row, "PRDMONTHS"):
+        return None
+    return hours
+
+
+def planned_start(row: Mapping[str, Any]) -> Optional[datetime]:
+    """La date et l'heure système du départ prévu ; ``None`` pour un run sans
+    date (il attend un événement ou un autre job)."""
+    date, time = (str(row.get(field) or "").strip() for field in ("SDLSTRTDT", "SDLSTRTTM"))
+    return datetime.strptime(date + (time or "000000"), "%Y%m%d%H%M%S") if date.strip("0") else None
+
+
+def _step(program: Any, variant: Any) -> str:
+    name, var = str(program or "").strip(), str(variant or "").strip()
+    return "%s variante %s" % (name, var) if var else name
+
+
+def step_users(steps: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Les utilisateurs SAP sous lesquels les étapes d'un run s'exécutent (``AUTHCKNAM``)."""
+    return sorted({str(step.get("AUTHCKNAM") or "").strip().upper() for step in steps} - {""})
+
+
+def planned_gaps(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any]],
+                 wanted: Mapping[str, Any], now: Optional[datetime] = None,
+                 client: str = "", step_user: str = "") -> list[str]:
+    """Ce qui empêche un run déjà planifié d'être celui que l'on demande : il ne
+    partirait pas, il tourne dans un autre mandant que ``client`` ou sous un autre
+    utilisateur que ``step_user`` (l'un et l'autre tus quand ils sont vides), il
+    exécute autre chose, ou il part à un autre moment. ``now`` est l'heure du
+    serveur, lue pour une demande de départ immédiat.
+
+    Le prochain départ d'un job périodique avance à chaque exécution, et un job gardé
+    conserve son rythme : l'écart se dit (`rhythm_difference`), il ne refuse pas."""
+    gaps = []
+    if str(row.get("STATUS") or "").strip() == "P":
+        gaps.append("statut P (sans condition de départ : il ne partirait jamais)")
+    owner = str(row.get("AUTHCKMAN") or "").strip()
+    if client and owner not in ("", client):
+        gaps.append("dans le mandant %s, %s demandé" % (owner, client))
+    users = step_users(steps)
+    if step_user and users not in ([], [step_user.strip().upper()]):
+        gaps.append("exécuté par %s, %s demandé" % (", ".join(users), step_user.strip().upper()))
+    asked = _step(wanted["program"], wanted["variant"])
+    found = [_step(step.get("PROGNAME"), step.get("VARIANT")) for step in steps]
+    if found != [asked]:
+        gaps.append("exécute %s, %s demandé" % (" puis ".join(found) or "aucun programme", asked))
+    period, start = period_hours_of(row), planned_start(row)
+    when: Optional[datetime] = wanted["start"]
+    if period is None:
+        gaps.append("période qui ne s'écrit pas en heures entières")
+    elif start is None:
+        gaps.append("sans date de départ (il attend un événement ou un autre job)")
+    elif when is None:
+        if now is None or start > now:
+            gaps.append("départ %s, immédiat demandé" % start)
+    elif not (wanted["period_hours"] and period) and start != when:
+        gaps.append("départ %s, %s demandé" % (start, when))
+    return gaps
+
+
+def rhythm_difference(row: Mapping[str, Any], wanted: Mapping[str, Any]) -> str:
+    """En quoi un run gardé ne se répète pas comme demandé, vide quand il le fait : une
+    autre période, ou la même décalée (toutes les heures à 35 au lieu de l'heure pile)."""
+    period, asked = period_hours_of(row), wanted["period_hours"]
+    start, when = planned_start(row), wanted["start"]
+    same = period == asked and not (period and start and when
+                                    and (start - when).total_seconds() % (period * 3600))
+    return "" if same else "prochain départ %s, période de %s heure(s) ; demandé : %s, %s heure(s)" % (
+        start, period, when or "immédiat", asked)

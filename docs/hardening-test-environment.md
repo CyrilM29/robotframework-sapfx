@@ -53,6 +53,8 @@ WebGUI entirely. Trial systems such as the A4H Docker image typically run an
 unpatched kernel: keep them on an isolated network, activate the `webgui`
 service on test systems only, and never expose it beyond the test segment.
 
+## 2. Workstation side (SAP GUI for Windows)
+
 ### Patch level: input-history encryption (CVE-2025-0055)
 
 Until January 2025, SAP GUI for Windows stored the **input history** (every
@@ -70,8 +72,9 @@ the Windows profile. On a test workstation: **Options → Local Data → History
 disable**, and purge existing `SAPHistory*.db` files.
 
 **Preflight:** `Client Security Should Be Hardened` fails if the client is
-CVE-vulnerable or if history databases are present
-(`allow_input_history=True` to tolerate knowingly);
+CVE-vulnerable, if history databases are present
+(`allow_input_history=True` to tolerate knowingly), or if the SAP GUI version
+could not be read (attach to SAP Logon first);
 `Get Client Security Status` returns the full read-only posture (also through
 rf-mcp).
 
@@ -102,7 +105,7 @@ rf-mcp).
   (Robot Framework 7.4): `-v "SAP_PASSWORD: Secret:…"`. A `Secret` is masked
   everywhere (even a TRACE log only shows `<secret>`) and every
   password-accepting keyword of the three libraries takes it
-  (`Input Password`, `Open Sap Session`, `Open Api Session`,
+  (`Input Password`, `Log In To Sap`, `Open Sap Session`, `Open Api Session`,
   `Open Rfc Connection`, `Log In Via Identity Provider`, `Fill Ui5 Input`,
   `Fill Dom Input`, `Fill Wc Input`, `Fill Sid Input`), unwrapping it only
   at the COM/HTTP boundary, or handing it to the Browser library's
@@ -150,14 +153,19 @@ rf-mcp).
   refusal sends nothing to SAP (`SapFioriLibrary` does not read it: a click in
   the browser is not covered): `read_only` refuses every write, `full` (the
   default) lets writes through and logs them. A write is the save gesture on
-  the screen (virtual key 11, button `tbar[0]/btn[11]`), an HTTP method other
+  the screen (virtual key 11, button `tbar[0]/btn[11]`, and since 2026-12-27
+  any button carrying the save icon, or the key that presses it: the dialog that
+  creates a transport request saves on Enter), an HTTP method other
   than `GET`/`HEAD`, or an RFC module outside the read allowlist (a synchronous
   RFC call commits when it returns, so refusing the commit alone would protect
   nothing). The policy read from the environment is locked, and its SHA-256
   fingerprint goes into every entry of the audit log (cumulative JSONL file
   with `SAPFX_AUDIT_LOG`, decisions and named targets only, never a value).
-  Whoever controls the workstation can bypass it, and a button that commits
-  without the save gesture is not recognised: the barrier remains the SAP
+  Whoever controls the workstation can bypass it. Not recognised on the screen: a
+  delete that writes at once, a menu entry, a button in the toolbar of a control
+  (an ALV grid), a "Yes" answered to a question. Nor does `read_only` prevent the
+  technical trace a program leaves behind, such as the application log of an
+  RSA3 test extraction: it protects data, not logs. The barrier remains the SAP
   authorization of the test user, which this guardrail complements and never
   replaces. The transaction lists also apply to a transaction played over RFC
   (`Call Rfc` on `ABAP4_CALL_TRANSACTION`). Setting a policy from a suite,

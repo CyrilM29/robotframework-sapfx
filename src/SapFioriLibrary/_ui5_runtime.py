@@ -28,6 +28,9 @@ _ALLOWED_KEYS = {
     "id",            # identifiant exact du contrôle, p. ex. "sdk---app--searchField"
     "idSuffix",      # FIN de l'identifiant : le motif des ids stables Fiori Elements
                      # ("fe::table::<Entity>::LineItem::Table" ; le préfixe app/route varie)
+    "label",         # le NOM AFFICHÉ, entier, sans tenir compte des majuscules, ou /regex/ :
+                     # le libellé du champ, le texte d'un bouton ou d'un lien, à défaut
+                     # l'info-bulle ou le texte d'invite. Contrôles visibles seulement
     "controlType",   # p. ex. "sap.m.Button"
     "properties",    # dict propriété -> valeur attendue, p. ex. {"text": "Create"}
     "bindingPath",   # dict, p. ex. {"path": "/Orders", "propertyPath": "Status"}
@@ -59,6 +62,9 @@ def build_control_selector(**kwargs: Any) -> dict[str, Any]:
     if not selector:
         raise ValueError("Empty UI5 selector. Provide at least one of: %s"
                          % sorted(_ALLOWED_KEYS))
+    if "label" in selector and not str(selector["label"]).strip(" \t:*"):
+        raise ValueError("label= est vide : donner le nom affiché du contrôle. Sans nom, tout "
+                         "contrôle de la page conviendrait.")
     for key in _DICT_KEYS:
         if key in selector:
             selector[key] = _coerce_dict(selector[key], key)
@@ -98,10 +104,11 @@ def selector_to_json(selector: dict[str, Any]) -> str:
 # Clés du sélecteur du moteur **Web Components** (`Resolve Wc Control`) : les pages
 # « pur UI5 Web Components » (ex. home SuccessFactors) rendent des custom elements
 # <ui5-button>… SANS runtime UI5 classique : registre vide, moteurs role/xpath
-# aveugles. Ce moteur scanne les hôtes custom elements du light DOM.
+# aveugles. Ce moteur scanne les hôtes custom elements, shadow roots ouverts compris.
 _WC_ALLOWED_KEYS = {
     "tag",         # 'Button' (type court) ou 'ui5-button' (tag complet) ; matche
-                   # aussi les tags SCOPÉS ui5-button-<suffixe> (scoping UI5 WC)
+                   # aussi les tags SCOPÉS ui5-button-<suffixe> (scoping UI5 WC),
+                   # jamais un autre composant de la famille (ui5-button-badge)
     "text",        # sous-chaîne insensible à la casse (ou /regex/flags) sur le textContent
     "name",        # NOM ACCESSIBLE de l'hôte (accname simplifié : aria-labelledby,
                    # aria-label, accessible-name/accessibleName (la convention
@@ -295,6 +302,12 @@ from ._ui5_theme import (  # noqa: E402,F401  (réexport de compatibilité)
 )
 
 
+def without_rows(payload: dict[str, Any], description: str) -> str:
+    """Le contrôle désigné n'est pas une table : ni ``items``, ni ``rows``."""
+    return ("%s a résolu un %s, qui n'expose ni l'agrégation items ni l'agrégation rows : ce "
+            "n'est pas une table. " % (description, payload.get("type") or "contrôle de type inconnu"))
+
+
 def table_read_verdict(payload: Any, description: str) -> list[dict[str, Any]]:
     """Tranche le constat de lecture de table rendu par le bundle : les lignes,
     ou un échec ACTIONNABLE. Le cœur de `Read Ui5 Table`.
@@ -304,7 +317,7 @@ def table_read_verdict(payload: Any, description: str) -> list[dict[str, Any]]:
     n'affirme rien. Mesuré live sur la ``sap.ui.documentation.LightTable`` du
     Demo Kit OpenUI5 (2026-08-30) : le sélecteur résout exactement 1 contrôle,
     ce contrôle porte bien ses lignes, et la lecture rendait ``[]`` sans un mot.
-    Trois issues sont donc distinguées ici, et une seule est un succès :
+    Quatre issues sont donc distinguées ici, et une seule est un succès :
 
     * le contrôle n'expose ni ``items`` ni ``rows`` : sa structure ne se lit pas
       par cette voie, l'échec nomme le type et renvoie vers la lecture au
@@ -312,7 +325,9 @@ def table_read_verdict(payload: Any, description: str) -> list[dict[str, Any]]:
     * il porte des lignes mais AUCUNE n'expose de cellules : même remède, et le
       compte des lignes écartées est dit, parce que c'est lui qui prouve que la
       table n'est pas vide ;
-    * il porte des lignes lisibles, ou n'en porte aucune : la liste est rendue
+    * il annonce des lignes et n'en affiche aucune : elles ne sont pas arrivées,
+      et rendre ``[]`` ferait passer un « la table est vide » (2026-12-29) ;
+    * il porte des lignes lisibles, ou n'en annonce aucune : la liste est rendue
       telle quelle, une table vraiment vide restant un résultat légitime.
 
     ``payload`` absent (``None``) signifie que la page n'a pas de runtime UI5 ou
@@ -337,10 +352,7 @@ def table_read_verdict(payload: Any, description: str) -> list[dict[str, Any]]:
         "sap.ui.table.Table.")
 
     if not payload.get("source"):
-        raise AssertionError(
-            "%s a résolu un %s, qui n'expose ni l'agrégation items ni "
-            "l'agrégation rows : ses lignes ne se lisent pas par Read Ui5 "
-            "Table. %s" % (description, type_name, remedy))
+        raise AssertionError(without_rows(payload, description) + remedy)
 
     if candidates and not rows:
         raise AssertionError(
@@ -348,6 +360,13 @@ def table_read_verdict(payload: Any, description: str) -> list[dict[str, Any]]:
             "cellules (getCells) : Read Ui5 Table ne sait pas la lire et rendre "
             "une liste vide la ferait passer pour une table vide. %s"
             % (description, type_name, candidates, remedy))
+
+    declared = payload.get("declared")
+    if not rows and isinstance(declared, (int, float)) and declared > 0:
+        raise AssertionError(
+            "%s a résolu un %s qui annonce %d ligne(s) et n'en affiche aucune : ses données ne sont pas "
+            "encore arrivées (Wait For Ui5 Table Rows les attend), la table n'est pas dessinée, ou ses "
+            "groupes sont tous repliés." % (description, type_name, declared))
 
     # Des lignes écartées alors qu'il en reste de lisibles est le cas légitime
     # et fréquent des en-têtes de groupe d'une sap.m.Table : rien à signaler.
@@ -360,19 +379,26 @@ def build_intent_hash(intent: str, params: dict[str, Any] | None = None) -> str:
     ``build_intent_hash("SalesOrder-manage", {"SalesOrder": "1234"})`` →
     ``#SalesOrder-manage?SalesOrder=1234``. Valide la forme de l'intent
     (échec immédiat avec la forme attendue, pas de hash silencieusement
-    cassé) ; les paramètres sont encodés URL et émis en ordre déterministe."""
-    intent = str(intent).strip().lstrip("#")
-    if not _INTENT_RE.match(intent):
+    cassé) ; les paramètres sont encodés URL et émis en ordre déterministe.
+    Ceux que l'intent porte déjà (``SalesOrder-manage?SalesOrder=1234``) viennent
+    d'une adresse : gardés tels quels, jamais encodés une seconde fois."""
+    given = parse_location("#" + str(intent).strip().lstrip("#"))
+    if given["intent"] is None or given["app_route"]:
         raise ValueError(
             "Intent FLP invalide : %r. Forme attendue 'SemanticObject-action' "
-            "(ex. 'Shell-home', 'SalesOrder-manage')." % intent)
-    hash_ = "#" + intent
-    if params:
-        pairs = "&".join(
-            "%s=%s" % (quote(str(k), safe=""), quote(str(v), safe=""))
-            for k, v in sorted(params.items()))
-        hash_ += "?" + pairs
-    return hash_
+            "(ex. 'Shell-home', 'SalesOrder-manage'), suivie au besoin de ses "
+            "paramètres ('SalesOrder-manage?SalesOrder=1234')." % intent)
+    own = given["intent_params"]
+    named = {str(name): str(value) for name, value in (params or {}).items()}
+    clash = sorted(name for name, value in named.items() if own.get(name, value) != value)
+    if clash:
+        raise ValueError(
+            "Paramètre donné deux fois avec deux valeurs, dans l'intent %r et en "
+            "argument nommé : %s. N'en garder qu'une." % (intent, ", ".join(clash)))
+    pairs = [pair for pair in given["fragment"].partition("?")[2].split("&") if pair]
+    pairs += ["%s=%s" % (quote(name, safe=""), quote(value, safe=""))
+              for name, value in sorted(named.items()) if name not in own]
+    return "#" + given["intent"] + ("?" + "&".join(pairs) if pairs else "")
 
 
 def parse_location(url: str) -> dict[str, Any]:

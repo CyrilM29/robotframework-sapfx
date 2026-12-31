@@ -38,7 +38,7 @@ narrow and well-defined: exactly the things we add in `SapEccLibrary`.
 |---|-----|--------------------|---------|
 | 1 | **No real synchronisation.** Only a fixed `time.sleep(self.explicit_wait)` after each keyword. No `session.Busy` polling, no "wait until present". | `explicit_wait` set by `set_explicit_wait`; every keyword ends in `time.sleep`. | `keywords/_waits.py`: `Wait Until Busy Done`, `Wait Until Element Present`, `Wait Until Element Value Is`. |
 | 2 | **Locale-fragile transaction check.** Unknown-tcode detection string-matches the status bar in **Dutch/English/German only**. | `run_transaction` compares against `"Transactie %s bestaat niet"`, `"Transaction %s does not exist"`, `"Transaktion %s existiert nicht"`. | `Run Transaction` compares the active transaction (`session.Info.Transaction`) with the requested code (locale-independent). |
-| 3 | **No connection bootstrap.** Assumes the Logon Pad is already running; docs tell you to start it with AutoIt/Process library. | `connect_to_session` raises "is Sap Logon Pad open?" if not. | `keywords/_connection.py`: `Open Sap Logon` (launch exe + wait for engine), `Close Sap Logon`, `Connect To Session With Retry`. |
+| 3 | **No connection bootstrap.** Assumes the Logon Pad is already running; docs tell you to start it with AutoIt/Process library. | `connect_to_session` raises "is Sap Logon Pad open?" if not. | `keywords/_connection.py`: `Open Sap Logon` (launch exe + wait for engine), `Close Sap Logon`, `Connect To Session With Retry`. `keywords/_connection_close.py`: `Close Sap Gui Connection` closes a connection with all its sessions without going through the screen, and checks that it is gone. |
 | 4 | **Grid addressed only by technical column id.** You must know `"MATNR"` etc. (found via the external Scripting Tracker). | `get_cell_value(table_id, row, col_id)` takes a raw `col_id`. | `keywords/_grid.py`: resolve columns by visible title, `Read Grid` → list of dicts. |
 | 5 | **No status-message helpers.** | (none) | `Get Status Message`, `Status Message Should Be Success`. |
 
@@ -86,7 +86,8 @@ attribution.
 | `Take Screenshot`, `Enable Screenshots On Error`, `Disable Screenshots On Error` | `keywords/_screenshots.py` | the SAP window (modal included) is captured as a PNG, not the whole screen; a failed capture never hides the original error |
 | `Set Explicit Wait` | `keywords/_waits.py` | any Robot Framework time string, previous value returned |
 | `Doubleclick Element`, `Select Context Menu Item` | `keywords/_grid_actions.py` | an ALV grid is addressed by cell instead of the tree API |
-| `Select Node`, `Select Node Link` | `keywords/_trees.py` | selection verified by reading `SelectedNode` back |
+| `Select Node` | `keywords/_trees.py` | selection verified by reading `SelectedNode` back |
+| `Select Node Link` | `keywords/_tree_items.py` | an item that is not a link is refused; waits for SAP after the click |
 | `Select From List By Label` | `keywords/_combobox.py` | display mode and unknown labels refused, selection read back |
 | `Run Transaction` | `SapEccLibrary.py` | the active transaction is compared with the requested code, whatever the language |
 

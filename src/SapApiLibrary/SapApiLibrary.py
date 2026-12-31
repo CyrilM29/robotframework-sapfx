@@ -57,115 +57,84 @@ from ._core import _ApiCore
 from ._discovery import DiscoveryKeywords
 from ._http import (  # noqa: F401  (re-exports : surface historique du module)
     _TRUTHY,
+    _refuse_incomplete_credentials,
+    _same_target,
     _ApiSession,
     _RequestError,
     _SameOriginRedirectHandler,
     _as_bool,
 )
 from ._odata_read import OdataReadKeywords
+from ._odata_wait import OdataWaitKeywords
 from ._odata_write import OdataWriteKeywords
 from ._http_security import HttpSecurityKeywords
+from ._rfc_system_time import RfcSystemTimeKeywords
+from ._rfc_table_wait import RfcTableWaitKeywords
 
 class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
-                    OdataReadKeywords, HttpSecurityKeywords, _ApiCore):
-    """Bibliothèque Robot Framework pour parler aux APIs SAP (OData v2/v4, RFC).
+                    OdataReadKeywords, OdataWaitKeywords, RfcTableWaitKeywords,
+                    RfcSystemTimeKeywords, HttpSecurityKeywords, _ApiCore):
+    """Teste SAP sans écran, par ses services OData et ses appels de fonctions à distance (RFC).
 
-    == Sessions ==
-    `Open Api Session` mémorise URL de base, authentification (Basic, OAuth2
-    client credentials via ``token_url`` / ``client_id`` / ``client_secret``,
-    certificat client mTLS via ``client_cert`` / ``client_key``, ou clé d'API
-    en en-tête via ``api_key``), client SAP et cookies ; tous les keywords OData s'y réfèrent par ``alias`` (plusieurs
-    systèmes simultanés possibles). Par exemple :
+    Elle prépare et nettoie des données de test, vérifie en base ce qu'un écran a écrit, et teste les services eux-mêmes.
+    OData passe par HTTP et ne demande rien d'autre. RFC, le protocole des modules fonction de SAP, demande un composant de
+    plus, décrit sous `RFC et BAPI`.
 
-    | `Open Api Session`    http://vhcala4hci:50000    user=DEVELOPER
-    | ...    password=${SAP_PASSWORD}    sap_client=001
-    | ${n}=    `Get Odata Count`    /sap/opu/odata/sap/SEPMRA_SHOP/Products
+    == Premiers pas ==
+    | `Open Api Session`    http://my-sap-host:50000    user=MYUSER    password=${SAP_PASSWORD}    sap_client=001
+    | ${count}=    `Get Odata Count`    /sap/opu/odata/sap/SEPMRA_SHOP/Products
+    | Should Be True    ${count} > 0
+    | `Close Api Session`
 
-    == OData v2 et v4 ==
-    `Get Odata Entities` renvoie la liste quelle que soit l'enveloppe
-    (``d.results`` v2, ``value`` v4), et suit la pagination server-driven
-    avec ``follow_next=True`` ; `Get Odata Count` lit ``$count``.
-    Écritures : `Post Odata`, `Patch Odata`, `Delete Odata` (protocole CSRF
-    SAP automatique, ``If-Match`` géré), `Call Odata Function` (function
-    imports v2, actions v4) et `Post Odata Batch` (multipart, changeset
-    atomique).
+    Pour un mot de passe, déclarer la variable en ``Secret`` sur la ligne de commande (``-v "SAP_PASSWORD: Secret:..."``) :
+    Robot Framework le masque alors dans tous les journaux.
 
-    == Fabrique de données de test ==
-    ``track=True`` sur `Post Odata` (ou `Register Created Entity`) mémorise
-    chaque entité créée ; `Delete Created Entities` les supprime en teardown
-    (ordre inverse, best-effort, rapport JSON-safe) ; `Ensure Odata Entity`
-    crée seulement si absent. Le patron maison : préparer et nettoyer par
-    l'API, ne piloter l'écran que pour ce qu'on teste.
+    == Donner un nom à une connexion ==
+    Chaque connexion a un nom, son ``alias``. `Open Api Session` (HTTP) et `Open Rfc Connection` (RFC) le donnent, les autres
+    keywords s'en servent pour savoir à quel système parler. Une suite qui ne vise qu'un système peut l'oublier : sans
+    ``alias``, le nom est ``default`` partout. Avec deux systèmes, nommer chacun (``alias=qa``, ``alias=dev``) et répéter le
+    nom à chaque keyword. Les sessions HTTP et les connexions RFC sont rangées à part : un même nom peut servir aux deux.
 
-    == Perception et préflight (le canal sans écran) ==
-    `Get Odata Metadata` parse le ``$metadata`` (entity sets, clés,
-    propriétés, libellés ``sap:label``) ; `Find Odata Property By Label` est
-    le localisateur « libellé humain » du canal API ; `List Odata Services`
-    lit le catalogue Gateway ; `Get Gateway Status` /
-    `Gateway Should Be Active` diagnostiquent une Gateway désactivée (le cas
-    A4H ``/IWFND/CM_COS/003``) en nommant la remédiation ;
-    `Wait Until Api Available` attend qu'un système (re)démarre ;
-    `List Api Sessions` expose l'état JSON-safe.
+    == Lire et écrire avec OData ==
+    OData est le protocole des services derrière les applications SAP Fiori. Un *entity set* est une liste
+    d'enregistrements (``Products``), une *entité* est l'un d'eux (``Products('HT-1000')``). `Get Odata Entities` lit une
+    liste, `Get Odata Count` la compte, `Post Odata`, `Patch Odata` et `Delete Odata` créent, modifient et suppriment. Les
+    versions 2 et 4 se lisent de la même façon, et le jeton de sécurité que SAP exige pour écrire (CSRF) est géré tout seul.
 
-    == RFC et BAPI (optionnel) ==
-    `Open Rfc Connection` / `Call Rfc` utilisent `pyrfc` si installé
-    (SAP NW RFC SDK requis) ; sinon l'erreur donne la marche à suivre.
-    `Call Bapi` vérifie les messages ``BAPIRET2`` par TYPE (``E`` / ``A`` / ``X``
-    = échec listant les messages, convention n°3 : jamais le texte localisé) ;
-    `Commit Bapi Transaction` / `Rollback Bapi Transaction` ferment la LUW.
-    `Wait For Background Job` suit un job de fond (TBTCO via RFC_READ_TABLE).
-    `Close All Api Sessions` ferme AUSSI les connexions RFC du namespace
-    (une connexion RFC orpheline = une session utilisateur restée ouverte
-    côté serveur) ; `Close All Rfc Connections` existe seul au besoin.
+    `List Odata Services` donne les services du système, `Get Odata Metadata` ce qu'un service contient, `Find Odata
+    Property By Label` le nom technique derrière un libellé. Quand tous les services répondent par une erreur, `Get Gateway
+    Status` dit si le composant qui les sert est activé.
 
-    == IDoc sortant (intégration asynchrone) ==
-    `Create Outbound Idoc` crée un IDoc depuis une liste imbriquée de
-    segments dont le découpage est LU au dictionnaire (`Describe Idoc Segment`,
-    `Describe Idoc Type`) ; son numéro est celui de la clôture, jamais
-    l'identifiant provisoire de l'ouverture. L'expédition (30 vers 03) reste
-    le moniteur WE14, un geste d'écran.
+    == Préparer et retirer des données de test ==
+    Avec ``track=True``, `Post Odata` retient ce qu'il crée, et `Delete Created Entities` retire le tout dans le teardown, le
+    dernier créé d'abord. `Ensure Odata Entity` ne crée un enregistrement que s'il manque.
 
-    `Wait For Idoc Status` attend un statut terminal PAR CODE : une erreur
-    échoue tout de suite en nommant le statut réel, un statut hors barème
-    n'est jamais un succès, un délai dépassé nomme le geste manquant.
-    `Get Idoc Counterpart` relie le sortant à l'ENTRANT que son bouclage tRFC
-    crée, par le TID. Le statut 53 n'existe que sur l'entrant ; le sortant
-    finit à 03, et sans profil entrant il reste vert pendant que l'entrant
-    naît en 56.
+    == RFC et BAPI ==
+    Un *module fonction* est un programme que SAP exécute pour un appelant extérieur ; une *BAPI* en est un que SAP publie
+    pour un objet métier. `Open Rfc Connection`, `Call Rfc` et `Call Bapi` demandent le paquet Python ``pyrfc`` et le SAP
+    NetWeaver RFC SDK, que SAP fournit à ses clients. Sans eux, le reste de la bibliothèque fonctionne, et `Open Rfc
+    Connection` échoue en donnant la marche à suivre.
 
-    Les profils se garantissent par `Ensure Idoc Outbound Profile` et
-    `Ensure Idoc Inbound Profile` (liste blanche obligatoire, profils livrés
-    refusés, jamais écrasés) et se défont par `Remove Idoc Outbound Profile`
-    et `Remove Idoc Inbound Profile`. `Read Idoc Segments`, `Set Idoc Status`
-    (jamais un statut de succès) et `Delete Idoc` (liste blanche obligatoire)
-    complètent le cycle.
+    `Read Rfc Table` lit les lignes d'une table de la base. `Call Bapi` juge les messages de la BAPI par leur type, jamais
+    par leur texte, et une modification n'est enregistrée que par `Commit Bapi Transaction`.
 
-    == Posture de sécurité (lecture seule) ==
-    `Read Profile Parameters` lit un lot de paramètres de profil et rend, pour
-    chacun, ``defined`` avec sa valeur ou ``unknown`` avec ``None``. C'est
-    toute la raison d'être du keyword : le module ABAP ne refuse PAS un
-    paramètre qu'il ignore, il rend un code de retour non nul et une chaîne
-    VIDE, et il est SENSIBLE À LA CASSE. Une lecture directe confond donc
-    « absent » et « à zéro », et un contrôle écrit sur un nom mal orthographié
-    passe au vert en affirmant une absence de durcissement jamais mesurée.
-    `Profile Parameters Should Be Defined` en fait la garde à poser en tête de
-    campagne, avant tout jugement de conformité.
+    == Jobs de fond et IDocs ==
+    `Schedule Background Job` lance un rapport en arrière-plan, `Wait For Background Job` attend sa fin, `Read Job Spool` lit
+    la liste qu'il a imprimée.
 
-    `Get Audit Configuration` complète le paramètre `rsau/enable`, qui répond
-    « armé » sans dire si le journal FILTRE : un journal armé avec zéro slot
-    actif n'enregistre pas ce qu'un auditeur croit, d'où le verdict
-    ``armed_without_filter``, distinct de ``filtering``.
-    `Read Rfc Destination Inventory` classe les destinations et dit lesquelles
-    conservent un logon vers un autre système, un chemin d'élévation dont
-    l'indice n'est pas dans une colonne mais dans un agrégat de marqueurs ;
-    il ne lit jamais un secret, il constate qu'il en existe un.
-    `Read Standard Users Status` rend l'état des comptes livrés par SAP, un
-    compte ABSENT étant rendu comme tel plutôt qu'omis.
+    Un *IDoc* est le document que les systèmes SAP s'échangent. `Create Outbound Idoc` en crée un, `Wait For Idoc Status`
+    attend son statut final, `Get Idoc Counterpart` retrouve l'IDoc entrant né de lui quand un système s'envoie à lui-même.
+    Un IDoc sortant arrivé au statut 03 est parti ; il ne prouve pas que le destinataire l'a comptabilisé, ce que dit
+    seulement le statut 53 de l'IDoc entrant.
 
-    `Read Security Posture` relit un artefact de posture (JSON) tel quel.
+    == Lire les réglages de sécurité ==
+    Ces keywords lisent et ne changent rien. `Read Profile Parameters` distingue un paramètre qui n'existe pas d'un
+    paramètre vide, `Read Standard Users Status` donne l'état des comptes livrés par SAP, `Read Rfc Destination Inventory`
+    les destinations qui gardent un logon vers un autre système, `Get Audit Configuration` si le journal d'audit de sécurité
+    enregistre vraiment quelque chose.
     """
 
-    __version__ = "0.8.8"
+    __version__ = "0.8.9"
     ROBOT_LIBRARY_SCOPE = "SUITE"
     ROBOT_LIBRARY_DOC_FORMAT = "ROBOT"
     # Types métier d'arguments (backlog 2.75) : Robot convertit, Libdoc publie
@@ -202,30 +171,37 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
                          api_key: Optional[Union[str, Secret]] = None,
                          api_key_header: str = "APIKey",
                          headers: Optional[dict] = None) -> str:
-        """Ouvre une session API vers ``base_url`` (mémorise auth,
-        ``sap-client`` ajouté à chaque requête, cookies). Retourne l'alias.
+        """Déclare un système SAP à joindre par HTTP, avec de quoi s'y authentifier.
 
-        ``headers`` : en-têtes par défaut supplémentaires de la session,
-        appliqués en DERNIER (ils peuvent donc surcharger l'en-tête
-        ``Accept: application/json`` maison). Cas d'usage relevé live (2026-08-26, site
-        SAP Build Work Zone) : un approuter BTP arbitre entre page HTML et
-        réponse JSON sur l'en-tête ``Accept``, que la session ne permettait
-        pas de poser. Les valeurs ne sont jamais journalisées.
+        À appeler dans le Suite Setup, avant tout keyword OData. Le système décide de
+        l'authentification :
+        - un système ABAP de test : ``user``, ``password`` et ``sap_client`` ;
+        - un service cloud (SAP BTP, SAP S/4HANA Cloud), en OAuth2 : ``token_url``, ``client_id`` et
+          ``client_secret``, lus dans sa clé de service ;
+        - un système à certificat client : ``client_cert`` et ``client_key`` ;
+        - le bac à sable SAP Business Accelerator Hub : ``api_key``.
 
-        Quatre modes d'authentification, cumulables avec ``sap_client`` :
-        *Basic* (``user`` / ``password``), *OAuth2 client credentials*
-        (``token_url`` + ``client_id`` + ``client_secret``, plus
-        ``oauth_scope`` au besoin : token demandé au premier appel, rafraîchi à
-        expiration et rejoué UNE fois sur 401 ; si Basic est aussi fourni, le
-        Bearer l'emporte), *mTLS* (``client_cert``, plus ``client_key`` au besoin :
-        certificat client présenté au serveur), et *clé d'API*
-        (``api_key``, envoyée dans l'en-tête ``api_key_header``, ``APIKey``
-        par défaut : c'est l'authentification du bac à sable SAP Business
-        Accelerator Hub, api.sap.com). La clé n'est jamais journalisée, et
-        une clé vide est REFUSÉE : l'en-tête partirait sans authentifier et
-        l'échec n'arriverait qu'au premier appel, en HTTP 401 muet sur sa
-        cause. ``verify_tls=False`` accepte un certificat serveur
-        auto-signé (systèmes de test).
+        Arguments :
+        - ``base_url`` : le protocole, l'hôte et le port : ``http://my-sap-host:50000``.
+        - ``user``, ``password`` : le compte SAP et son mot de passe.
+        - ``sap_client`` : le mandant ; sans lui, celui du système.
+        - ``alias`` : le nom de la session (voir `Donner un nom à une connexion`). Un nom déjà pris
+          est remplacé. Les données que `Delete Created Entities` doit supprimer suivent sur le
+          même système ; ailleurs, un avertissement les compte.
+        - ``timeout`` : le temps d'attente d'une réponse, 30 secondes sauf réglage à l'import.
+        - ``verify_tls`` : ``False`` accepte le certificat auto-signé d'un système de test.
+        - ``client_cert``, ``client_key`` : le fichier du certificat et, s'il est à part, celui de
+          sa clé privée. Une clé protégée par un mot de passe est refusée.
+        - ``token_url`` : l'adresse qui délivre les jetons OAuth2. OAuth2 l'emporte sur ``user``.
+        - ``client_id``, ``client_secret`` : l'identifiant et le secret OAuth2.
+        - ``oauth_scope`` : le périmètre, quand le service en exige un.
+        - ``api_key``, ``api_key_header`` : la clé, et l'en-tête HTTP qui la porte.
+        - ``headers`` : un dictionnaire d'en-têtes HTTP, joints à chaque requête.
+
+        Rend l'alias, valable dans cette suite. Rien ne part encore : une adresse fausse ou un
+        mauvais mot de passe se voit au premier appel, `Gateway Should Be Active` par exemple.
+        Échoue quand la moitié des identifiants manque : ``user`` sans ``password``, ``client_id``
+        sans ``token_url``.
 
         Exemple :
         | `Open Api Session`    http://localhost:50000    user=DEVELOPER    password=${SAP_PASSWORD}
@@ -234,6 +210,8 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
         | Should Be True    ${products} > 0
         """
         alias = self._validate_alias(alias)
+        _refuse_incomplete_credentials(user, password, token_url, client_id,
+                                       client_secret, client_cert, client_key)
         secs = timestr_to_secs(timeout) if timeout else self.default_timeout
         tls_verified = _as_bool(verify_tls)
         if not tls_verified:
@@ -268,36 +246,62 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
                     "API session '%s' sends its API key over plain http:// "
                     "(cleartext). Acceptable on an isolated test system; "
                     "prefer https:// anywhere else." % alias)
-        self._api_sessions()[alias] = _ApiSession(
+        session = _ApiSession(
             base_url, user, password, sap_client, secs, tls_verified,
             client_cert=client_cert, client_key=client_key,
             token_url=token_url, client_id=client_id,
             client_secret=client_secret, oauth_scope=oauth_scope,
             api_key=api_key, api_key_header=api_key_header,
             extra_headers=headers)
+        previous = self._api_sessions().get(alias)
+        if previous is not None and _same_target(previous, session):
+            session.created_entities = previous.created_entities
+        elif previous is not None:
+            self._warn_leftovers(alias, previous, "rouverte vers un autre système ou mandant")
+        self._api_sessions()[alias] = session
         return alias
 
+    @staticmethod
+    def _warn_leftovers(alias: str, session: _ApiSession, event: str) -> None:
+        """Avertit des données créées que plus aucune session ne suivra."""
+        if session.created_entities:
+            logger.warn(
+                "API session '%s' %s avec %d entité(s) créée(s) non "
+                "nettoyée(s), que la bibliothèque oublie (Delete Created "
+                "Entities avant) : %s"
+                % (alias, event, len(session.created_entities),
+                   ", ".join(session.created_entities[:5])))
+
     def close_api_session(self, alias: str = "default") -> None:
-        """Oublie la session ``alias`` (cookies et token CSRF compris).
-        Avertit si des entités créées suivies n'ont pas été nettoyées
-        (`Delete Created Entities`) : jamais de fuite silencieuse.
+        """Oublie une session HTTP, avec ses cookies et son jeton de sécurité.
+
+        À appeler en fin de suite quand il faut n'en fermer qu'une. `Close All Api Sessions` les
+        ferme toutes, connexions RFC comprises. Rien n'est envoyé au système, et un nom inconnu ne
+        fait pas échouer le test.
+
+        Arguments :
+        - ``alias`` : la session à oublier (voir `Donner un nom à une connexion`).
+
+        Appeler `Delete Created Entities` avant, si le test a créé des données avec ``track=True``.
+        Sinon elles restent dans SAP et la bibliothèque ne sait plus les retrouver : un
+        avertissement donne leur nombre et les cinq premières.
 
         Exemple :
         | `Close Api Session`    a4h
         """
         session = self._api_sessions().pop(alias, None)
-        if session is not None and session.created_entities:
-            logger.warn(
-                "API session '%s' fermée avec %d entité(s) créée(s) non "
-                "nettoyée(s) (Delete Created Entities avant fermeture) : %s"
-                % (alias, len(session.created_entities),
-                   ", ".join(session.created_entities[:5])))
+        if session is not None:
+            self._warn_leftovers(alias, session, "fermée")
 
     def close_all_api_sessions(self) -> None:
-        """Oublie toutes les sessions API *et ferme les connexions RFC* du
-        namespace courant (teardown de suite) : une connexion RFC orpheline
-        est une session utilisateur restée ouverte côté serveur SAP, la même
-        leçon que le ``Close All Sap Sessions`` du canal GUI.
+        """Oublie toutes les sessions HTTP de la suite et ferme ses connexions RFC.
+
+        C'est le keyword du Suite Teardown, à placer après `Delete Created Entities`. Une connexion
+        RFC oubliée ouverte garde un utilisateur connecté côté SAP. Pour fermer une seule session ou
+        une seule connexion, prendre `Close Api Session` ou `Close Rfc Connection`.
+
+        Il n'échoue pas. Un avertissement signale les données créées avec ``track=True`` qui n'ont
+        pas été supprimées, et une connexion RFC qui s'est mal fermée.
 
         Exemple :
         | `Close All Api Sessions`
@@ -315,8 +319,14 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
         self.close_all_rfc_connections()
 
     def close_all_rfc_connections(self) -> None:
-        """Ferme toutes les connexions RFC du namespace courant (best-effort :
-        une connexion déjà morte n'empêche pas la fermeture des autres).
+        """Ferme toutes les connexions RFC de la suite.
+
+        Chaque connexion ouverte par `Open Rfc Connection` garde un utilisateur connecté côté SAP
+        tant qu'elle n'est pas fermée. Pour une seule, prendre `Close Rfc Connection` ; pour les
+        sessions HTTP en même temps, `Close All Api Sessions`.
+
+        Une connexion déjà morte donne un avertissement, et les suivantes se ferment quand même.
+        Sans connexion ouverte, il ne se passe rien.
 
         Exemple :
         | `Close All Rfc Connections`
@@ -332,20 +342,25 @@ class SapApiLibrary(OdataWriteKeywords, DiscoveryKeywords,
                             % (alias, exc))
 
     def list_api_sessions(self) -> dict[str, Any]:
-        """Retourne l'état *JSON-safe* du canal API dans le namespace
-        courant : ``{"api_sessions": [{alias, base_url, sap_client,
-        authenticated, oauth, csrf_token_cached, requests, errors,
-        created_entities}], "rfc_connections": [alias…]}``.
+        """Donne les sessions HTTP et les connexions RFC ouvertes, et ce que chaque session HTTP a déjà
+        fait.
 
-        JAMAIS de credentials : ``authenticated`` dit seulement si la session
-        porte une authentification Basic OU une clé d'API, ``oauth`` si elle
-        porte un client OAuth2, ``csrf_token_cached`` si un token CSRF a déjà
-        été obtenu ;
-        ``requests`` / ``errors`` viennent de la télémétrie du canal,
-        ``created_entities`` compte les entités suivies
-        par la fabrique de données. C'est la perception du canal API (il n'a
-        pas d'écran), consommée par le state provider rf-mcp (`SapApiPlugin`)
-        et utile en débogage de suite multi-alias.
+        Utile pour comprendre un test qui parle à plusieurs systèmes. Aucun mot de passe, aucun
+        jeton, aucune clé n'y figure.
+
+        Rend un dictionnaire à deux clés. ``rfc_connections`` est la liste des noms de connexions
+        RFC. ``api_sessions`` est une liste de dictionnaires, un par session HTTP, dans l'ordre des
+        noms, avec :
+        - ``alias``, ``base_url`` et ``sap_client`` : le nom, l'adresse et le mandant ;
+        - ``authenticated`` : un utilisateur ou une clé d'API a été donné ;
+        - ``oauth`` : la session passe par OAuth2 ;
+        - ``csrf_token_cached`` : le jeton que SAP exige pour écrire a déjà été demandé ;
+        - ``requests`` et ``errors`` : le nombre de requêtes envoyées, et de celles qui ont échoué ;
+        - ``created_entities`` : le nombre de données créées que `Delete Created Entities`
+          supprimera.
+
+        ``authenticated`` dit que des identifiants ont été donnés, rien de plus : SAP peut encore
+        les refuser.
 
         Exemple :
         | ${state}=    `List Api Sessions`

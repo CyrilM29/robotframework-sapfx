@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from sapfx_common import http_security
+from sapfx_common.robot_args import OptionalNameListInput, as_name_list
 
 from ._service_nature import ServiceNatureKeywords
 
@@ -36,20 +37,31 @@ class HttpSecurityKeywords(ServiceNatureKeywords):
     def get_api_cookie_security(self, alias: str = "default",
                                 probe_path: Optional[str] = None
                                 ) -> dict[str, Any]:
-        """Observe les *propriétés de transport des cookies* que la cible
-        pose, et rend ``{"total", "names", "without_httponly",
-        "without_secure", "without_samesite", "all_protected", "over_https",
-        "cookies"}``.
+        """Regarde comment les cookies posés par SAP sont protégés, sans jamais lire leur valeur.
 
-        ``probe_path`` déclenche d'abord un appel de lecture pour que la cible
-        pose ses cookies : sans lui, une session fraîchement ouverte n'a rien
-        à observer et le résumé serait vide, ce qui se lirait comme « aucun
-        cookie non protégé ». C'est le faux positif le plus facile à commettre
-        ici, donc le keyword rend ``total`` et l'appelant peut le garder.
+        Un cookie de session volé ouvre la session de l'utilisateur. Trois marques le protègent dans
+        le navigateur : ``HttpOnly`` (aucun script ne peut le lire), ``Secure`` (il ne voyage qu'en
+        HTTPS) et ``SameSite`` (il ne suit pas les requêtes venues d'autres sites).
 
-        *Aucune valeur de cookie n'est lue ni rendue.* Le keyword constate
-        des propriétés de transport ; un identifiant de session recopié dans
-        un rapport ou un artefact committé serait un secret exposé.
+        Arguments :
+        - ``alias`` : la session dont on regarde les cookies (voir `Donner un nom à une connexion`).
+        - ``probe_path`` : une adresse à lire d'abord, pour que SAP pose ses cookies. À donner sur
+          une session qui n'a encore rien lu.
+
+        Rend un dictionnaire :
+        - ``total`` et ``names`` : le nombre de cookies et leurs noms ;
+        - ``without_httponly``, ``without_secure``, ``without_samesite`` : les noms de ceux à qui la
+          marque manque ;
+        - ``over_https`` : ``True`` quand la session est en HTTPS ;
+        - ``all_protected`` : ``True`` quand il y a au moins un cookie et que tous portent
+          ``HttpOnly``, et aussi ``Secure`` sur une session HTTPS ;
+        - ``cookies`` : le détail de chacun (``name``, ``httponly``, ``secure``, ``samesite``,
+          ``path``, ``domain``).
+
+        Sans aucun cookie, toutes les listes sont vides, ce qui rassure à tort : vérifier ``total``.
+        ``SameSite`` ne compte pas dans ``all_protected``.
+
+        Échoue quand ``probe_path`` répond par une erreur HTTP.
 
         Exemple :
         | ${cookies}=    `Get Api Cookie Security`    alias=a4h    probe_path=/sap/opu/odata/iwfnd/catalogservice;v=2/ServiceCollection/$count
@@ -87,45 +99,64 @@ class HttpSecurityKeywords(ServiceNatureKeywords):
             fiches, over_https=str(session.base_url).lower().startswith("https"))
 
     def get_api_security_headers(self, path: str, alias: str = "default",
-                                 expected: Any = None) -> dict[str, Any]:
-        """Observe les *en-têtes de sécurité* de la réponse à une lecture, et
-        rend ``{"present", "missing", "values", "count_present",
-        "count_expected"}``.
+                                 expected: OptionalNameListInput = None) -> dict[str, Any]:
+        """Dit quels en-têtes de sécurité le serveur envoie avec une réponse, et lesquels manquent.
 
-        Aucun de ces en-têtes n'est obligatoire : ce sont des protections que
-        le navigateur applique quand le serveur les demande. Une cible qui n'en
-        pose aucun laisse ces protections à la charge de ce qui est devant
-        elle, et c'est un constat de posture, pas une non-conformité.
+        Ces en-têtes demandent au navigateur une protection de plus, contre l'affichage de la page
+        dans un autre site par exemple. Aucun n'est obligatoire, et leur absence se discute : un
+        serveur placé devant SAP peut les ajouter.
 
-        La comparaison est insensible à la casse, comme les en-têtes HTTP :
-        une lecture sensible à la casse déclarerait absent un en-tête présent.
+        Arguments :
+        - ``path`` : l'adresse à lire. Elle doit répondre sans erreur.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``expected`` : les en-têtes à chercher, séparés par des virgules
+          (``x-frame-options,referrer-policy``) ou dans une liste Robot. Sans lui :
+          ``strict-transport-security``, ``content-security-policy``, ``x-frame-options``,
+          ``x-content-type-options`` et ``referrer-policy``.
+
+        Rend un dictionnaire : ``present`` et ``missing`` (les noms, en minuscules), ``values`` (la
+        valeur de chaque en-tête présent), ``count_present`` et ``count_expected``. La casse du
+        serveur ne compte pas.
+
+        Échoue quand l'adresse répond par une erreur HTTP.
 
         Exemple :
         | ${headers}=    `Get Api Security Headers`    /sap/opu/odata/iwfnd/catalogservice;v=2/ServiceCollection/$count    alias=a4h
         | Log    ${headers}[missing]
         """
         _, headers, _ = self._request(alias, "GET", str(path), None)
-        return http_security.assess_security_headers(headers, expected)
+        return http_security.assess_security_headers(
+            headers, as_name_list(expected, "expected") or None)
 
     def confront_security_control(self, control: str, declared: Any,
                                   observed: Any,
                                   expectation: bool = True) -> dict[str, Any]:
-        """Confronte ce qu'un paramètre DÉCLARE et ce que le fil MONTRE, et
-        rend le verdict de la confrontation.
+        """Compare ce qu'un réglage de sécurité annonce avec ce que le système fait vraiment.
 
-        C'est le keyword qui fait d'une campagne multi-canal autre chose qu'une
-        juxtaposition de lectures : un canal de configuration donne la valeur,
-        celui-ci donne l'effet, et seul leur croisement dit si la protection
-        existe.
+        Un paramètre SAP peut être posé sans que la protection existe. Le keyword ne lit rien
+        lui-même : on lui donne le réglage, lu par `Read Profile Parameters` par exemple, et l'effet
+        constaté, avec `Get Api Cookie Security` ou un autre.
 
-        ``verdict`` vaut ``confirmed``, ``declared_without_effect`` (le faux
-        positif de conformité, mesuré sur la cible), ``effect_without_declaration``
-        ou ``undetermined``. Une observation absente rend toujours
-        ``undetermined`` et jamais une conformité.
+        Arguments :
+        - ``control`` : le nom du contrôle, au choix. Il sert à reconnaître le résultat.
+        - ``declared`` : la valeur du réglage, vide quand il n'existe pas. Elle est recopiée dans le
+          résultat, et son niveau n'est jamais interprété.
+        - ``observed`` : l'effet constaté, ``True`` ou ``False``. Laisser vide quand on n'a pas pu
+          regarder.
+        - ``expectation`` : l'effet que ce réglage devrait produire, ``True`` par défaut. Donner
+          ``False`` quand le réglage est éteint.
 
-        La valeur déclarée est rapportée telle quelle et *jamais interprétée
-        comme un niveau* : lire une échelle numérique comme un curseur de
-        durcissement est précisément l'erreur que l'observation a démentie.
+        Rend un dictionnaire : ``control``, ``declared``, ``observed``, ``note`` (l'explication) et
+        ``verdict`` :
+        - ``confirmed`` : l'effet constaté est celui qu'on attendait ;
+        - ``declared_without_effect`` : la protection attendue n'est pas là ;
+        - ``effect_without_declaration`` : la protection est là, sans venir de ce réglage ;
+        - ``undetermined`` : rien n'a été constaté, ou bien ni le réglage ni la protection n'existent.
+          Rien n'est prouvé.
+
+        La valeur du réglage ne dit pas s'il est allumé ou éteint. Avec un réglage éteint et
+        ``expectation`` oublié, le verdict accuserait à tort un réglage sans effet. Le test n'échoue
+        pas de lui-même : vérifier ``verdict``. Un ``control`` vide fait échouer.
 
         Exemple :
         | ${cookies}=    `Get Api Cookie Security`    alias=a4h    probe_path=/sap/opu/odata/iwfnd/catalogservice;v=2/ServiceCollection/$count

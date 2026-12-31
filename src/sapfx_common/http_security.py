@@ -112,7 +112,7 @@ def summarize_cookie_security(headers: Iterable[Any],
     ``over_https`` indique si la réponse a été servie en HTTPS. L'absence de
     ``Secure`` ne se juge pas de la même façon sur un canal en clair, où le
     drapeau n'aurait de toute façon rien à protéger : le résumé le RAPPORTE
-    dans les deux cas et laisse l'appelant décider, parce qu'exiger ``Secure``
+    dans les deux cas, et ``all_protected`` ne l'exige qu'en HTTPS : l'exiger
     d'un banc servi en HTTP rendrait une suite rouge à vie.
     """
     fiches = [parse_set_cookie(h) for h in headers]
@@ -125,7 +125,8 @@ def summarize_cookie_security(headers: Iterable[Any],
         "without_secure": sorted(f["name"] for f in fiches if not f["secure"]),
         "without_samesite": sorted(f["name"] for f in fiches
                                    if not f["samesite"]),
-        "all_protected": bool(fiches) and all(f["httponly"] for f in fiches),
+        "all_protected": bool(fiches) and all(
+            f["httponly"] and (f["secure"] or not over_https) for f in fiches),
         "cookies": sorted(fiches, key=lambda f: f["name"]),
     }
 
@@ -172,7 +173,9 @@ def confront_declared_and_observed(control: str, declared: Any,
       attraper, et le cas mesuré sur la cible ;
     - ``effect_without_declaration`` : l'effet est là sans que le paramètre
       l'annonce, donc quelque chose d'autre le produit ;
-    - ``undetermined`` : l'observation n'a pas eu lieu. JAMAIS une conformité.
+    - ``undetermined`` : l'observation n'a pas eu lieu, ou l'effet attendu
+      manque et le réglage n'a pas de valeur (absent, ou mal lu) : il n'y a
+      rien à confronter. JAMAIS une conformité.
 
     **La valeur déclarée n'est pas interprétée comme un niveau**, et c'est
     délibéré : lire une échelle numérique comme un curseur de durcissement est
@@ -188,6 +191,16 @@ def confront_declared_and_observed(control: str, declared: Any,
         verdict = "undetermined"
         note = ("L'effet n'a pas été observé : aucun verdict. Une observation "
                 "absente ne vaut jamais une conformité.")
+    elif attendu and not valeur and not observed:
+        verdict = "undetermined"
+        note = ("Le réglage n'a aucune valeur (il n'existe pas, ou sa lecture "
+                "a échoué) et l'effet n'est pas observé : rien à confronter. "
+                "Vérifier d'abord la lecture du réglage.")
+    elif attendu and not valeur:
+        verdict = "effect_without_declaration"
+        note = ("L'effet est observé alors que le réglage n'a aucune valeur : "
+                "autre chose le produit, et cette autre chose n'est pas "
+                "surveillée.")
     elif bool(observed) == attendu:
         verdict = "confirmed"
         note = "L'effet attendu est observé sur la réponse."

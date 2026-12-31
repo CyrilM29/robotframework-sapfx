@@ -37,6 +37,7 @@ from robot.utils import timestr_to_secs
 
 from sapfx_common.com_safety import ensure_com_initialized
 from sapfx_common.polling import poll_until, retry_call, retry_until
+from sapfx_common.sap_logon_entries import mask_router_password, server_refusal
 
 # Emplacements d'installation courants ; à remplacer via l'argument `path` ou la variable d'env SAPLOGON_PATH.
 _DEFAULT_SAPLOGON_PATHS = (
@@ -57,6 +58,14 @@ def _engine_is_alive(engine):
         return False
 
 
+class _PauseNotGiven(int):
+    """Le défaut ``0`` d'``explicit_wait``, distinct d'un zéro donné : sans lui,
+    s'attacher à SAP Logon effaçait la pause posée par `Set Explicit Wait`."""
+
+
+_PAUSE_NOT_GIVEN = _PauseNotGiven(0)
+
+
 class ConnectionKeywords:
     """Mixin ajouté à :class:`SapEccLibrary`."""
 
@@ -68,21 +77,26 @@ class ConnectionKeywords:
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
         _DEFAULT_ALIAS: str
         def _session_registry(self) -> dict: ...
+        def _unknown_logon_entry_hint(self, name: str) -> str: ...
         def _set_active_alias(self, alias: str) -> None: ...
         def _forget_dead_sap_sessions(self, own_logon_stopped: bool = False) -> list: ...
 
-    def connect_to_session(self, explicit_wait: int = 0):
-        """Se connecte au moteur de scripting du SAP Logon Pad en cours
-        d'exécution (sans ouvrir de connexion ni de session) et fixe la pause
-        de `Set Explicit Wait` (``0`` par défaut, une durée Robot sinon).
-        Échoue si aucun SAP Logon ne répond.
+    def connect_to_session(self, explicit_wait=_PAUSE_NOT_GIVEN):
+        """S'attache au SAP Logon qui tourne déjà sur le poste, sans ouvrir de connexion.
 
-        Seul un moteur qui RÉPOND est retenu : un Logon fermé laisse un moment
-        son entrée dans la table des objets actifs, et réutiliser son moteur
-        faisait échouer l'ouverture suivante en « serveur RPC non disponible »
-        (relevé le 2026-10-01). COM est initialisé sur le thread courant
-        d'abord : un orchestrateur qui exécute les keywords hors du thread
-        principal (le serveur rf-mcp) l'exige.
+        SAP Logon est la fenêtre qui liste les systèmes SAP du poste ; c'est par lui qu'un programme
+        conduit SAP GUI. Quand il est lancé avant les tests, ce keyword est la première étape, puis
+        `Open Connection` ou `Open Connection By String` ouvre la connexion. Quand il ne l'est pas,
+        `Open Sap Logon` le lance et s'y attache lui-même. Malgré son nom, le keyword ne donne accès
+        à aucun écran : pour reprendre une session déjà ouverte, prendre `Attach To Open Session`.
+
+        Arguments :
+        - ``explicit_wait`` : une pause fixe après chaque action, écrite comme un délai (``2s``,
+          ``500 ms``). ``0`` la supprime. Sans cet argument, la pause posée avant par `Set Explicit
+          Wait` reste ; il n'y en a aucune au départ.
+
+        Échoue quand aucun SAP Logon ne répond. S'il est encore en train de démarrer, `Connect To
+        Session With Retry` fait plusieurs essais.
 
         Exemple :
         | `Connect To Session`
@@ -95,19 +109,27 @@ class ConnectionKeywords:
             self.take_screenshot()
             raise Warning("Could not connect to Session, is Sap Logon Pad open?")
         self.sapapp = engine
-        self.set_explicit_wait(explicit_wait)
+        if explicit_wait is not _PAUSE_NOT_GIVEN:
+            self.set_explicit_wait(explicit_wait)
         self._explicit_pause()
 
     def connect_to_existing_connection(self, connection_name):
-        """Hérité de robotframework-sapguilibrary et gardé pour la compatibilité : pour
-        se rattacher à une session déjà ouverte par son rang, `Attach To Open Session`.
+        """Reprend une connexion SAP GUI déjà ouverte, désignée par le nom de son entrée dans SAP
+        Logon.
 
-        Rattache la bibliothèque à une connexion DÉJÀ ouverte, désignée par
-        sa description dans SAP Logon (le nom de l'entrée, ex. ``A4H``), et à
-        sa première session. Toutes les connexions ouvertes sont examinées ;
-        aucune ne porte ce nom = échec listant celles qui existent. Une
-        connexion ouverte par chaîne n'a pas de description : `Attach To Open
-        Session` la rattache par index.
+        La bibliothèque agit ensuite dans la première session de cette connexion, c'est-à-dire sa
+        première fenêtre SAP. Le keyword existe pour les suites écrites avec
+        robotframework-sapguilibrary. Pour une suite neuve, `Attach To Open Session` fait le même
+        travail en une ligne. Pour ouvrir une connexion nouvelle, prendre `Open Connection`.
+
+        Arguments :
+        - ``connection_name`` : la description de l'entrée dans SAP Logon, entière et avec les mêmes
+          majuscules.
+
+        Appeler `Connect To Session` avant : sans lui, le keyword échoue. Il échoue aussi quand
+        aucune connexion ouverte ne porte ce nom, en listant celles qui existent. Une connexion
+        ouverte par `Open Connection By String` n'a pas de description : seul `Attach To Open
+        Session` peut la reprendre.
 
         Exemple :
         | `Connect To Session`
@@ -132,10 +154,24 @@ class ConnectionKeywords:
                          % (connection_name, ", ".join(names) or "aucune"))
 
     def open_connection(self, connection_name):
-        """Ouvre la connexion enregistrée dans SAP Logon sous ``connection_name``
-        (la description COMPLÈTE de l'entrée, crochets compris) et attend que
-        sa session existe (jusqu'à ``default_timeout``). Pour un serveur sans
-        entrée enregistrée : `Open Connection By String`.
+        """Ouvre une connexion enregistrée dans SAP Logon, désignée par son nom, comme un double-clic
+        sur son entrée.
+
+        Au retour, l'écran de logon est affiché et personne n'est connecté : `Log In To Sap` prend
+        la suite. Pour un système qui n'a pas d'entrée dans SAP Logon, prendre `Open Connection By
+        String`. Pour piloter plusieurs connexions dans le même test, `Open Sap Session` les ouvre
+        chacune sous un nom.
+
+        Arguments :
+        - ``connection_name`` : la description complète de l'entrée, crochets et majuscules compris.
+          `List Sap Logon Connections` donne la liste exacte.
+
+        SAP Logon doit être lancé et la bibliothèque attachée (`Open Sap Logon` ou `Connect To
+        Session`), sinon le keyword échoue. Il échoue aussi quand le nom est inconnu, en proposant
+        les plus proches, quand le serveur ne répond pas, et quand la première session n'est pas
+        apparue au bout du délai par défaut (voir `Attendre SAP`). Une entrée ajoutée pendant que
+        SAP Logon tourne reste inconnue de lui : il ne lit ses fichiers qu'au démarrage. Le fermer,
+        puis le relancer.
 
         Exemple :
         | `Connect To Session`
@@ -147,10 +183,12 @@ class ConnectionKeywords:
             raise Warning("Cannot find an open Sap Login Pad, is Sap Logon Pad open?")
         try:
             self.connection = self.sapapp.OpenConnection(connection_name, True)
-        except com_error:
+        except com_error as error:
             self.take_screenshot()
-            raise ValueError("Cannot open connection '%s', please check connection name."
-                             % connection_name) from None
+            refusal = server_refusal(error)
+            reason = ": " + refusal if refusal else (
+                ", please check connection name." + self._unknown_logon_entry_hint(connection_name))
+            raise ValueError("Cannot open connection '%s'%s" % (connection_name, reason)) from None
         self._wait_for_first_session(connection_name)
         self._explicit_pause()
 
@@ -212,24 +250,32 @@ class ConnectionKeywords:
         return found
 
     def attach_to_open_session(self, connection_index: int = 0, session_index: int = 0):
-        """Rattache la bibliothèque à une session SAP GUI *déjà ouverte*,
-        sans Logon Pad à lancer ni login à rejouer : le prérequis exact d'un
-        replay d'enregistrement du recorder bureau (dont les suites générées
-        utilisent ce keyword en Suite Setup).
+        """Reprend une session SAP GUI déjà ouverte sur le poste, sans se reconnecter.
 
-        `Connect To Session` seul n'obtient que le MOTEUR de scripting
-        (``sapapp``) ; la session, elle, n'est posée que par
-        `Connect To Existing Connection`, qui exige le libellé exact de la
-        connexion (vide pour une connexion ouverte par chaîne). Ce keyword complète la chaîne par *index* (défaut : la
-        première connexion, sa première session : la seule situation d'un
-        poste de replay typique), avec des erreurs actionnables si rien n'est
-        ouvert.
+        Pratique pour mettre un test au point : on se connecte à la main, on amène SAP sur le bon
+        écran, et la suite repart de là. Une connexion est le lien avec un système ; une session est
+        une de ses fenêtres SAP. Une connexion peut en porter plusieurs. Le keyword s'attache
+        lui-même à SAP Logon, `Connect To Session` est inutile avant. Pour ouvrir une connexion
+        neuve, prendre `Open Connection`.
+
+        Arguments :
+        - ``connection_index`` : le rang de la connexion, compté à partir de 0 ; la première par
+          défaut. `Get Open Sap Gui Connections` donne le rang de chacune.
+        - ``session_index`` : le rang de la session dans cette connexion, compté à partir de 0 ; la
+          première par défaut.
+
+        Échoue quand SAP Logon n'est pas lancé, et quand il n'y a ni connexion ni session à ce rang,
+        en disant combien sont ouvertes. Avec plusieurs systèmes ouverts sur le poste, le rang 0
+        n'est pas forcément le bon : `System Identity Should Be` vérifie sur lequel on se trouve.
 
         Exemple :
         | `Attach To Open Session`    0    0
         | ${transaction}=    `Get Current Transaction`
         | Should Be Equal    ${transaction}    SESSION_MANAGER
         """
+        # les suites générées par l'enregistreur bureau l'appellent en Suite Setup ; Connect To
+        # Existing Connection ne peut pas le remplacer, une connexion ouverte par chaîne n'ayant pas
+        # de description.
         self.connect_to_session()
         try:
             connections = self.sapapp.Children
@@ -245,29 +291,41 @@ class ConnectionKeywords:
                 "ouvrez une session et connectez-vous avant le replay." % (index, count))
         sess_index = int(session_index)
         try:
-            self.connection = connections(index)
-            if self.connection.Children.Count <= sess_index:
+            connection = connections(index)
+            if connection.Children.Count <= sess_index:
                 raise RuntimeError(
                     "La connexion %d n'a pas de session à l'index %d : "
                     "terminez le login avant le replay." % (index, sess_index))
-            self.session = self.connection.Children(sess_index)
+            session = connection.Children(sess_index)
         except com_error as exc:
             # connexion/session refermée entre le comptage et l'accès (course)
             raise RuntimeError(
                 "La connexion ou la session visée s'est refermée pendant le "
                 "rattachement (%s) : relancez le replay avec SAP GUI ouvert." % exc)
+        # posées ensemble, une fois la session prise : un rattachement raté ne laisse pas
+        # au registre une connexion que `Close Sap Gui Connection` fermerait
+        self.connection = connection
+        self.session = session
 
     def open_sap_logon(self, path=None, timeout="30s"):
-        """Lance le SAP Logon Pad et attend que son moteur de scripting soit
-        accessible, puis connecte cette bibliothèque à celui-ci.
+        """Lance SAP Logon et attend qu'il soit prêt à être piloté.
 
-        ``path`` utilise par défaut la variable d'environnement ``SAPLOGON_PATH``,
-        puis les emplacements d'installation standard. Lève une exception si
-        l'exécutable est introuvable ou si le moteur n'apparaît pas dans le
-        délai ``timeout``.
+        SAP Logon est la fenêtre qui liste les systèmes SAP du poste. C'est la première étape d'une
+        suite qui démarre d'un poste vide : `Open Connection` ou `Open Connection By String` vient
+        juste après, sans `Connect To Session`. Quand SAP Logon est déjà lancé par quelqu'un
+        d'autre, `Connect To Session` s'y attache. Appelé deux fois dans la même suite, le keyword
+        garde le SAP Logon qu'il a déjà lancé.
 
-        Après ce keyword, vous pouvez appeler `Open Connection`/`Connect To Session`
-        normalement. À associer avec `Close Sap Logon` dans une Suite Teardown.
+        Arguments :
+        - ``path`` : le chemin complet de ``saplogon.exe``. Sans lui, la variable d'environnement
+          ``SAPLOGON_PATH``, puis les dossiers d'installation habituels. Un chemin qui ne mène à
+          aucun fichier est refusé.
+        - ``timeout`` : combien de temps attendre au plus que SAP Logon réponde, 30 secondes par
+          défaut. `Set Default Timeout` ne change pas ce délai.
+
+        Échoue quand ``saplogon.exe`` est introuvable ou quand SAP Logon ne répond pas dans le délai
+        ; dans ce second cas, vérifier que le scripting est activé sur le poste (voir `Avant
+        d'exécuter les tests`). En fin de suite, `Close Sap Logon` le referme.
 
         Exemple :
         | `Open Sap Logon`
@@ -292,13 +350,19 @@ class ConnectionKeywords:
         self._wait_for_scripting_engine(timeout)
 
     def close_sap_logon(self):
-        """Arrête le SAP Logon Pad démarré par `Open Sap Logon`.
+        """Referme le SAP Logon lancé par `Open Sap Logon`, avec toutes les connexions ouvertes dedans.
 
-        Ne fait rien si cette bibliothèque ne l'a pas démarré (ex. il était déjà ouvert).
-        Les sessions mortes avec lui sont oubliées : leurs alias redeviennent libres
-        pour `Open Sap Session`. Si ce Logon avait déjà disparu, seules les sessions
-        qui ne répondent plus le sont : une session ouverte dans un autre SAP Logon
-        reste utilisable.
+        Sa place est dans le teardown de la suite, à côté d'`Open Sap Logon` dans le setup. Un SAP
+        Logon déjà ouvert avant le test, ou lancé par un autre programme, n'est jamais touché : le
+        keyword ne fait alors rien et passe. Pour fermer seulement la connexion du test, prendre
+        `Close Sap Gui Connection` ; pour les sessions ouvertes sous un nom, `Close All Sap
+        Sessions`.
+
+        Les noms donnés par `Open Sap Session` aux sessions disparues redeviennent libres.
+
+        Le keyword n'échoue pas quand SAP Logon met plus de cinq secondes à s'arrêter : il écrit un
+        avertissement dans le journal. `Sap Gui Should Have No Open Connection` prouve qu'il ne
+        reste rien d'ouvert.
 
         Exemple :
         | `Close Sap Logon`
@@ -328,9 +392,23 @@ class ConnectionKeywords:
         if proc is not None and not _engine_is_alive(self.sapapp):
             self.sapapp = -1
 
-    def connect_to_session_with_retry(self, retries: int = 3, retry_interval="2s", explicit_wait: int = 0):
-        """Comme `Connect To Session` mais réessaie pendant que le Logon Pad
-        finit de démarrer. Utile juste après `Open Sap Logon` sur les machines lentes.
+    def connect_to_session_with_retry(self, retries: int = 3, retry_interval="2s",
+                                      explicit_wait=_PAUSE_NOT_GIVEN):
+        """S'attache à SAP Logon en plusieurs essais, le temps qu'il finisse de démarrer.
+
+        C'est `Connect To Session` pour un SAP Logon qu'un autre programme vient de lancer : un
+        script du poste, un outil d'intégration. Après `Open Sap Logon`, qui attend déjà que SAP
+        Logon réponde, il n'apporte rien de plus.
+
+        Arguments :
+        - ``retries`` : le nombre d'essais, 3 par défaut.
+        - ``retry_interval`` : le temps entre deux essais, 2 secondes par défaut.
+        - ``explicit_wait`` : une pause fixe après chaque action, comme dans `Connect To Session`.
+          Sans cet argument, la pause en cours reste.
+
+        Échoue quand le dernier essai échoue, avec la cause : le plus souvent, SAP Logon n'est pas
+        lancé. Le keyword n'ouvre aucune connexion : `Open Connection` ou `Open Connection By
+        String` vient ensuite.
 
         Exemple :
         | `Open Sap Logon`
@@ -358,18 +436,26 @@ class ConnectionKeywords:
             )
 
     def open_connection_by_string(self, connection_string, explicit_wait="0"):
-        """Ouvre une connexion par *chaîne de connexion* (ex. ``/H/host/S/3200``).
+        """Ouvre une connexion à un système SAP par l'adresse de son serveur, sans entrée dans SAP
+        Logon.
 
-        Contrairement à `Open Connection`, qui attend la *description* d'une entrée
-        enregistrée dans le SAP Logon, ce keyword utilise
-        ``OpenConnectionByConnectionString``, indispensable pour les systèmes sans
-        entrée préenregistrée (image Docker, serveur local) où l'on se connecte
-        directement à un serveur d'applications (``/H/<hôte>/S/<port dispatcher>``,
-        le port étant ``32<n° instance>``, p.ex. ``3200`` pour l'instance ``00``).
+        C'est la voie d'un poste neuf ou d'une machine d'intégration, où rien n'est enregistré.
+        Quand le système a son entrée dans SAP Logon, `Open Connection` l'ouvre par son nom. Au
+        retour, l'écran de logon est affiché et personne n'est connecté : `Log In To Sap` prend la
+        suite.
 
-        La session étant créée de façon asynchrone, on attend qu'elle apparaisse
-        (jusqu'à ``default_timeout``) avant de rendre la main. SAP Logon doit
-        déjà tourner : `Open Sap Logon` une fois, avant la première connexion.
+        Arguments :
+        - ``connection_string`` : l'adresse, sous la forme ``/H/my-sap-host/S/3200``. Le port est
+          ``32`` suivi du numéro d'instance, un nombre à deux chiffres que donne l'administrateur
+          SAP : ``3200`` pour l'instance ``00``.
+        - ``explicit_wait`` : une seule pause, une fois la connexion ouverte ; aucune par défaut.
+          Elle s'écrit comme un délai (``2s``) et ne ralentit pas les actions suivantes.
+
+        SAP Logon doit être lancé et la bibliothèque attachée (`Open Sap Logon` ou `Connect To
+        Session`), sinon le keyword échoue. Il échoue aussi quand le serveur ne répond pas à cette
+        adresse, et quand la première session n'est pas apparue au bout du délai par défaut (voir
+        `Attendre SAP`). Un mot de passe de routeur écrit dans l'adresse est masqué dans les
+        messages d'échec.
 
         Exemple :
         | `Open Sap Logon`
@@ -381,14 +467,16 @@ class ConnectionKeywords:
             self.take_screenshot()
             raise Warning("Not connected to the scripting engine; call `Connect To "
                           "Session` / `Open Sap Logon` first.")
+        label = mask_router_password(connection_string)
         try:
             self.connection = self.sapapp.OpenConnectionByConnectionString(
                 connection_string, True)
         except Exception as err:
             self.take_screenshot()
-            raise ValueError("Cannot open connection '%s': %s" % (connection_string, err))
+            raise ValueError("Cannot open connection '%s': %s" % (
+                label, server_refusal(err) or mask_router_password(err))) from None
 
-        self._wait_for_first_session(connection_string)
+        self._wait_for_first_session(label)
         time.sleep(timestr_to_secs(explicit_wait))
 
     # -- helpers (méthodes internes) ------------------------------------------
@@ -440,9 +528,14 @@ class ConnectionKeywords:
 
 
     def _resolve_saplogon_path(self, path):
-        candidates = []
         if path:
-            candidates.append(path)
+            # Un repli lancerait un autre SAP Logon que celui demandé, sans le dire.
+            if os.path.isfile(path):
+                return path
+            raise ValueError(
+                "Could not locate saplogon.exe at the given path: '%s'. Correct `path=`, or leave it "
+                "out to use SAPLOGON_PATH, then the usual installation folders." % path)
+        candidates = []
         env_path = os.environ.get("SAPLOGON_PATH")
         if env_path:
             candidates.append(env_path)

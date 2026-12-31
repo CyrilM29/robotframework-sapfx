@@ -17,7 +17,7 @@ pas dire qu'ils n'en ont rendu qu'un morceau.
   colonnes figées en deux tables HTML alors que les SID des cellules la
   ré-unifient, et la grille publie dans son ``lsdata`` les identifiants
   TECHNIQUES de ses colonnes (``ColumnIDs``) plus son total (``totalRows``).
-  Mesuré : 2000 lignes déclarées, 200 rendues, renumérotées à partir de 1.
+  Mesuré : 2000 lignes déclarées, 43 à 200 rendues, sous leur numéro absolu.
 
 Ces keywords perçoivent, ils ne jugent pas : la règle de refus est commune aux
 trois canaux et vit dans :mod:`sapfx_common.table_extract`
@@ -29,12 +29,17 @@ Extrait de ``_actions.py`` / ``_engines.py`` (convention #13).
 
 from typing import TYPE_CHECKING, Any
 
+from robot.utils import timestr_to_secs
+
+from sapfx_common.polling import poll_until
+
 from .._ui5_js import (
-    RESOLVE_ROLE_JS,
     TABLE_INFO_JS,
     WEBGUI_GRID_PROBE_JS,
+    relative_sid,
 )
-from .._ui5_runtime import build_control_selector, selector_to_json
+from .._ui5_runtime import build_control_selector, without_rows
+from ._base import PermanentFailure
 
 
 class TableKeywords:
@@ -44,33 +49,41 @@ class TableKeywords:
     if TYPE_CHECKING:
         # Contrat du composite, pour mypy seulement : les
         # keywords annotés font vérifier leurs corps.
+        poll_interval: Any
         def _evaluate(self, *args: Any, **kwargs: Any) -> Any: ...
-        def _pick_id(self, *args: Any, **kwargs: Any) -> Any: ...
-        def _resolve(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _resolve_one(self, *args: Any, **kwargs: Any) -> str: ...
 
     # -- tables UI5 ------------------------------------------------------------
 
-    def get_ui5_table_info(self, index: int = 0, **selector_parts):
-        """Ce qu'une table UI5 DÉCLARE contenir, sans lire ses lignes.
+    def get_ui5_table_info(self, index: int = 0, *, timeout=None, **selector_parts):
+        """Dit combien de lignes une table UI5 contient en tout, et combien sont chargées dans la page.
 
-        Le complément indispensable de `Read Ui5 Table` : celui-ci rend les
-        lignes instanciées, celui-là le total. Retourne un dict JSON-safe
-        ``{type, source, binding, columns, headers, rendered_rows,
-        declared_rows, contexts, length_final, growing, growing_threshold,
-        complete}``.
+        Une longue table SAP Fiori ne charge que ses premières lignes, sans que rien ne le montre
+        dans leur contenu. Appeler ce keyword avant de se fier à ce que rend `Read Ui5 Table`, ou
+        pour vérifier un nombre de résultats sans les lire.
 
-        ``declared_rows`` est le ``getLength()`` du binding de la table.
-        ``length_final`` à ``False`` signifie que ce total est lui-même
-        PROVISOIRE (le modèle n'a pas fini de compter) : il ne borne alors
-        rien, et le dire vaut mieux que de le présenter comme une mesure.
-        ``complete`` vaut ``True`` seulement quand les lignes rendues
-        atteignent un total ARRÊTÉ ; il vaut ``None``, jamais ``False``, quand
-        le total n'est pas mesurable, sur le repli sûr du dépôt (une absence de
-        mesure n'est pas un verdict).
+        Arguments :
+        - ``index`` : quelle table prendre quand plusieurs correspondent, à partir de 0 (la première
+          par défaut).
+        - ``timeout`` : combien de temps attendre la table au plus ; sans lui, le délai par défaut
+          (voir `Attendre la page`). Les lignes ne sont pas attendues : appeler d'abord `Wait For
+          Ui5 Table Rows`.
+        - ``selector_parts`` : ce qui désigne la table, en arguments nommés : ``controlType=``,
+          ``idSuffix=``... (voir `Désigner un contrôle UI5`).
 
-        Une table qui n'expose aucun binding rend ``declared_rows`` à ``None``
-        et se refuse donc en aval : c'est voulu. Une table non bornée écrite
-        dans un fichier est un extrait présenté comme un inventaire.
+        Rend un dictionnaire, dont les clés utiles sont :
+        - ``declared_rows`` : le total annoncé par l'application, ou ``None`` si elle n'en donne
+          pas.
+        - ``rendered_rows`` : le nombre de lignes chargées dans la page, sans les en-têtes de groupe
+          ni les emplacements vides.
+        - ``complete`` : ``True`` quand tout est chargé, ``False`` quand il en manque, ``None``
+          quand le total est inconnu ou encore provisoire.
+        - ``length_final`` : ``False`` quand le total est provisoire.
+        - ``columns`` : les en-têtes affichés.
+
+        Les autres décrivent la table : ``type``, ``source``, ``binding``, ``selector``,
+        ``headers``, ``contexts``, ``growing`` et ``growing_threshold``. Échoue quand aucun contrôle
+        ne correspond, et quand celui qui correspond n'a pas de lignes, un bouton par exemple.
 
         Exemple :
         | ${table}=    `Get Ui5 Table Info`    idSuffix=fe::table::Travel::LineItem-innerTable
@@ -78,8 +91,7 @@ class TableKeywords:
         | Should Not Be True    ${table}[complete]
         """
         selector = build_control_selector(**selector_parts)
-        ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
-        dom_id = self._pick_id(ids, index, selector, noun="table")
+        dom_id = self._resolve_one(selector_parts, index, timeout, noun="table")
         brut = self._evaluate(TABLE_INFO_JS, arg=dom_id)
         if not isinstance(brut, dict):
             raise AssertionError(
@@ -88,71 +100,111 @@ class TableKeywords:
                 "sa résolution et sa lecture. Sonder avec Ui5 Runtime Is "
                 "Present, et vérifier la portée de frame (Set/Push Ui5 Frame)."
                 % selector)
+        if not brut.get("source"):
+            raise PermanentFailure(without_rows(brut, str(selector))
+                                   + "Désigner la table elle-même, par controlType=sap.m.Table ou "
+                                   "sap.ui.table.Table ; dans une application SAP Fiori elements, par "
+                                   "idSuffix= jusqu'à -innerTable.")
         return _ui5_table_verdict(brut, str(selector))
 
     # -- grilles ALV du WebGUI (SAP GUI for HTML) ------------------------------
 
-    def read_webgui_grid(self, sid=""):
-        """Lit une grille ALV rendue par le *WebGUI*, avec son contrat.
+    def read_webgui_grid(self, sid="", timeout=None):
+        """Lit une grille ALV affichée dans le WebGUI, avec le nombre total de ses lignes.
 
-        Le miroir WebGUI de `Read Full Grid` (ECC) et de `Read Ui5 Table`
-        (Fiori). Retourne un dict JSON-safe ``{sid, container, columns,
-        headers, rows, rendered_rows, declared_rows, visible_rows,
-        first_visible_row, scrolling, complete, ...}``.
+        La grille ALV est le tableau à colonnes des transactions SAP ; le WebGUI les affiche dans le
+        navigateur. Pour une table d'application SAP Fiori, prendre `Read Ui5 Table`.
 
-        Les lignes sont des dicts clés par les identifiants *TECHNIQUES* des
-        colonnes (``MANDT``, ``SPRSL``), que la grille publie elle-même dans
-        son ``lsdata`` : ce sont les seules clés indépendantes de la langue
-        (convention 3). Les titres AFFICHÉS vivent à part, dans ``headers``,
-        pour l'en-tête des fichiers livrés.
+        Arguments :
+        - ``sid`` : l'identifiant de la grille, ``wnd[0]/usr/cntlGRID1/shellcont/shell`` par
+          exemple. La forme complète que donne SAP GUI (``/app/con[0]/ses[0]/wnd[0]/...``) convient
+          aussi. Inutile quand l'écran n'en porte qu'une.
+        - ``timeout`` : combien de temps attendre la grille, ``20s`` après l'exécution d'un écran de
+          sélection. Sans lui, la page est lue une seule fois, tout de suite.
 
-        ``sid`` vise une grille précise (``wnd[0]/usr/cntlGRID1/shellcont/shell``).
-        Laissé vide, il n'est accepté que si l'écran ne porte QU'UNE grille :
-        au-delà, l'échec les liste plutôt que d'en choisir une en silence.
-        Prendre la première du DOM produirait cinq fichiers complets d'un AUTRE
-        tableau que celui annoncé dans leur nom, ce qui est la faute même que
-        cette capacité existe pour empêcher, et le dépôt remonte partout
-        ailleurs une ambiguïté avec ses candidats.
+        Rend un dictionnaire, dont les clés utiles sont :
+        - ``rows`` : une liste, un dictionnaire par ligne, rangé par nom technique de colonne
+          (``MANDT``).
+        - ``columns`` et ``headers`` : les noms techniques, et le titre affiché de chacun.
+        - ``declared_rows`` : le total annoncé par la grille ; ``rendered_rows`` : le nombre de
+          lignes lues.
+        - ``complete`` : ``False`` quand il manque des lignes, ``None`` quand le total est inconnu.
+        - ``row_numbers`` : le numéro de chaque ligne dans la grille, à partir de 1.
+        - ``sid`` : l'identifiant de la grille lue.
 
-        *Ce que le keyword ne fait pas* : défiler. Le serveur n'envoie
-        qu'une PARTIE des lignes et les renumérote à partir de 1, donc une
-        lecture de grille peut être PARTIELLE sans que rien dans les lignes ne
-        le montre. ``declared_rows`` est là pour ça, et
-        `Table Extract Should Be Complete` refuse l'écart.
-
-        Un relevé du 2026-09-15, sur une table et un système : une sélection
-        SE16 de 2000 lignes rendait ``totalRows`` à 2000 et 200 lignes dans le
-        DOM. Ce qui est ÉTABLI est donc l'existence du cas, pas la valeur 200
-        ni sa cause : la sonde rend ``visible_rows``, ``scrolling`` et
-        ``client_cell_threshold`` pour qu'une seconde mesure puisse confirmer
-        ou démentir, et ces valeurs se journalisent plutôt qu'elles ne
-        s'assertent.
+        Les autres décrivent l'affichage et le défilement. Une case cochée rend ``X`` et une case
+        vide un texte vide ; une icône rend son infobulle, ou à défaut le nom de son image. Le
+        serveur n'envoie qu'une partie d'une longue grille : vérifier ``complete`` avant de compter
+        ou de comparer, et prendre `Read Full Webgui Grid` s'il manque des lignes. Échoue quand l'écran n'a pas
+        de grille (une liste ABAP classique n'en est pas une), et, sans attendre, quand il en a
+        plusieurs sans que ``sid`` soit donné : le message donne leurs identifiants.
 
         Exemple :
         | ${extract}=    `Read Webgui Grid`
         | Should Be True    ${extract}[complete]
         | Should Be Equal As Integers    ${extract}[declared_rows]    2
         """
-        brut = self._evaluate(WEBGUI_GRID_PROBE_JS, arg=str(sid or ""))
+        # une sélection de 2000 lignes a rendu 200 lignes dans la page, les premières ;
+        # ni la valeur 200 ni sa cause ne sont établies, donc ``visible_rows`` et ``scrolling`` se
+        # journalisent, ils ne s'assertent pas.
+        # jamais la première de plusieurs grilles en silence, le relevé porterait le contenu d'un
+        # autre tableau que celui annoncé.
+        if timeout is None:
+            return self._read_webgui_grid_once(sid)
+        last: dict = {"extract": None, "error": None}
+
+        def rendered() -> bool:
+            try:
+                last.update(extract=self._read_webgui_grid_once(sid), error=None)
+            except PermanentFailure:
+                raise
+            except Exception as error:  # noqa: BLE001 (grille pas encore rendue : relue)
+                last.update(extract=None, error=error)
+            return bool(last["extract"] and last["extract"]["columns"])
+
+        if poll_until(rendered, timestr_to_secs(timeout), step=self.poll_interval):
+            return last["extract"]
+        raise AssertionError("Grille WebGUI non rendue après %s : %s" % (
+            timeout, last["error"] or "elle ne déclare aucune colonne.")) from last["error"]
+
+    def _read_webgui_grid_once(self, sid: Any) -> dict:
+        return _webgui_grid_verdict(self._webgui_grid_payload(sid))
+
+    def _webgui_grid_payload(self, sid: Any) -> dict:
+        """Ce que la page rend d'UNE grille, trouvée et désignée sans ambiguïté."""
+        wanted = relative_sid(sid or "")
+        brut = self._evaluate(WEBGUI_GRID_PROBE_JS, arg=wanted)
         if not isinstance(brut, dict):
             raise AssertionError(
                 "Lecture de grille WebGUI impossible : la page n'a pas "
                 "répondu. Vérifier qu'une session WebGUI est rendue (Webgui Is "
                 "Present) et la portée de frame (Set/Push Ui5 Frame).")
-        return _webgui_grid_verdict(brut, str(sid or ""))
+        _refuse_undesignated_grid(brut, wanted)
+        return brut
 
-    def get_webgui_grid_info(self, sid=""):
-        """Le contrat d'une grille WebGUI, sans ses lignes.
+    def get_webgui_grid_info(self, sid="", timeout=None):
+        """Décrit une grille ALV affichée dans le WebGUI, sans rendre ses lignes.
 
-        La même sonde que `Read Webgui Grid`, projetée sur son seul contrat :
-        la forme à poser dans une assertion « suis-je devant la bonne grille,
-        et combien déclare-t-elle » sans trimballer le relevé.
+        La grille ALV est le tableau à colonnes des transactions SAP ; le WebGUI les affiche dans le
+        navigateur. À prendre pour vérifier qu'on est devant la bonne grille, ou combien de lignes
+        une sélection a trouvées. Pour le contenu, prendre `Read Webgui Grid`.
+
+        Arguments :
+        - ``sid`` : l'identifiant de la grille, ``wnd[0]/usr/cntlGRID1/shellcont/shell`` par
+          exemple. La forme complète que donne SAP GUI (``/app/con[0]/ses[0]/wnd[0]/...``) convient
+          aussi. Inutile quand l'écran n'en porte qu'une.
+        - ``timeout`` : combien de temps attendre la grille, ``20s`` après l'exécution d'un écran de
+          sélection. Sans lui, la page est lue une seule fois, tout de suite.
+
+        Rend le dictionnaire de `Read Webgui Grid`, sans la clé ``rows``. Pour un nombre de
+        résultats, lire ``declared_rows``, le total annoncé par la grille, et non ``rendered_rows``,
+        qui s'arrête aux lignes envoyées à la page. Échoue dans les mêmes cas.
 
         Exemple :
         | ${grid}=    `Get Webgui Grid Info`
         | Should Be Equal    ${grid}[container]    GRID1
         """
-        verdict = dict(self.read_webgui_grid(sid))
+        verdict = dict(self.read_webgui_grid(sid, timeout))
         verdict.pop("rows", None)
         return verdict
 
@@ -183,8 +235,8 @@ def _ui5_table_verdict(payload, description):
             "complete": complet}
 
 
-def _webgui_grid_verdict(payload, wanted):
-    """Normalise la sonde WebGUI, et refuse une grille introuvable en le disant."""
+def _refuse_undesignated_grid(payload, wanted):
+    """Refuse une grille introuvable, ou une parmi plusieurs, en disant ce que l'écran porte."""
     if not payload.get("found"):
         candidats = [str(c) for c in (payload.get("candidates") or [])]
         elements = int(payload.get("lsdata_elements") or 0)
@@ -206,13 +258,16 @@ def _webgui_grid_verdict(payload, wanted):
 
     candidats = [str(c) for c in (payload.get("candidates") or [])]
     if not wanted and len(candidats) > 1:
-        raise AssertionError(
+        raise PermanentFailure(
             "Cet écran WebGUI porte %d grilles ALV et aucune n'a été désignée : "
             "%s. Prendre la première serait un choix silencieux, et le fichier "
             "produit porterait le contenu d'un autre tableau que celui annoncé. "
             "Passer le SID voulu à Read Webgui Grid."
             % (len(candidats), ", ".join(candidats)))
 
+
+def _webgui_grid_verdict(payload):
+    """Normalise ce que la page rend d'une grille WebGUI en dict JSON-safe, complétude comprise."""
     declare = payload.get("declared_rows")
     declare = None if declare is None else int(declare)
     rendues = int(payload.get("rendered_rows") or 0)
@@ -221,7 +276,7 @@ def _webgui_grid_verdict(payload, wanted):
     lignes = [{str(k): ("" if v is None else str(v)) for k, v in ligne.items()}
               for ligne in (payload.get("rows") or [])]
     return {"sid": str(payload.get("sid") or ""),
-            "candidates": candidats,
+            "candidates": [str(c) for c in (payload.get("candidates") or [])],
             "container": str(payload.get("container") or ""),
             "columns": colonnes,
             "headers": {c: titres.get(c, c) for c in colonnes},
@@ -231,7 +286,9 @@ def _webgui_grid_verdict(payload, wanted):
             # compteur les distingue.
             "headers_found": int(payload.get("headers_found") or 0),
             "rows": lignes,
+            "row_numbers": [int(number) for number in payload.get("row_numbers") or []],
             "rendered_rows": rendues,
+            "cell_prefix": str(payload.get("cell_prefix") or ""),
             "declared_rows": declare,
             "visible_rows": payload.get("visible_rows"),
             "first_visible_row": payload.get("first_visible_row"),

@@ -31,8 +31,7 @@ from robot.api import logger
 from robot.utils import timestr_to_secs
 
 from sapfx_common.robot_args import NameListInput, OptionalNameListInput
-from sapfx_common import background_jobs, bapi_return, rfc_reads, rfc_tables
-from sapfx_common.polling import poll_until
+from sapfx_common import background_jobs, bapi_return, rfc_channel, rfc_reads, rfc_tables
 from sapfx_common.background_jobs import JOB_RUN_FIELDS
 
 from ._rfc_idoc_wait import RfcIdocWaitKeywords
@@ -43,76 +42,140 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
 
     def _job_rows(self, jobname: str, alias: str, fields: Any,
                   jobcount: Optional[str] = None) -> list[dict[str, str]]:
-        options = rfc_reads.build_options([("JOBNAME", str(jobname)),
+        options = rfc_reads.build_options([("JOBNAME", background_jobs.job_name(jobname)),
                                            ("JOBCOUNT", jobcount or None)])
         return self.read_rfc_table("TBTCO", list(fields), alias=alias,
                                    options=options)
 
+    def _run_client(self, jobcount: Optional[str], client: Optional[str], alias: str) -> str:
+        """Le mandant dont les runs comptent, vide pour tous : celui de la connexion
+        quand ``client`` ne dit rien. Un ``jobcount`` désigne un run entier avec son
+        nom : son mandant ne le cache pas."""
+        connected = ""
+        if client is None and not jobcount:
+            try:
+                connected = self.get_rfc_connection_attributes(alias).get("client", "")
+            except Exception as error:   # noqa: BLE001 : dit ici, la lecture qui suit peut réussir
+                logger.warn("Mandant de la connexion '%s' non lu (%s) : les runs de TOUS les mandants "
+                            "comptent. Donner client= pour n'en juger qu'un." % (alias, error))
+        return background_jobs.judged_client(client, connected)
+
     def get_background_job_run(self, jobname: str, alias: str = "default",
                                owner: Optional[str] = None,
-                               scheduled_after: Optional[str] = None
-                               ) -> dict[str, Any]:
-        """Le run UNIQUE d'un job de fond, lu dans ``TBTCO`` par son nom :
-        ``{jobname, jobcount, status, status_label, scheduled_by, client,
-        job_class, scheduled_at, started_at, ended_at}`` (horodatages
-        techniques ``AAAAMMJJhhmmss``, heure SYSTÈME, vides quand l'étape n'a
-        pas eu lieu).
+                               scheduled_after: Optional[str] = None,
+                               client: Optional[str] = None) -> dict[str, Any]:
+        """Trouve l'exécution d'un job de fond par son nom, et rend son numéro et son état.
 
-        C'est la voie du ``JOBCOUNT`` d'un job planifié à l'écran : SM36 ne
-        l'affiche nulle part et son message de sauvegarde (``BT/S/112``) ne le
-        porte pas. ``owner`` (utilisateur qui l'a planifié) et
-        ``scheduled_after`` (``AAAAMMJJhhmmss`` ou ``AAAA-MM-JJ hh:mm:ss``,
-        heure système) restreignent la recherche. Zéro run ou plusieurs runs
-        ÉCHOUENT en listant les runs vus : un nom réutilisé ferait lire le run
-        d'une autre exécution, et rien dans ce run ne le trahirait.
+        Un job de fond est un programme que SAP exécute sans écran, tout de suite ou à une heure
+        prévue. Son nom peut servir plusieurs fois : chaque exécution a son numéro, le ``jobcount``,
+        que les autres keywords de job demandent et que la transaction SM36 n'affiche pas. `Schedule
+        Background Job` le rend directement.
+
+        Arguments :
+        - ``jobname`` : le nom exact du job. Majuscules et minuscules se valent.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``owner`` : ne garder que les exécutions planifiées par cet utilisateur.
+        - ``scheduled_after`` : ne garder que celles planifiées à partir de cet instant, à l'heure
+          du serveur, ``AAAAMMJJhhmmss`` ou ``AAAA-MM-JJ hh:mm:ss``.
+        - ``client`` : le mandant où chercher, ``000`` par exemple, ou ``*`` pour tous ; par défaut,
+          celui de la connexion.
+
+        Rend un dictionnaire : ``jobname``, ``jobcount``, ``status``, ``status_label`` (son sens, en
+        anglais), ``scheduled_by``, ``client``, ``job_class``, puis ``scheduled_at``,
+        ``planned_start_at``, ``started_at`` et ``ended_at``, à l'heure du serveur et vides quand
+        l'étape n'a pas eu lieu.
+
+        Échoue quand aucune exécution ne correspond, en disant s'il y en a une dans un autre mandant,
+        et quand plusieurs correspondent, en les listant. Un nom de job unique, daté par exemple, évite ce cas ; sinon, ``owner`` et
+        ``scheduled_after`` restreignent la recherche.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_130542    alias=a4h
         | Should Be Equal    ${run}[status]    F
         """
+        judged = self._run_client(None, client, alias)
         rows = self._job_rows(jobname, alias, JOB_RUN_FIELDS)
         return background_jobs.select_job_run(
-            rows, str(jobname), owner=owner, scheduled_after=scheduled_after)
+            rows, background_jobs.job_name(jobname), owner=owner, scheduled_after=scheduled_after,
+            client=judged)
 
     def get_background_job_status(self, jobname: str,
                                   jobcount: Optional[str] = None,
-                                  alias: str = "default") -> dict[str, Any]:
-        """Constate l'état d'un job en UNE lecture de ``TBTCO``, sans attendre
-        et sans jamais lever sur un état : ``{state, detail, statuses,
-        runs}``, ``state`` valant ``done``, ``aborted``, ``pipeline``,
-        ``unmapped`` ou ``missing``.
+                                  alias: str = "default",
+                                  client: Optional[str] = None) -> dict[str, Any]:
+        """Lit l'état d'un job de fond à cet instant, sans attendre.
 
-        Le complément de `Wait For Background Job`, qui ne sait qu'attendre
-        puis réussir ou échouer : ici un job en attente de démarrage
-        (``pipeline``) et un job au statut que la bibliothèque ne cartographie
-        pas (``unmapped``, le ``Z`` de 105 runs mesurés sur A4H) restent
-        distincts, et aucun des deux n'est jamais ``done``. ``jobcount``
-        désigne un run précis ; sans lui, tous les runs du nom comptent.
+        Pour attendre la fin du job, prendre `Wait For Background Job` ; pour échouer si l'état
+        n'est pas le bon, `Background Job State Should Be`.
+
+        Arguments :
+        - ``jobname`` : le nom du job. Majuscules et minuscules se valent.
+        - ``jobcount`` : le numéro de l'exécution, que rend `Get Background Job Run`. Sans lui,
+          toutes celles de ce nom comptent ensemble.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``client`` : le mandant dont les exécutions comptent, ``000`` par exemple, ou ``*`` pour
+          tous ; par défaut, celui de la connexion. Il n'écarte rien quand ``jobcount`` est donné
+          seul.
+
+        Rend un dictionnaire dont la clé ``state`` vaut :
+        - ``done`` : terminé ;
+        - ``aborted`` : au moins une exécution annulée ;
+        - ``pipeline`` : en attente ou en cours ;
+        - ``unmapped`` : un statut que la bibliothèque ne connaît pas, à regarder dans la
+          transaction SM37 ;
+        - ``missing`` : aucun job de ce nom ; ``detail`` dit s'il y en a un dans un autre mandant.
+
+        Les autres clés donnent le détail : ``detail`` (une phrase), ``client`` (le mandant jugé,
+        vide pour tous), ``statuses`` (le nombre d'exécutions par statut SAP) et ``runs`` (une
+        entrée par exécution : ``jobcount``, ``status``, ``label``, ``client``).
+
+        Aucun de ces états ne fait échouer le keyword. ``done`` dit que le programme est allé au
+        bout, pas qu'il a fait le bon travail : lire ce qu'il a imprimé avec `Read Job Spool`.
 
         Exemple :
         | ${status}=    `Get Background Job Status`    SAPFX_JOB_20261001_130542    alias=a4h
         | Should Be Equal    ${status}[state]    done
         """
-        rows = self._job_rows(jobname, alias, ("JOBCOUNT", "STATUS"), jobcount)
-        report = background_jobs.job_status_report(rows)
-        logger.info("Job %s%s : %s" % (jobname, "/%s" % jobcount if jobcount else "",
+        name = background_jobs.job_name(jobname)
+        judged = self._run_client(jobcount, client, alias)
+        rows = self._job_rows(name, alias, background_jobs.JOB_STATUS_FIELDS, jobcount)
+        report = background_jobs.job_status_report(rows, judged)
+        logger.info("Job %s%s : %s" % (name, "/%s" % jobcount if jobcount else "",
                                        report["detail"]))
         return report
 
     def background_job_state_should_be(self, jobname: str,
                                        state: Literal["done", "aborted", "pipeline", "unmapped", "missing"],
                                        jobcount: Optional[str] = None,
-                                       alias: str = "default") -> dict[str, Any]:
-        """Vérifie que le job est dans l'état ``state`` (``done``,
-        ``aborted``, ``pipeline``, ``unmapped`` ou ``missing``) au moment de
-        la lecture et rend le constat de `Get Background Job Status`. Un état
-        attendu inconnu est refusé AVANT la lecture, en listant les cinq.
+                                       alias: str = "default",
+                                       client: Optional[str] = None) -> dict[str, Any]:
+        """Vérifie l'état d'un job de fond à cet instant, et échoue s'il est différent.
+
+        La vérification est immédiate. Un job qui vient d'être lancé est encore en cours : attendre
+        sa fin avec `Wait For Background Job`.
+
+        Arguments :
+        - ``jobname`` : le nom du job.
+        - ``state`` : l'état attendu : ``done`` (terminé), ``aborted`` (annulé), ``pipeline`` (en
+          attente ou en cours), ``unmapped`` (statut inconnu de la bibliothèque) ou ``missing``
+          (aucun job de ce nom).
+        - ``jobcount`` : le numéro de l'exécution. Sans lui, toutes celles de ce nom comptent
+          ensemble.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``client`` : le mandant dont les exécutions comptent, ``000`` par exemple, ou ``*`` pour
+          tous ; par défaut, celui de la connexion. Il n'écarte rien quand ``jobcount`` est donné
+          seul.
+
+        Rend le même dictionnaire que `Get Background Job Status`.
+
+        L'échec donne l'état réel et le nombre d'exécutions par statut. Attendre ``missing`` sert à
+        prouver qu'un job a bien été supprimé.
 
         Exemple :
         | `Background Job State Should Be`    SAPFX_JOB_20261001_130542    done    alias=a4h
         """
         expected = background_jobs.expected_job_state(state)
-        report = self.get_background_job_status(jobname, jobcount, alias)
+        report = self.get_background_job_status(jobname, jobcount, alias, client)
         if report["state"] != expected:
             raise AssertionError(
                 "Le job %s%s est %r, pas %r : %s"
@@ -126,35 +189,44 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
                               external_user: Optional[str] = None,
                               owner: Optional[str] = None
                               ) -> dict[str, Any]:
-        """Supprime UN run de job de fond NON DÉMARRÉ par
-        ``BAPI_XBP_JOB_DELETE`` et RELIT son absence dans ``TBTCO`` ; rend
-        ``{deleted, jobname, jobcount, previous_status}``.
+        """Supprime de SAP une exécution de job de fond qui n'a pas encore démarré.
 
-        Gardes, toutes AVANT l'appel de suppression : ``allowed_prefixes``
-        OBLIGATOIRE (liste ou chaîne à virgules ; une liste vide refuse tout)
-        et le nom doit en porter un ; le run doit être dans
-        ``allowed_statuses`` (défaut ``P,S`` : planifié ou libéré, jamais
-        démarré ; ``R`` refusé quoi qu'on passe) ; il doit avoir été
-        planifié par ``owner`` (défaut : l'utilisateur de la connexion RFC)
-        dans le mandant de la connexion, parce que la liste blanche ne tient
-        que par le nommage et qu'un job d'autrui peut porter le même préfixe ;
-        un ``jobcount`` vide est refusé (il désignerait tous les runs du nom).
-        Un run déjà absent rend
-        ``deleted=False`` sans rien appeler : le geste est idempotent, donc
-        sûr dans un teardown. Pourquoi supprimer : un job libéré (``S``) à
-        date future part tout seul plus tard, un job planifié sans condition
-        (``P``) ne part jamais et reste dans le journal.
+        À mettre dans le teardown d'une suite qui planifie des jobs : un job libéré à une date
+        future partirait tout seul, longtemps après le test.
+
+        Arguments :
+        - ``jobname`` : le nom du job. Majuscules et minuscules se valent.
+        - ``jobcount`` : le numéro de l'exécution, que rendent `Schedule Background Job` et `Get
+          Background Job Run`.
+        - ``allowed_prefixes`` : les débuts de nom autorisés, en liste ou séparés par des virgules.
+          Le nom du job doit commencer par l'un d'eux ; une liste vide refuse tout.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``allowed_statuses`` : les statuts qu'on accepte de supprimer, ``P,S`` par défaut
+          (planifié, libéré).
+        - ``external_user`` : le nom que l'interface des jobs inscrit comme demandeur ; par défaut,
+          l'utilisateur de la connexion.
+        - ``owner`` : qui doit avoir planifié le job ; par défaut, l'utilisateur de la connexion.
+
+        Rend un dictionnaire : ``deleted``, ``jobname``, ``jobcount`` et ``previous_status``.
+        ``deleted`` est faux quand l'exécution n'existe pas : le keyword n'échoue pas, et une faute
+        de frappe donne la même réponse.
+
+        Échoue, sans rien supprimer, sur un job planifié par quelqu'un d'autre, d'un autre mandant,
+        en cours, ou d'un statut non accepté. La suppression est relue ensuite.
+
+        Il n'y a pas de retour en arrière. Accepter un job terminé (``F``) efface aussi son journal,
+        la trace de ce qu'il a fait.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_150000    alias=a4h
         | ${deletion}=    `Delete Background Job`    ${run}[jobname]    ${run}[jobcount]    SAPFX_JOB_
         | ...    alias=a4h
         """
-        guard = background_jobs.validate_job_deletion(
-            jobname, allowed_prefixes, allowed_statuses)
+        name = background_jobs.job_name(jobname)
+        guard = background_jobs.validate_job_deletion(name, allowed_prefixes, allowed_statuses)
         if not str(jobcount or "").strip():
             raise ValueError("Delete Background Job exige un jobcount : vide, il "
-                             "désignerait TOUS les runs du nom %r." % jobname)
+                             "désignerait TOUS les runs du nom %r." % name)
         attributes = self.get_rfc_connection_attributes(alias)
         expected_owner = str(owner or attributes.get("user", "")).strip()
         expected_client = str(attributes.get("client", "")).strip()
@@ -166,11 +238,11 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
                 "(utilisateur %r) ni dans quel mandant (%r) : attributs de la "
                 "connexion RFC %r illisibles ; passer owner= ou rouvrir la "
                 "connexion." % (expected_owner, expected_client, alias))
-        rows = self._job_rows(jobname, alias, JOB_RUN_FIELDS, str(jobcount))
+        rows = self._job_rows(name, alias, JOB_RUN_FIELDS, str(jobcount))
         if not rows:
             logger.info("Job %s/%s déjà absent de TBTCO : rien à supprimer."
-                        % (jobname, jobcount))
-            return {"deleted": False, "jobname": str(jobname),
+                        % (name, jobcount))
+            return {"deleted": False, "jobname": name,
                     "jobcount": str(jobcount), "previous_status": ""}
         run = background_jobs.describe_job_run(rows[0])
         refusal = background_jobs.deletion_refusal(
@@ -180,33 +252,52 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
         user = self._xbp_external_user(alias, external_user)
         with self._xbp_session(alias):
             _, failing = self._call_xbp(
-                "BAPI_XBP_JOB_DELETE", alias, JOBNAME=str(jobname),
+                "BAPI_XBP_JOB_DELETE", alias, JOBNAME=name,
                 JOBCOUNT=str(jobcount), EXTERNAL_USER_NAME=user)
         if failing:
             raise AssertionError(
                 bapi_return.format_bapi_failure("BAPI_XBP_JOB_DELETE", failing))
-        if self._job_rows(jobname, alias, ("JOBCOUNT",), str(jobcount)):
+        if self._job_rows(name, alias, ("JOBCOUNT",), str(jobcount)):
             raise AssertionError(
                 "BAPI_XBP_JOB_DELETE a répondu sans erreur, mais le run %s/%s "
                 "est toujours dans TBTCO : suppression NON constatée."
-                % (jobname, jobcount))
+                % (name, jobcount))
         logger.info("Job %s/%s (%s) supprimé, absence relue dans TBTCO."
-                    % (jobname, jobcount, run["status"]))
-        return {"deleted": True, "jobname": str(jobname),
+                    % (name, jobcount, run["status"]))
+        return {"deleted": True, "jobname": name,
                 "jobcount": str(jobcount), "previous_status": run["status"]}
 
     def wait_for_background_job(self, jobname: str, alias: str = "default",
                                 timeout: str = "10m", poll: str = "5s",
-                                jobcount: Optional[str] = None) -> dict[str, Any]:
-        """Attend la fin d'un *job de fond* (facturation, IDoc, génération
-        de données…) en lisant la table ``TBTCO`` via ``RFC_READ_TABLE``
-        (remote-enabled partout, aucun écran occupé). Succès quand plus aucun
-        run du job n'est dans le pipeline (P/S/Y/R) et qu'au moins un est
-        ``F`` (fini) : retourne ``{"state": "done", "statuses",
-        "waited_seconds"}``. Un run annulé (``A``) = échec immédiat ; timeout
-        = échec actionnable (statuts vus, suggestion ``jobcount=`` si
-        plusieurs runs portent ce nom, journal SM37). Nécessite une connexion
-        `Open Rfc Connection` sur ``alias``.
+                                jobcount: Optional[str] = None,
+                                client: Optional[str] = None) -> dict[str, Any]:
+        """Attend qu'un job de fond soit terminé, et échoue s'il est annulé.
+
+        Un job de fond est un programme que SAP exécute sans écran, pendant que le test continue.
+        Pour lire son état sans attendre, prendre `Get Background Job Status`.
+
+        Arguments :
+        - ``jobname`` : le nom exact du job. Majuscules et minuscules se valent.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``timeout`` : combien de temps attendre au plus, 10 minutes par défaut.
+        - ``poll`` : le temps entre deux lectures, 5 secondes par défaut.
+        - ``jobcount`` : le numéro de l'exécution à attendre, que rendent `Schedule Background Job`
+          et `Get Background Job Run`.
+        - ``client`` : le mandant dont les exécutions comptent, ``000`` par exemple, ou ``*`` pour
+          tous ; par défaut, celui de la connexion. Il n'écarte rien quand ``jobcount`` est donné
+          seul.
+
+        Rend un dictionnaire : ``state`` (``done``), ``statuses`` (le nombre d'exécutions par statut
+        SAP), ``client`` (le mandant jugé) et ``waited_seconds``.
+
+        Donner ``jobcount`` dès que le nom a déjà servi. Sans lui, toutes les exécutions de ce nom
+        comptent : une ancienne, terminée, ferait réussir l'attente aussitôt, et une ancienne
+        annulée la ferait échouer.
+
+        Échoue tout de suite quand une exécution est annulée, et quand SAP refuse la lecture, faute
+        de droit par exemple ; une liaison réseau coupée est retentée. Sinon, échoue au bout du
+        délai avec les statuts vus. Regarder le journal du job dans la transaction SM37, ou avec
+        `Get Job Log`.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_130542    alias=a4h
@@ -219,104 +310,107 @@ class RfcJobKeywords(RfcIdocWaitKeywords):
                 "Aucune connexion RFC '%s' : appeler Open Rfc Connection "
                 "d'abord (Wait For Background Job lit TBTCO via "
                 "RFC_READ_TABLE)." % alias)
-        secs = timestr_to_secs(timeout)
-        step = timestr_to_secs(poll)
-        options = ["JOBNAME EQ %s" % rfc_tables.abap_quote(jobname)]
-        if jobcount:
-            options.append("AND JOBCOUNT EQ %s" % rfc_tables.abap_quote(jobcount))
-        params = rfc_tables.read_table_params("TBTCO", ["STATUS"], options)
-        # Avant d'attendre : un nom trop long laisserait un dump à CHAQUE sondage.
-        self._refuse_overlong_literals("TBTCO", options, alias)
+        name = background_jobs.job_name(jobname)
+        judged = self._run_client(jobcount, client, alias)
         started = time.monotonic()
-        state: dict[str, Any] = {
-            "verdict": {"state": "missing", "detail": "aucune sonde encore"},
-            "counts": {}, "error": None}
+        state: dict[str, Any] = {"verdict": None, "counts": {}, "elsewhere": ""}
 
         def probe() -> bool:
-            try:
-                result = self.call_rfc("RFC_READ_TABLE", alias=alias, **params)
-            except Exception as err:
-                state["error"] = str(err)
-                return False
-            rows = rfc_tables.parse_read_table(result)
-            counts = rfc_tables.summarize_job_statuses(rows)
-            state["verdict"] = rfc_tables.job_wait_verdict(counts)
-            state["counts"] = counts
-            state["error"] = None
+            rows, state["elsewhere"] = background_jobs.split_by_client(
+                self._job_rows(name, alias, background_jobs.JOB_STATUS_FIELDS, jobcount), judged)
+            state["counts"] = rfc_tables.summarize_job_statuses(rows)
+            state["verdict"] = rfc_tables.job_wait_verdict(state["counts"])
             return state["verdict"]["state"] in ("done", "aborted")
 
-        poll_until(probe, secs, max(0.1, step))
+        lost = rfc_channel.poll_rfc(probe, timestr_to_secs(timeout), timestr_to_secs(poll))
         verdict = state["verdict"]
         waited = round(time.monotonic() - started, 2)
+        network = " Dernière erreur RFC : %s." % lost if lost else ""
+        if verdict is None:
+            raise AssertionError("Le job de fond '%s' n'a pas pu être lu une seule fois en %s "
+                                 "(issue=unreadable).%s" % (name, timeout, network))
         if verdict["state"] == "done":
             return {"state": "done", "statuses": state["counts"],
-                    "waited_seconds": waited}
+                    "waited_seconds": waited, "client": judged}
         # La marque `issue=<état>` est STABLE (les cinq états de
-        # `Get Background Job Status`, jamais traduits) : une suite juge
-        # l'issue sur elle, pas sur la prose (revue ISTQB du 2026-10-01, qui a
-        # relevé qu'une attente rangeant P en « hors carte » passait).
+        # `Get Background Job Status`, jamais traduits, et `unreadable`) : une
+        # suite juge l'issue sur elle, pas sur la prose.
         issue = background_jobs.job_state(state["counts"])["state"]
         if verdict["state"] == "aborted":
             raise AssertionError(
                 "Le job de fond '%s' a été annulé (statut A, issue=aborted). %s "
-                "Journal détaillé : SM37." % (jobname, verdict["detail"]))
+                "Journal détaillé : SM37." % (name, verdict["detail"]))
+        detail = " ".join(filter(None, (verdict["detail"], state["elsewhere"])))
         raise AssertionError(
             "Le job de fond '%s' n'a pas fini après %s (issue=%s) : %s%s Préciser "
             "jobcount= si plusieurs runs portent ce nom ; journal : SM37."
-            % (jobname, timeout, issue, verdict["detail"],
-               " Dernière erreur RFC : %s." % state["error"]
-               if state["error"] else ""))
+            % (name, timeout, issue, detail, network))
 
     def get_background_job_status_model(self) -> dict[str, Any]:
-        """Ce que cette bibliothèque *cartographie* des statuts de job de
-        fond : ``{"labels": {"F": "finished", "A": "cancelled"…}, "pending":
-        ["P", "S", "Y", "R"]}``, c'est-à-dire exactement ce qui fonde le
-        verdict de `Wait For Background Job`.
+        """Donne les statuts de job de fond que la bibliothèque connaît, et leur sens.
 
-        Sert à lire un décompte de statuts sans deviner, et surtout à établir
-        qu'un statut rencontré n'est PAS cartographié ici. Le domaine
-        ``BTCSTATUS`` est un ``CHAR1`` sans liste de valeurs dans le
-        dictionnaire : ce que cette table ne contient pas ne s'invente pas, et
-        l'attente le traite en continuant d'attendre plutôt qu'en concluant au
-        succès.
+        Sert à comprendre ou à vérifier un verdict de `Wait For Background Job` sans recopier ces
+        lettres dans la suite. SAP écrit le statut d'un job en une lettre : ``F`` pour terminé,
+        ``A`` pour annulé.
+
+        Rend un dictionnaire à deux clés :
+        - ``labels`` : le sens de chaque lettre, en anglais : ``P`` scheduled, ``S`` released, ``Y``
+          ready, ``R`` active, ``F`` finished, ``A`` cancelled ;
+        - ``pending`` : les lettres d'un job qui n'est pas encore fini, ``P``, ``S``, ``Y`` et
+          ``R``.
+
+        Le keyword n'appelle pas SAP : la réponse est la même sur tous les systèmes. Une lettre
+        absente de cette liste n'est jamais prise pour une réussite ; `Get Background Job Status` la
+        range sous ``unmapped``.
 
         Exemple :
         | ${model}=    `Get Background Job Status Model`
         | Should Be Equal    ${model}[labels][F]    finished
         """
+        # le domaine `BTCSTATUS` est un CHAR1 sans liste de valeurs au dictionnaire, d'où la carte
+        # portée par la bibliothèque.
         return {"labels": dict(rfc_tables.JOB_STATUS_LABELS),
                 "pending": list(rfc_tables.PENDING_JOB_STATUSES)}
 
     def find_background_job_cases(self, alias: str = "default",
-                                  rowcount: int = 0) -> dict[str, Any]:
-        """Lit le journal des jobs (``TBTCO``) et le rend comme un *catalogue
-        de cas d'attente* : quels jobs de CETTE cible produiraient chacune des
-        issues de `Wait For Background Job`.
+                                  rowcount: int = 0,
+                                  client: Optional[str] = None) -> dict[str, Any]:
+        """Classe les jobs de fond déjà présents dans le système selon la façon dont ils ont fini.
 
-        Retourne ``{"rows", "statuses", "jobs", "cases"}`` : le nombre de runs
-        lus, le décompte global par statut, le décompte par job, et les jobs
-        classés par cas (``done``, ``aborted``, ``aborted_with_finished``,
-        ``pipeline``, ``unmapped``).
+        Sert à essayer une suite de supervision sur de vrais jobs, sans en créer : un job terminé,
+        un job annulé, un job en attente. Rien n'est modifié.
 
-        La perception qui manquait à l'attente : elle permet d'éprouver toutes
-        ses issues en *lecture seule*, sur les jobs d'exploitation que le
-        système porte déjà, sans créer ni annuler quoi que ce soit, et sans
-        graver dans une suite des noms de jobs qui sont ceux d'une image donnée.
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``rowcount`` : le nombre maximal d'exécutions à lire ; 0, par défaut, les prend toutes.
+        - ``client`` : le mandant à lire, ``000`` par exemple, ou ``*`` pour tous ; par défaut,
+          celui de la connexion.
 
-        ``rowcount`` borne la lecture, et vaut 0 (tout le journal) à dessein :
-        un plafond ne tronque pas seulement le résultat, il *fausse la
-        classification*. Mesuré sur une cible réelle, les 200 premières lignes
-        d'un journal qui en portait 4719 étaient toutes ``F`` et faisaient
-        conclure que le système ne portait que des jobs terminés.
+        Rend un dictionnaire :
+        - ``cases`` : les noms de job par cas : ``done`` (terminés), ``aborted`` (au moins une
+          exécution annulée), ``aborted_with_finished`` (des annulées et des terminées sous le même
+          nom), ``pipeline`` (en attente ou en cours) et ``unmapped`` (statut inconnu de la
+          bibliothèque) ;
+        - ``jobs`` : pour chaque nom, le nombre d'exécutions par statut ;
+        - ``statuses`` : le même compte, tous jobs confondus ;
+        - ``rows`` : le nombre d'exécutions lues ;
+        - ``client`` : le mandant lu, vide pour tous.
+
+        Avec un ``rowcount``, un job dont les exécutions annulées n'ont pas été lues passe pour
+        réussi : garder 0 pour un classement juste.
 
         Exemple :
         | ${catalogue}=    `Find Background Job Cases`    alias=a4h
         | Log    ${catalogue}[cases]
         """
+        # `rowcount` vaut 0 exprès : un plafond fausse le classement (les 200 premières lignes d'un
+        # journal de 4719 étaient toutes `F` et cachaient les annulés).
+        judged = self._run_client(None, client, alias)
         rows = self.read_rfc_table("TBTCO", ["JOBNAME", "STATUS"], alias=alias,
+                                   options=background_jobs.client_clauses(judged),
                                    rowcount=int(rowcount))
         grouped = rfc_tables.group_job_statuses(rows)
-        return {"rows": len(rows),
+        return {"rows": len(rows), "client": judged,
                 "statuses": rfc_tables.summarize_job_statuses(rows),
                 "jobs": grouped,
                 "cases": rfc_tables.job_wait_cases(grouped)}

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
 
+from sapfx_common.com_safety import raise_if_session_is_lost
 from sapfx_common.gui_element_id import GuiElementIdInput
 from sapfx_common.tree_nodes import is_progid
 
@@ -58,12 +59,19 @@ class ElementKeywords:
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def get_element_type(self, element_id: GuiElementIdInput):
-        """Retourne le type SAP de ``element_id`` (``GuiButton``, ``GuiTab``...).
+        """Donne le type SAP d'un élément de l'écran : champ, bouton, onglet, grille...
 
-        Un élément absent échoue en nommant l'écran courant. C'est le chemin
-        par lequel passe `Click Element`, qui résout le type avant d'agir :
-        sans cet enrichissement, un clic sur un écran inattendu ne rapporte
-        que l'id manquant.
+        Sert à savoir à quoi on a affaire avant de choisir un keyword : une case se coche avec
+        `Select Checkbox`, une liste déroulante se règle avec `Select Combo Box Entry By Key`. `Get
+        Screen Signature` donne le type de tous les éléments de l'écran d'un coup.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+
+        Rend un nom de type, ``GuiButton``, ``GuiCheckBox`` ou ``GuiCTextField`` (un champ qui a une
+        aide F4) par exemple. Échoue quand l'élément est absent, en nommant l'écran réellement
+        affiché : le test est peut-être resté sur l'écran d'avant. Une session SAP qui ne répond
+        plus est annoncée comme telle, jamais comme un élément absent.
 
         Exemple :
         | ${type}=    `Get Element Type`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
@@ -71,44 +79,71 @@ class ElementKeywords:
         """
         try:
             return self.session.findById(element_id).type
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            self._fail_when_the_session_is_lost(element_id, exc)
             self.take_screenshot()
             raise ValueError(self._absence_message(
                 "Cannot find element with id '%s'" % element_id)) from None
 
     def element_should_be_present(self, element_id: GuiElementIdInput, message=None):
-        """Échoue si ``element_id`` est absent de l'écran courant.
+        """Vérifie qu'un élément est à l'écran.
 
-        Le message d'échec nomme l'écran réel (voir `Get Element Type`). Un
-        ``message`` explicite fourni par l'appelant est respecté tel quel :
-        c'est sa phrase, pas la nôtre.
+        L'écran est lu une seule fois, sans attendre. Quand l'élément apparaît après une réponse de
+        SAP, prendre `Wait Until Element Present`. Pour poser la question sans faire échouer le
+        test, `Element Is Present` répond par vrai ou faux ; pour vérifier le contraire, prendre
+        `Element Should Not Be Present`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``message`` : le texte de l'échec, à la place du texte habituel.
+
+        L'échec habituel nomme l'écran affiché : programme, transaction et numéro. C'est la première
+        chose à regarder, car un élément manque souvent parce que SAP est resté sur un autre écran.
+        Un ``message`` personnel remplace aussi cette information. Une session SAP qui ne répond
+        plus est annoncée comme telle, même avec un ``message``.
 
         Exemple :
         | `Element Should Be Present`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
         """
         try:
             self.session.findById(element_id)
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            self._fail_when_the_session_is_lost(element_id, exc)
             self.take_screenshot()
             if message is not None:
                 raise ValueError(message) from None
             raise ValueError(self._absence_message(
                 "Cannot find Element '%s'." % element_id)) from None
 
-    def get_value(self, element_id: GuiElementIdInput):
-        """Retourne la valeur de ``element_id``, selon son type : le texte d'un
-        champ, d'un libellé, d'un bouton, d'un onglet, d'une barre de titre ou
-        de statut ; ``checked`` / ``unchecked`` pour une case ou un bouton
-        radio ; le libellé de l'entrée choisie pour une combo (blancs de fin
-        retirés, `Get Combo Box Key` rend la clé).
+    def _fail_when_the_session_is_lost(self, element_id, exc):
+        """Une session fermée lève la même ``com_error`` qu'un élément absent, au code près : la
+        dire introuvable envoyait chercher un identifiant faux. Une ``AttributeError`` qui n'est
+        pas celle d'un proxy mort est une erreur de programmation, relevée telle quelle."""
+        raise_if_session_is_lost(exc, "rien ne dit si l'élément '%s' est à l'écran" % element_id)
+        if isinstance(exc, AttributeError):
+            raise exc
 
-        Une lecture ne prend pas le focus (l'amont le faisait, effet de bord
-        retiré le 2026-10-06). Un ``GuiShell`` dont le ``Text`` est le ProgID
-        du contrôle (``SAP.TableTreeControl.1``, ``SAPGUI.AbapEditor.1``) est
-        REFUSÉ en nommant le keyword qui sait le lire : relevé le 2026-09-07,
-        c'est une valeur plausible qui n'a rien lu. Un shell dont le texte est
-        une vraie donnée (un ``TextEdit``) reste lu tel quel. Type non pris en
-        charge = ``ValueError``.
+    def get_value(self, element_id: GuiElementIdInput):
+        """Lit la valeur d'un élément de l'écran.
+
+        Quand on ne connaît que le libellé d'un champ, prendre `Read Field By Label`. Pour vérifier
+        la valeur en une ligne, `Element Value Should Be`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+
+        Rend un texte, qui dépend de l'élément :
+        - un champ, un libellé, un bouton, un onglet, un titre de fenêtre, la barre de statut : le
+          texte affiché ;
+        - une case ou un bouton radio : ``checked`` ou ``unchecked`` ;
+        - une liste déroulante : le libellé de l'entrée choisie. `Get Combo Box Key` donne sa clé,
+          qui ne change pas avec la langue.
+
+        Une date et un nombre arrivent au format de l'utilisateur SAP. `Read Date Field` et `Read
+        Time Field` les rendent dans un format fixe.
+
+        Échoue sur une grille, un arbre ou un calendrier, en nommant le keyword qui sait les lire
+        (`Read Grid`, `Read Tree Nodes`...), et sur un champ de mot de passe.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -142,8 +177,18 @@ class ElementKeywords:
             return ""
 
     def set_focus(self, element_id: GuiElementIdInput):
-        """Place le focus sur ``element_id`` (sans effet sur un volet de la
-        barre de statut, qui ne le prend pas).
+        """Place le curseur dans un élément de l'écran.
+
+        SAP applique certaines touches au champ où se trouve le curseur : F4 ouvre l'aide de ce
+        champ, F2 choisit la ligne d'une liste. Placer le curseur, puis appeler `Send Vkey`. Aucun
+        autre keyword ne demande de le faire d'abord : `Input Text` et `Get Value` atteignent leur
+        champ tout seuls.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+
+        Échoue quand l'élément est absent, en nommant l'écran affiché. Sur une zone de la barre de
+        statut, qui ne reçoit pas le curseur, le keyword ne fait rien.
 
         Exemple :
         | `Set Focus`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
@@ -155,12 +200,18 @@ class ElementKeywords:
         self._explicit_pause()
 
     def get_element_location(self, element_id: GuiElementIdInput):
-        """Hérité de robotframework-sapguilibrary et gardé pour la compatibilité ; `Get
-        Element Screen Region` rend aussi la taille de l'élément.
+        """Donne la position d'un élément sur l'écran du poste, en pixels.
 
-        Position ÉCRAN de ``element_id`` : le couple ``(gauche, haut)`` en
-        pixels physiques (``ScreenLeft`` / ``ScreenTop``). `Get Element Screen
-        Region` rend aussi la largeur et la hauteur.
+        Rarement utile dans un test : les keywords de cette bibliothèque atteignent un élément par
+        son identifiant, où qu'il soit. `Get Element Screen Region` donne aussi la largeur et la
+        hauteur, et sert mieux dans une suite neuve.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+
+        Rend deux nombres : la distance depuis le bord gauche de l'écran, puis depuis le haut. Ils
+        se reçoivent dans deux variables. La position change dès que la fenêtre bouge. Échoue quand
+        l'élément est absent.
 
         Exemple :
         | ${left}    ${top}=    `Get Element Location`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
@@ -171,9 +222,17 @@ class ElementKeywords:
         return element.screenLeft, element.screenTop
 
     def get_window_title(self, locator):
-        """Titre de la fenêtre ``locator`` (``wnd[0]``, ``wnd[1]``...). Le titre
-        est traduit : pour une assertion, préférer `Get Current Screen` ou
-        `Get Current Transaction`.
+        """Lit le titre d'une fenêtre SAP.
+
+        Le titre est traduit : il convient à un journal, mal à une vérification. Pour vérifier où
+        l'on se trouve, prendre `Current Screen Should Be` ou `Get Current Transaction`.
+
+        Arguments :
+        - ``locator`` : la fenêtre : ``wnd[0]`` pour la principale, ``wnd[1]`` pour la première
+          fenêtre ouverte par-dessus.
+
+        Rend le titre, un texte. Échoue quand cette fenêtre n'est pas ouverte. `Get Open Windows`
+        liste celles qui le sont, avec leur titre.
 
         Exemple :
         | `Open System Status`
@@ -183,12 +242,21 @@ class ElementKeywords:
         """
         try:
             return self.session.findById(locator).text
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            self._fail_when_the_session_is_lost(locator, exc)
             self.take_screenshot()
             raise ValueError("Cannot find window with locator '%s'" % locator) from None
 
     def maximize_window(self, window: int = 0):
-        """Agrandit la fenêtre ``wnd[window]`` (défaut : la principale).
+        """Agrandit une fenêtre SAP à la taille de l'écran.
+
+        À appeler une fois au début de la suite : une grande fenêtre affiche plus de lignes d'une
+        grille ou d'une table, et les captures d'écran montrent l'écran entier.
+
+        Arguments :
+        - ``window`` : le numéro de la fenêtre, ``0`` pour la principale (par défaut).
+
+        Échoue quand cette fenêtre n'est pas ouverte.
 
         Exemple :
         | `Maximize Window`
@@ -196,32 +264,35 @@ class ElementKeywords:
         """
         try:
             self.session.findById("wnd[%s]" % window).maximize()
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            self._fail_when_the_session_is_lost("wnd[%s]" % window, exc)
             self.take_screenshot()
             raise ValueError("Cannot maximize window wnd[%s], is the window actually "
                              "open?" % window) from None
         self._explicit_pause()
 
     def element_is_changeable(self, element_id: GuiElementIdInput):
-        """``True`` si ``element_id`` est MODIFIABLE (propriété ``Changeable``
-        de l'API Scripting), ``False`` sinon. Sur un bouton, elle dit s'il est
-        actif. Lève si l'élément est absent, avec l'écran réel nommé (même
-        message que `Element Should Be Present`), et si la propriété est
-        ILLISIBLE (voir plus bas).
+        """Dit si un champ peut être modifié, sans faire échouer le test.
 
-        C'est le témoin locale-safe du MODE d'une transaction à bascule
-        Affichage/Modification (BP, SU01, ...) : le titre de la fenêtre
-        (« Display Organization » / « Change Organization ») est traduit, et
-        la bascule (F6) est un interrupteur, donc la presser sans savoir où
-        l'on part peut ramener en affichage. Relevé le 2026-09-28 sur la
-        transaction BP, qui rouvre le dernier partenaire dans son DERNIER
-        mode. Une propriété illisible n'est jamais lue comme « non
-        modifiable » : l'échec le dit.
+        Sert à savoir si une transaction est en affichage ou en modification. Le titre de la fenêtre
+        le dit aussi, mais il est traduit. Et la touche qui passe d'un mode à l'autre inverse le
+        mode en cours : pressée sans regarder, elle peut ramener en affichage. Lire donc un champ de
+        l'écran, puis décider. Pour une vérification, prendre `Element Should Be Changeable` ou
+        `Element Should Not Be Changeable`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du champ (voir `Trouver l'identifiant d'un élément`).
+
+        Rend ``True`` ou ``False``. Sur un bouton, ``True`` veut dire qu'il est actif. Échoue quand
+        l'élément est absent, en nommant l'écran affiché, et quand SAP ne donne pas l'information
+        pour ce type d'élément.
 
         Exemple :
         | ${editable}=    `Element Is Changeable`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
         | Should Be True    ${editable}
         """
+        # une propriété illisible n'est jamais lue comme « non modifiable ». Le mode ne se devine
+        # pas : BP rouvre le dernier partenaire dans son dernier mode, et F6 est une bascule.
         self.element_should_be_present(element_id)
         element = self.session.findById(element_id)
         try:
@@ -234,9 +305,18 @@ class ElementKeywords:
         return bool(changeable)
 
     def element_should_be_changeable(self, element_id: GuiElementIdInput, message=None):
-        """Échoue si ``element_id`` n'est pas modifiable (voir `Element Is
-        Changeable`) : l'écran est en affichage, ou le champ est protégé.
-        ``message`` remplace le message par défaut.
+        """Vérifie qu'un champ peut être modifié.
+
+        À placer avant une saisie, pour échouer tout de suite avec la vraie cause : l'écran est en
+        affichage, ou le champ est protégé. Sur un bouton, vérifie qu'il est actif. Pour choisir
+        quoi faire selon la réponse, prendre `Element Is Changeable`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du champ (voir `Trouver l'identifiant d'un élément`).
+        - ``message`` : le texte de l'échec, à la place du texte habituel.
+
+        Échoue aussi quand l'élément est absent, en nommant l'écran affiché. Le remède est souvent
+        de passer la transaction en modification avant de saisir.
 
         Exemple :
         | `Element Should Be Changeable`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
@@ -249,9 +329,18 @@ class ElementKeywords:
                 % (element_id, self._absence_message("").strip())))
 
     def element_should_not_be_changeable(self, element_id: GuiElementIdInput, message=None):
-        """Échoue si ``element_id`` est modifiable (voir `Element Is
-        Changeable`) : la garde qu'un écran est bien en AFFICHAGE avant d'y
-        lire une valeur qu'une saisie accidentelle ne doit pas toucher.
+        """Vérifie qu'un champ est protégé contre la saisie.
+
+        Sert à prouver qu'une transaction s'est ouverte en affichage, ou qu'un champ est verrouillé
+        pour cet utilisateur. Sur un bouton, vérifie qu'il est inactif. Le contraire se vérifie avec
+        `Element Should Be Changeable`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du champ (voir `Trouver l'identifiant d'un élément`).
+        - ``message`` : le texte de l'échec, à la place du texte habituel.
+
+        Échoue quand le champ peut être modifié. Échoue aussi quand il est absent : un champ que
+        l'écran ne montre pas n'est pas un champ protégé.
 
         Exemple :
         | `Open System Status`

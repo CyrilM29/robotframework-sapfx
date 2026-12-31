@@ -316,14 +316,39 @@
     return true;
   }
 
+  function contextPath(control, model) {
+    try { const ctx = control.getBindingContext(model); return ctx ? String(ctx.getPath()) : ''; }
+    catch (e) { return ''; }
+  }
+  // Les liaisons d'un contrôle : `name`, sa propriété ou son agrégation ; `path`, le chemin tel
+  // que l'application l'écrit (`CategoryName`) ; `full`, le même depuis la racine du modèle
+  // (`/ProductCategories('AC')/CategoryName`).
+  function boundPaths(control) {
+    const md = control.getMetadata();
+    const out = [];
+    Object.keys(md.getAllProperties()).concat(Object.keys(md.getAllAggregations())).forEach((name) => {
+      const info = control.getBindingInfo(name);
+      (info ? info.parts || [info] : []).forEach((part) => {
+        if (!part || !part.path) return;                       // partie fixe d'un texte composé
+        const path = String(part.path);
+        const under = path.charAt(0) === '/' ? '' : contextPath(control, part.model);
+        out.push({ name: name, path: path, model: part.model, full: under ? under + '/' + path : path });
+      });
+    });
+    return out;
+  }
+  // `propertyPath` nomme la propriété du contrôle (`title`) ou celle du modèle (`CategoryName`).
+  // `path` se compare au chemin entier quand il part de la racine (`/ProductCategories`), sinon à
+  // celui que l'application a écrit. Donné seul, il est aussi cherché dans le contexte de liaison.
   function matchBinding(control, bp) {
-    try {
-      const prop = bp.propertyPath || bp.property;
-      const info = prop && control.getBindingInfo ? control.getBindingInfo(prop) : null;
-      const path = info && (info.path || (info.parts && info.parts[0] && info.parts[0].path));
-      if (!path) return false;
-      return !bp.path || path.indexOf(bp.path) !== -1;
-    } catch (e) { return false; }
+    const wanted = String(bp.path || '');
+    const prop = String(bp.propertyPath || bp.property || '');
+    if ((!wanted && !prop) || !control.getBindingInfo) return false;
+    const bound = boundPaths(control);
+    const carries = (b) => (wanted.charAt(0) === '/' ? b.full : b.path).indexOf(wanted) !== -1;
+    if (prop) return bound.some((b) => (b.name === prop || ('/' + b.path).endsWith('/' + prop)) && carries(b));
+    return bound.some(carries) || [undefined].concat(bound.map((b) => b.model))
+      .some((model) => contextPath(control, model).indexOf(wanted) !== -1);
   }
 
   // Construit un XMLDocument reflétant la hiérarchie des contrôles UI5. Balise = type court du contrôle ;
@@ -359,11 +384,15 @@
   }
 
   // Résout un XPath UI5 vers les ids de contrôles (ceux actuellement rendus avec un id DOM).
+  // Un chemin que le navigateur refuse est RENDU comme tel : levé, il se confondrait avec une
+  // page qui se redessine, et l'appelant le relirait jusqu'au bout de son délai.
   function resolveByXPath(xpathStr) {
     if (!isUI5()) return null;
     const doc = buildTree();
     const ids = [];
-    const res = doc.evaluate(xpathStr, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    let res;
+    try { res = doc.evaluate(xpathStr, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); }
+    catch (e) { return { what: 'Chemin XPath', refused: String((e && e.message) || e) }; }
     for (let i = 0; i < res.snapshotLength; i++) {
       const n = res.snapshotItem(i);
       const id = n && n.getAttribute ? n.getAttribute('id') : null;
@@ -445,9 +474,12 @@
       scope = containerDom(sel.containedIn);
       if (!scope) return [];
     }
+    // Le nom affiché (`_ui5_bundle_labels`) : lu une fois, comme le conteneur.
+    const named = sel.label ? controlsNamed(sel.label) : null;
     const ids = [];
     registryForEach((c) => {
       try {
+        if (named && !named[String(c.getId())]) return;
         if (sel.id && c.getId() !== sel.id) return;
         if (sel.idSuffix && String(c.getId()).slice(-String(sel.idSuffix).length) !== String(sel.idSuffix)) return;
         if (sel.controlType) {
@@ -476,7 +508,7 @@
         ids.push(d.id);
       } catch (e) {}
     });
-    return ids;
+    return named ? reachableNodes(ids) : ids;
   }
 
   // Lit UNE propriété sur CHAQUE contrôle correspondant au sélecteur rôle, dans

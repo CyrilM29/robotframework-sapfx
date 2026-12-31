@@ -38,40 +38,33 @@ class AuthorizationFailureKeywords:
 
     @keyword(tags=["touches:transaction:SU53"])
     def read_authorization_check_failures(self, user, max_rows=None):
-        """Lit le journal des contrôles d'autorisation ÉCHOUÉS de ``user``
-        (SU53, « Display for Different User ») et le rend en liste de dicts
-        JSON-safe ``{date, time, instance, application, display_name,
-        for_user, object, rc, fields}``, le plus récent en tête. ``fields``
-        est la carte ``{CHAMP: valeur}`` des couples du contrôle (jusqu'à dix,
-        lus par identifiant technique de colonne) ; ``rc`` vaut ``4`` quand
-        l'objet est détenu mais pas pour ces valeurs, ``12`` quand il n'est
-        pas détenu du tout.
+        """Lit dans SU53 les derniers droits que SAP a refusés à un utilisateur, le plus récent en
+        premier.
 
-        Trois règles de lecture, toutes mesurées :
+        Quand SAP refuse une action, l'écran ne dit pas toujours quel droit manque. La transaction
+        SU53 le dit : l'objet d'autorisation contrôlé, l'unité d'un droit SAP, et les valeurs
+        demandées. Le keyword la lit pour un autre utilisateur, depuis la session d'un compte qui en
+        a le droit : l'utilisateur restreint n'a pas à lancer SU53.
 
-        - une ligne en échec n'est pas un BLOCAGE : SE16 contrôle
-          ``S_TABU_DIS`` OU ``S_TABU_NAM``, et un accès réussi laisse aussi
-          l'alternative non détenue dans le journal ; un contrôle réussi n'y
-          figure jamais ;
-        - le journal PERSISTE et s'accumule entre sessions et entre runs :
-          lire avant le geste, lire après, et comparer par `Get New
-          Authorization Check Failures`, jamais par l'heure (fuseau non
-          établi) ;
-        - les textes (application, nom affiché) sont localisés : rendus pour
-          le lecteur, à ne pas asserter.
+        Arguments :
+        - ``user`` : l'utilisateur dont on lit les refus.
+        - ``max_rows`` : le nombre de refus à lire au plus. Sans lui, tous.
 
-        Un utilisateur au journal VIDE rend ``[]`` (mesuré sur un compte de
-        test sans échec : la grille est rendue, sans ligne). Le journal est
-        plafonné à 100 entrées par instance : plein, chaque nouvel échec en
-        chasse le plus ancien, ce que la lecture avant/après absorbe (mesuré
-        sur un journal plein). Une ligne sans objet (grille incomplètement
-        chargée) fait ÉCHOUER la lecture au lieu d'être écartée. La colonne
-        de l'utilisateur concerné est VIDE : seul le titre de la fenêtre lie
-        le journal à ``user``, et deux exécutions simultanées avec le même
-        compte de test mêleraient leurs échecs (une exécution à la fois par
-        compte).
+        Rend une liste de dictionnaires, vide quand il n'y a aucun refus :
+        - ``object`` : l'objet d'autorisation, ``S_TABU_DIS`` par exemple ;
+        - ``fields`` : les champs contrôlés et leur valeur ;
+        - ``rc`` : ``4`` quand l'utilisateur a l'objet, mais pas avec ces valeurs ; ``12`` quand il
+          ne l'a pas du tout ;
+        - ``date``, ``time`` et ``instance`` : quand, et sur quel serveur ;
+        - ``application``, ``display_name`` et ``for_user`` : des textes de l'écran, à ne pas
+          comparer.
 
-        La session reste sur l'écran de SU53. ``max_rows`` borne la lecture.
+        Les anciens refus restent dans la liste. Pour isoler ceux d'une action, lire avant, lire
+        après, puis comparer par `Get New Authorization Check Failures`. Un refus n'a pas toujours
+        bloqué l'utilisateur : SE16 contrôle deux objets et se contente d'un seul.
+
+        La session quitte son écran et reste dans SU53. Le keyword échoue si l'utilisateur n'existe
+        pas, ou si SU53 n'affiche pas les refus de cet utilisateur.
 
         Exemple :
         | ${before}=    `Read Authorization Check Failures`    SAPFX_TABDIS
@@ -83,6 +76,10 @@ class AuthorizationFailureKeywords:
         | `Authorization Check Failures Should Contain`    ${fresh}    S_TABU_DIS
         | ...    rc=4    ACTVT=03    DICBERCLS=SS
         """
+        # la colonne de l'utilisateur concerné est vide dans SU53, seul le titre de la fenêtre lie
+        # le journal à l'utilisateur : d'où son contrôle avant la lecture.
+        # le journal est plafonné à 100 entrées par instance ; plein, chaque nouvel échec chasse le
+        # plus ancien, ce que la comparaison avant et après absorbe.
         name = str(user).strip().upper()
         if not name:
             raise ValueError("Read Authorization Check Failures needs a user name.")
@@ -131,10 +128,24 @@ class AuthorizationFailureKeywords:
             % ", ".join(_JOURNAL_GRIDS))
 
     def get_new_authorization_check_failures(self, before, after):
-        """Les entrées de ``after`` absentes de ``before`` (deux lectures de
-        `Read Authorization Check Failures`), occurrences comptées : la seule
-        façon fiable de rattacher des échecs à un geste, le journal
-        s'accumulant entre runs.
+        """Compare deux lectures de SU53 et rend les seuls refus apparus entre les deux.
+
+        SAP garde les anciens refus d'un utilisateur : une seule lecture ne dit pas lesquels
+        viennent du test. Lire donc par `Read Authorization Check Failures` avant l'action, relire
+        après, et passer les deux listes ici. Ne pas faire tourner deux tests en même temps avec le
+        même utilisateur : leurs refus se mélangeraient.
+
+        Arguments :
+        - ``before`` : la liste lue avant l'action.
+        - ``after`` : la liste lue après.
+
+        Rend la liste des nouveaux refus, sous la même forme, vide quand rien n'a été refusé. Un
+        même refus répété compte autant de fois qu'il s'est produit.
+
+        Le keyword n'échoue pas de lui-même : enchaîner avec `Authorization Check Failures Should
+        Contain` ou `Authorization Check Failures Should Not Contain`. Lire les deux listes avec le
+        même ``max_rows``, ou mieux sans lui : une première liste coupée ferait passer d'anciens
+        refus pour des nouveaux.
 
         Exemple :
         | ${before}=    `Read Authorization Check Failures`    SAPFX_TABDIS
@@ -149,11 +160,26 @@ class AuthorizationFailureKeywords:
 
     def authorization_check_failures_should_contain(self, failures, authorization_object,
                                                     rc=None, **fields):
-        """Échoue sauf si ``failures`` porte au moins un échec de l'objet
-        ``authorization_object`` dont les champs nommés ont exactement les
-        valeurs données (les autres champs sont libres) et, si ``rc`` est
-        donné, ce code de retour. Rend les entrées trouvées. L'échec nomme
-        l'attendu et ce que la liste porte.
+        """Vérifie que SAP a bien refusé un droit précis, parmi des refus déjà lus.
+
+        À poser après un accès qui doit être interdit : il prouve que le refus vient du droit
+        attendu, et non d'une autre cause. Donner la liste de `Get New Authorization Check Failures`
+        plutôt que toute la lecture, qui peut contenir le même refus d'un jour passé.
+
+        Arguments :
+        - ``failures`` : la liste de refus où chercher.
+        - ``authorization_object`` : l'objet d'autorisation attendu, ``S_TABU_DIS`` par exemple.
+        - ``rc`` : ``4`` pour exiger que l'utilisateur ait l'objet sans ces valeurs, ``12`` qu'il ne
+          l'ait pas du tout. Sans lui, les deux conviennent.
+        - ``fields`` : les champs et leur valeur exacte, en arguments nommés : ``ACTVT=03``. Un
+          champ non cité n'est pas contrôlé.
+
+        Rend la liste des refus trouvés.
+
+        Échoue si aucun refus ne correspond, en montrant ce qui était attendu et ce que la liste
+        contient. Si l'objet attendu n'y est pas mais qu'un autre y figure, l'accès a été refusé
+        pour une autre raison que prévu. Échoue aussi sur un nom d'objet ou de champ que SAP ne peut
+        pas porter : plus de dix caractères, une espace, une étoile.
 
         Exemple :
         | ${before}=    `Read Authorization Check Failures`    SAPFX_TABDIS
@@ -169,9 +195,30 @@ class AuthorizationFailureKeywords:
 
     def authorization_check_failures_should_not_contain(self, failures, authorization_object,
                                                         rc=None, **fields):
-        """L'inverse de `Authorization Check Failures Should Contain` : échoue
-        si ``failures`` porte un échec de cet objet à ces valeurs (et ce code
-        de retour, s'il est donné), en nommant les entrées trouvées.
+        """Vérifie qu'un droit précis n'a pas été refusé, parmi des refus déjà lus.
+
+        À poser après une action permise, ou pour prouver qu'un refus vient d'un seul droit. Donner
+        la liste de `Get New Authorization Check Failures` : une lecture complète peut contenir un
+        refus ancien, sans rapport avec le test.
+
+        Arguments :
+        - ``failures`` : la liste de refus où chercher.
+        - ``authorization_object`` : l'objet d'autorisation qui ne doit pas y être, ``S_TABU_DIS``
+          par exemple.
+        - ``rc`` : ne chercher que les refus de code ``4`` (objet présent, autres valeurs) ou ``12``
+          (objet absent).
+        - ``fields`` : les champs et leur valeur exacte, en arguments nommés : ``ACTVT=03``. Plus on
+          en cite, plus la recherche est étroite.
+
+        Échoue en nommant les refus trouvés.
+
+        Un nom d'objet ou de champ que SAP ne peut pas porter est refusé : dix caractères au plus,
+        des lettres, des chiffres, ``_``, ``-`` ou ``/``.
+
+        Une liste vide passe, et un nom bien formé mais mal orthographié passe aussi : un refus
+        absent ne dit pas si l'objet existe. Contrôler l'objet et ses champs dans la transaction
+        SU21, ou l'objet seul par ``Count Authorization Object Usage`` de SapApiLibrary, qui échoue
+        quand le système ne le connaît pas.
 
         Exemple :
         | ${before}=    `Read Authorization Check Failures`    SAPFX_TABDIS

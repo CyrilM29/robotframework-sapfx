@@ -19,7 +19,7 @@ from typing import Any, Optional, Sequence
 
 from robot.api import logger
 
-from sapfx_common import rfc_extract
+from sapfx_common import rfc_channel, rfc_extract
 from sapfx_common.argument_types import TableNameInput
 
 from ._rfc_spool import RfcSpoolKeywords
@@ -82,49 +82,35 @@ class RfcExtractKeywords(RfcSpoolKeywords):
                                           IT_TABLES=[{"TABNAME": name} for name in names])
         except Exception as err:   # noqa: BLE001 : re-levé en nommant le remède
             label = names[0] if len(names) == 1 else "%d tables (%s...)" % (len(names), names[0])
-            raise RuntimeError(
-                rfc_extract.count_function_missing_message(label, err)) from err
+            remedy = rfc_extract.count_function_missing_message(label, err)
+            # Le refus de SAP garde son code : `Rfc Should Fail With Code` le juge dessus.
+            if rfc_channel.append_to_message(err, remedy):
+                raise
+            raise RuntimeError(remedy) from err
         return rfc_extract.entries_totals(response, names)
 
     def count_rfc_table_rows(self, table: TableNameInput, alias: str = "default") -> int:
-        """Compte les lignes d'une table *sans en rapatrier aucune*, par un
-        module DIFFÉRENT de celui qui lit.
+        """Compte les lignes d'une table SAP, sans les transférer.
 
-        C'est le total déclaré du canal RFC, et son intérêt tient entièrement
-        à cette différence. Compter par une seconde `Read Rfc Table` serait
-        comparer deux nombres que le même module produit de la même façon,
-        c'est-à-dire écrire une garde vraie quoi qu'il arrive : le défaut
-        exact qu'une revue indépendante a relevé sur ce dépôt le 2026-09-14.
-        Ici le comptage se fait côté serveur (mesuré sur A4H : de l'ordre de 0,02 s
-        pour 28 782 lignes, contre 0,8 s pour les lire), et il ne peut pas être
-        tronqué par le plafond qui, lui, menace la lecture.
+        SAP fait le compte lui-même : sur une grande table, c'est bien plus rapide que de la lire.
+        Utile avant et après un traitement, ou pour vérifier qu'une lecture complète n'a rien perdu.
 
-        Deux propriétés à connaître, toutes deux mesurées et non supposées.
-        Le module compte la table ENTIÈRE et n'accepte aucune clause de
-        sélection : il ne sait donc pas borner une lecture filtrée, et
-        apparier les deux annoncerait des lignes manquantes qui n'existent
-        pas. Il suit en revanche le mandant
-        de la connexion, donc il compte bien la même population que la
-        lecture (sur A4H, ``USR02`` est annoncée à 5 lignes et le mandant 001
-        en rend exactement 5, alors que le mandant 000 existe et porte au
-        moins un utilisateur).
+        Arguments :
+        - ``table`` : le nom technique de la table, ``SFLIGHT`` par exemple.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        Ce que le module ne sait pas compter, il l'annonce par un total
-        NÉGATIF, refusé ici en nommant la cause (mesuré le 2026-09-29 sur les
-        deux releases du banc) : ``-1`` pour un objet absent du dictionnaire
-        ou une structure, ``-2`` pour une VUE (vue de base de données ou vue
-        SQL d'une CDS). Une vue se compte en lisant sa seule colonne clé
-        (`Read Rfc Table`), ou se borne par le total d'un canal tiers. Un zéro, lui, désigne une
-        table réellement vide, que seul un plancher de lignes distingue d'un
-        relevé intègre.
+        Rend un nombre entier. Un 0 dit que la table est réellement vide, pas qu'elle est inconnue.
 
-        Une table TEMPORAIRE GLOBALE (``DD02L-IS_GTT``, vide hors de la
-        transaction qui la remplit) est refusée AVANT l'appel : le module
-        plante sur elle côté serveur (``SAPSQL_PARSE_ERROR``, un dump dans
-        ST22) au lieu de rendre un total négatif, mesuré le 2026-11-15. La
-        liste de ces tables se lit dans le dictionnaire UNE fois par connexion
-        (deux lectures au premier comptage, aucune ensuite) ; un compte qui
-        n'a pas le droit de lire le dictionnaire compte sans cette garde.
+        Toute la table est comptée, dans le mandant de la connexion : aucune condition n'est
+        possible. Pour compter les lignes d'une sélection, lire un seul champ avec `Read Rfc Table`
+        et prendre la longueur de la liste.
+
+        Échoue, en disant pourquoi :
+        - quand l'objet n'existe pas ou n'est qu'une structure, qui n'a pas de lignes ;
+        - quand c'est une vue, que SAP ne sait pas compter ainsi : lire son champ clé avec `Read Rfc
+          Table` ;
+        - quand c'est une table temporaire, vide hors du programme qui la remplit ;
+        - quand l'utilisateur n'a pas le droit d'appeler la fonction de comptage.
 
         Exemple :
         | ${total}=    `Count Rfc Table Rows`    SNWD_PD    alias=a4h

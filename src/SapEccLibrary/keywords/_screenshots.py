@@ -143,20 +143,23 @@ class ScreenshotKeywords:
         session: Any
 
     def get_screenshot_as_base64(self, image_format: Literal["png", "jpeg", "jpg", "bmp", "gif"] = "png"):
-        """Capture la fenêtre SAP active *en mémoire* et retourne l'image en
-        base64 (chaîne sûre à travers la frontière rf-mcp, rien n'est écrit
-        sur disque).
+        """Photographie la fenêtre SAP active et rend l'image sous forme de texte, sans écrire de
+        fichier.
 
-        Passe par ``ActiveWindow.HardCopyToMemory`` (API scripting : capture
-        fidèle de la fenêtre, y compris hors focus, contrairement à une
-        capture GDI de l'écran). ``image_format`` : ``png`` (défaut), ``jpeg``,
-        ``bmp``, ``gif``. Le format réellement retourné est re-vérifié par
-        magic bytes, pas supposé.
+        Le base64 est une façon d'écrire une image avec des lettres et des chiffres, pour la glisser
+        dans un rapport HTML, un message ou un appel d'API. Pour voir l'image dans le journal de
+        Robot Framework, `Log Screenshot` est plus direct ; pour un fichier, prendre `Take
+        Screenshot`.
 
-        Complète `Get Screen Signature` (texte) d'un canal *visuel* : un
-        agent (ou un rapport) peut joindre la preuve d'écran ; voir
-        `Log Screenshot` pour l'ancrer dans le log Robot. Échec explicite si
-        l'API est absente (SAP GUI ancien) ou si aucune session n'est ouverte.
+        Arguments :
+        - ``image_format`` : ``png`` par défaut, sinon ``jpeg``, ``jpg``, ``bmp`` ou ``gif``.
+
+        Rend un texte long, le contenu de l'image en base64. Seule la fenêtre SAP est photographiée,
+        jamais le reste du bureau, et elle peut être cachée derrière une autre. Quand une fenêtre
+        est ouverte par-dessus l'écran SAP, c'est elle.
+
+        Échoue quand aucune session n'est ouverte, ou quand SAP GUI est trop ancien pour rendre
+        l'image.
 
         Exemple :
         | ${image}=    `Get Screenshot As Base64`
@@ -173,10 +176,18 @@ class ScreenshotKeywords:
         return base64.b64encode(_as_bytes(raw)).decode("ascii")
 
     def log_screenshot(self, message=""):
-        """Capture la fenêtre SAP active et l'*incruste dans le log Robot*
-        (image inline en data-URI : le ``log.html`` reste autoporteur, aucune
-        pièce jointe à archiver à côté). ``message`` : texte optionnel affiché
-        au-dessus de l'image. Retourne le MIME réellement incrusté.
+        """Ajoute au journal de Robot Framework une image de la fenêtre SAP active.
+
+        L'image est écrite dans ``log.html`` même : le journal s'envoie seul, sans dossier d'images
+        à côté. Pratique pour garder une preuve à un moment choisi du test. Pour un fichier à part,
+        prendre `Take Screenshot`.
+
+        Arguments :
+        - ``message`` : un texte affiché au-dessus de l'image ; rien par défaut.
+
+        Rend le type de l'image, ``image/png``. L'écran part tel quel dans le journal, avec les
+        données qu'il affiche : y penser avant de le partager. Échoue quand aucune session n'est
+        ouverte.
 
         Exemple :
         | ${mime}=    `Log Screenshot`    SE16 initial screen
@@ -193,29 +204,23 @@ class ScreenshotKeywords:
     # -- capture sur erreur ------------------------------------------------------
 
     def take_screenshot(self, screenshot_name="sap-screenshot"):
-        """Capture la fenêtre SAP active dans un fichier PNG joint au log, SI
-        les captures sur erreur sont activées (réglage d'import
-        ``screenshots_on_error``, `Enable Screenshots On Error`) ; sans effet
-        sinon. Retourne le chemin du fichier, ``None`` sans capture.
+        """Enregistre une image de la fenêtre SAP active dans un fichier, et la montre dans le journal.
 
-        C'est la capture que prennent les keywords en échec. Elle photographie
-        la FENÊTRE SAP (``HardCopyToMemory``, modal compris), pas l'écran
-        entier : rien d'autre du bureau ne part dans le log. Le fichier
-        s'écrit dans ``screenshot_directory`` (réglage d'import), à défaut
-        dans le dossier de sortie de Robot, sous ``<nom>_<n>.png``. Une
-        capture impossible (aucune session ouverte, SAP GUI sans cette API)
-        est journalisée et ne fait jamais échouer l'appelant. Pour une image
-        sans fichier : `Log Screenshot`.
+        C'est aussi ce que font les keywords de la bibliothèque quand ils échouent. Pour une image
+        dans le journal sans fichier à côté, prendre `Log Screenshot`.
 
-        Un échec ATTENDU ne laisse pas d'image (depuis le 2026-10-08) : un
-        keyword qui échoue sous `Run Keyword And Return Status`,
-        `Run Keyword And Ignore Error` ou `Run Keyword And Expect Error`
-        (BuiltIn) ne capture pas, parce que ces trois keywords avalent
-        l'échec et que le run reste vert. `Run Keyword And Warn On Failure`,
-        `Wait Until Keyword Succeeds` et un bloc ``TRY`` gardent la capture.
-        Appelé lui-même, `Take Screenshot` capture toujours (si le réglage
-        est actif). Les captures prises sur erreur se relisent par
-        `Get Error Screenshots`.
+        Arguments :
+        - ``screenshot_name`` : le début du nom du fichier, ``sap-screenshot`` par défaut. Un numéro
+          s'ajoute, pour ne jamais écraser une image : ``sap-screenshot_1.png``.
+
+        Rend le chemin du fichier. Il est écrit dans le dossier de sortie de Robot Framework, sauf
+        choix contraire à l'import de la bibliothèque (``screenshot_directory``) ou par `Set
+        Screenshot Directory`.
+
+        Ce keyword n'échoue jamais, même quand il n'a rien enregistré : il rend alors ``None``. Cela
+        arrive après `Disable Screenshots On Error`, qui coupe aussi les images demandées ici, et
+        quand aucune session n'est ouverte. Pour une preuve dont le test dépend, vérifier le chemin
+        rendu ou prendre `Log Screenshot`, qui échoue.
 
         Exemple :
         | `Enable Screenshots On Error`
@@ -244,33 +249,43 @@ class ScreenshotKeywords:
         return paths
 
     def get_error_screenshots(self):
-        """Les fichiers PNG que les keywords de cette bibliothèque ont écrits
-        en échouant, dans l'ordre, depuis l'import (portée de la suite). Les
-        captures demandées par `Take Screenshot` lui-même n'y sont pas, ni les
-        échecs attendus, qui n'en écrivent pas (voir `Take Screenshot`).
+        """Liste les images que la bibliothèque a enregistrées parce qu'un keyword a échoué.
 
-        La garde d'une campagne qui promet un run vert sans image : une
-        capture sur erreur dans une suite verte est un échec rattrapé quelque
-        part (un ``TRY``, une sonde écrite avec un keyword qui échoue), donc
-        une image écrite pour rien et une sonde à revoir. Né du constat du
-        2026-10-07 : le registre de capacités de la 754
-        passait 21/21 en laissant 9 captures.
+        Dans une suite toute verte, la liste devrait être vide. Une image y signale un échec
+        rattrapé quelque part, dans un ``TRY`` par exemple : un keyword échoue pour rien, et le
+        journal montre une erreur que personne n'attend. `Element Is Present`, qui répond vrai ou
+        faux sans échouer, est souvent la correction.
+
+        Rend la liste des chemins, dans l'ordre, depuis le début de la suite. N'y sont pas : les
+        images demandées par `Take Screenshot`, et les échecs attendus sous ``Run Keyword And Return
+        Status``, ``Run Keyword And Ignore Error`` ou ``Run Keyword And Expect Error``, qui
+        n'enregistrent rien.
+
+        La liste est vide aussi quand les images sont coupées par `Disable Screenshots On Error` :
+        elle ne prouve alors rien.
 
         Exemple :
         | ${captures}=    `Get Error Screenshots`
         | Should Be Empty    ${captures}
         """
+        # garde d'une campagne verte ; un registre de capacités passait 21/21 en laissant 9 captures
+        # d'échecs rattrapés.
         return list(self._error_screenshot_paths())
 
     def set_screenshot_directory(self, path):
-        """Fixe le dossier où `Take Screenshot` et les captures sur erreur
-        écrivent leurs PNG (créé au besoin) et retourne l'ancien, vide pour le
-        dossier de sortie de Robot : restaurable en teardown.
+        """Choisit le dossier où la bibliothèque enregistre ses images de l'écran SAP.
 
-        Né du scénario 11 (2026-10-07) : sous rf-mcp, le dossier de sortie de
-        Robot est un dossier temporaire du serveur, et un agent qui devait
-        ranger ses captures ailleurs n'avait que ``screenshot_directory`` à
-        l'import, figé pour toute la session.
+        Vaut pour `Take Screenshot` et pour les images prises quand un keyword échoue. Le même
+        réglage existe à l'import de la bibliothèque, sous le nom ``screenshot_directory`` ; ce
+        keyword le change en cours de suite.
+
+        Arguments :
+        - ``path`` : le dossier, créé s'il n'existe pas. Un texte vide (``${EMPTY}``) revient au
+          dossier de sortie de Robot Framework.
+
+        Rend l'ancien dossier, ou un texte vide si c'était celui de Robot Framework : le garder dans
+        une variable et le redonner au keyword suffit à remettre le réglage. Échoue quand le dossier
+        ne peut pas être créé.
 
         Exemple :
         | ${previous}=    `Set Screenshot Directory`    ${OUTPUT DIR}/captures
@@ -278,6 +293,8 @@ class ScreenshotKeywords:
         | ${path}=    `Take Screenshot`    se16-initial
         | `Set Screenshot Directory`    ${previous}
         """
+        # sous rf-mcp, le dossier de sortie de Robot est un dossier temporaire du serveur ;
+        # l'argument d'import, figé pour la session, ne suffisait pas.
         if not str(path or "").strip():
             previous = self.screenshot.directory
             self.screenshot.directory = None
@@ -285,8 +302,16 @@ class ScreenshotKeywords:
         return self.screenshot.set_screenshot_directory(path) or ""
 
     def enable_screenshots_on_error(self):
-        """Active la capture de la fenêtre SAP quand un keyword échoue (voir
-        `Take Screenshot`). C'est le réglage par défaut.
+        """Demande une image de la fenêtre SAP à chaque keyword de la bibliothèque qui échoue.
+
+        C'est déjà le réglage de départ, sauf si la bibliothèque a été importée avec
+        ``screenshots_on_error`` à faux. Le keyword sert donc à rétablir les images après `Disable
+        Screenshots On Error`.
+
+        L'image montre l'écran au moment de l'échec, souvent un message ou une fenêtre que le test
+        n'attendait pas. Elle apparaît dans le journal, à côté de l'erreur, et son fichier va dans
+        le dossier choisi par `Set Screenshot Directory`. `Get Error Screenshots` liste celles de la
+        suite.
 
         Exemple :
         | `Disable Screenshots On Error`
@@ -296,11 +321,16 @@ class ScreenshotKeywords:
         self.take_screenshots = True
 
     def disable_screenshots_on_error(self):
-        """Désactive la capture sur erreur. Inutile pour un échec attendu
-        sous `Run Keyword And Return Status`, `Run Keyword And Ignore Error`
-        ou `Run Keyword And Expect Error`, qui ne capture plus (voir
-        `Take Screenshot`) ; utile autour d'un ``TRY`` qui rattrape un échec
-        prévu. `Element Is Present` sonde sans capture.
+        """Arrête d'enregistrer une image de l'écran SAP quand un keyword échoue.
+
+        Utile autour d'un passage où l'échec est prévu et rattrapé par un ``TRY``. C'est inutile
+        sous ``Run Keyword And Return Status``, ``Run Keyword And Ignore Error`` et ``Run Keyword
+        And Expect Error``, qui n'enregistrent déjà rien. Pour savoir seulement si un élément est
+        là, `Element Is Present` évite l'échec lui-même.
+
+        Le réglage dure jusqu'à `Enable Screenshots On Error` ou la fin de la suite. Il coupe aussi
+        `Take Screenshot`, qui ne fait alors plus rien et ne le dit pas. `Log Screenshot` et `Get
+        Screenshot As Base64` continuent de marcher.
 
         Exemple :
         | `Disable Screenshots On Error`

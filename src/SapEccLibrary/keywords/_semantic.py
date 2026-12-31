@@ -12,9 +12,6 @@ id (jamais l'objet COM : sûr à travers la frontière rf-mcp).
 """
 from typing import TYPE_CHECKING, Any
 
-import re
-
-from pythoncom import com_error
 from robot.api import logger
 
 from sapfx_common.semantic import (
@@ -25,9 +22,6 @@ from sapfx_common.semantic import (
 )
 from sapfx_common.vocabulary import lookup_as_dict
 
-# Une date ISO (AAAA-MM-JJ) : la seule forme que `Pick Calendar Date` accepte,
-# convertie en AAAAMMJJ pour l'API du calendrier (SelectionInterval).
-_ISO_DATE = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})\s*$")
 _CHECK_TYPES = ("GuiCheckBox",)
 _RADIO_TYPES = ("GuiRadioButton",)
 
@@ -46,6 +40,7 @@ _READ_TYPES = ("GuiTextField", "GuiCTextField", "GuiComboBox",
 _CLICK_TYPES = ("GuiButton", "GuiTab")
 
 _TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
 
 # Échantillon de libellés montré par un échec de résolution. Coupé EN LE
 # DISANT : une liste tronquée en silence passe pour l'écran entier (relevé le
@@ -64,6 +59,24 @@ def _as_bool(value):
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in _TRUTHY
+
+
+def _is_static_text(match):
+    """Un libellé trouvé par son propre texte : un dynpro écrit ses libellés dans des champs
+    verrouillés, et les champs qui montrent une valeur ne répondent pas à leur texte."""
+    return match.via == "text" and match.element.type in ("GuiTextField", "GuiCTextField")
+
+
+def _as_checked_state(expected):
+    """L'état attendu d'une case. Un mot inconnu (``cochée``, une faute de frappe) est une erreur
+    d'usage : comparé tel quel, il passait pour un écart à l'écran."""
+    text = str(expected).strip().lower()
+    if text in ("checked",) + _TRUTHY:
+        return "checked"
+    if text in ("unchecked",) + _FALSY:
+        return "unchecked"
+    raise ValueError("État de case inconnu : %r. Donner checked ou unchecked (True et False "
+                     "conviennent aussi)." % (expected,))
 
 
 def _as_types(control_types):
@@ -98,46 +111,47 @@ class SemanticKeywords:
 
     def find_element_by_label(self, locator, control_types=None, exact: bool = False,
                               scope_radius=None):
-        """Résout un localisateur *humain* en id SAP GUI (chaîne, collable partout).
+        """Trouve un élément de l'écran par le texte qu'on y lit, et rend son identifiant.
 
-        Grammaire du ``locator`` :
-        | ``Table``           | élément ancré au libellé (à droite ou dessous ; les deux à la fois = ambiguïté remontée), sinon élément dont le texte/tooltip correspond |
-        | ``@ Table``         | uniquement l'élément SOUS le libellé |
-        | ``Gauche @ Haut``   | intersection : à droite de ``Gauche`` ET sous ``Haut`` (grilles de champs) |
-        | ``= contenu``       | élément par son texte propre exact |
-        | ``N @ Table``       | le N-ième champ (1-based) de la grille verticale sous ``Table`` |
-        | ``Table @ N``       | le N-ième champ (1-based) de la grille horizontale à droite de ``Table`` |
-        | ``Ancre >> Reste``  | restreint la résolution de ``Reste`` (n'importe quelle forme ci-dessus) au voisinage du libellé ``Ancre`` (doit être unique sur l'écran) : désambiguïse un libellé répété ailleurs, ou identifie un champ sans libellé propre par son tooltip |
+        Cet identifiant se passe aux keywords qui demandent un ``element_id``. Pour remplir, lire ou
+        cliquer tout de suite, `Fill Field By Label`, `Read Field By Label` et `Click Button By
+        Label` acceptent les mêmes formes.
 
-        ``exact=False`` (défaut) compare par *préfixe* insensible à la casse,
-        pensé pour les tooltips SAP qui finissent par le raccourci (``Exécuter (F8)``).
-        ``control_types`` restreint les types cibles (liste ou ``"GuiButton, GuiTab"``).
-        ``scope_radius`` (px) étend le voisinage de ``Ancre >> Reste`` au-delà
-        du défaut (100 px) quand la cible visée est plus loin de l'ancre :
-        c'est une intention de portée, pas une tolérance de rendu ; les
-        tolérances d'alignement, elles, restent volontairement non exposées.
+        Arguments :
+        - ``locator`` : le texte affiché, sous une des formes ci-dessous.
+        - ``control_types`` : les types d'éléments voulus, en liste ou en texte
+          (``GuiButton, GuiTab``). Sans lui, tout élément convient sauf un libellé ; ``GuiLabel``
+          rend le libellé lui-même. ``GuiButton`` départage un bouton d'une entrée de menu de même
+          texte.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : pour ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un libellé :
+          jusqu'où chercher autour de lui, en pixels (100 par défaut).
 
-        Échoue si aucun élément ne correspond (avec les libellés réellement
-        visibles dans le message ; et, pour un ``>>``, le diagnostic de la
-        portée : ancre absente/ambiguë ou rayon à élargir) ou si PLUSIEURS
-        correspondent (avec la liste des candidats : désambiguïser via
-        ``Gauche @ Haut``, ``exact=True`` ou ``control_types``). Jamais de
-        premier-match silencieux.
+        Les formes, avec une espace de chaque côté de ``@`` et de ``>>`` :
+        - ``Table`` : l'élément à droite de ce libellé ou juste dessous ; sinon le bouton, l'onglet
+          ou la case de ce texte ou de cette info-bulle ; sinon le champ seul dans un cadre de ce
+          titre.
+        - ``@ Table`` : sous le libellé seulement.
+        - ``Gauche @ Haut`` : à droite de ``Gauche`` et sous ``Haut``.
+        - ``Table @ 2`` : le deuxième champ à droite de ``Table``, sur la même ligne.
+        - ``2 @ Table`` : le deuxième champ sous ``Table``, dans la même colonne.
+        - ``= Contenu`` : l'élément dont le texte est exactement celui-ci. Seule forme qui cherche
+          aussi la valeur d'un champ.
+        - ``Cadre >> Table`` : une de ces formes, cherchée dans le cadre de ce titre, ou autour du
+          libellé, de la case ou du bouton radio de ce texte, affiché une seule fois.
 
-        Sans ``control_types``, résolution en *cascade* comme `Read Field By
-        Label` : les cibles par défaut d'abord ; puis, si AUCUNE ne
-        correspond, les champs en LECTURE SEULE. Un champ texte non modifiable
-        sert d'ancre-libellé (c'est ainsi qu'un dynpro affiche du texte
-        statique), donc il n'est pas une cible par défaut ; sans ce repli, la
-        valeur affichée derrière un libellé restait introuvable alors que
-        `Read Field By Label` la lit (mesuré sur le dialogue de condition de
-        démarrage de SM36, « System Zone » valant « UTC », le 2026-10-01).
+        Échoue quand rien ne correspond, en listant les textes de l'écran, et quand plusieurs
+        éléments correspondent, en listant les candidats.
 
         Exemple :
         | `Run Transaction`    SE16
         | ${id}=    `Find Element By Label`    Table Name
         | Should Be Equal    ${id}    wnd[0]/usr/ctxtDATABROWSE-TABLENAME
         """
+        # un champ texte non modifiable peut être un libellé (c'est ainsi qu'un dynpro affiche du
+        # texte statique), il n'est donc pas une cible par défaut ; d'où le repli sur les champs
+        # en lecture seule quand aucune cible ne correspond, sans lequel leur valeur resterait
+        # introuvable.
         types = _as_types(control_types)
         return self._resolve_semantic_unique(locator, types, _as_bool(exact),
                                              scope_radius=_as_radius(scope_radius),
@@ -145,12 +159,30 @@ class SemanticKeywords:
                                              ).element.id
 
     def fill_field_by_label(self, label, value, exact: bool = False, scope_radius=None):
-        """Saisit ``value`` dans le champ désigné par son *libellé* (même
-        grammaire que `Find Element By Label`, cibles restreintes aux champs de
-        saisie *modifiables* ; un champ en lecture seule, comme le « to » d'un
-        selection screen, n'est jamais une cible ni une position de grille).
-        Retourne l'id résolu, à journaliser dans ``resources/`` si le
-        localisateur a vocation à être stabilisé.
+        """Remplit un champ, désigné par le libellé affiché à côté.
+
+        C'est la façon la plus directe de remplir un écran quand on ne connaît pas l'identifiant du
+        champ. Quand on l'a, `Input Text` fait le même geste sans dépendre de la langue de
+        connexion. Seuls les champs modifiables sont cherchés.
+
+        Arguments :
+        - ``label`` : le libellé du champ. S'il revient ailleurs à l'écran, `Désigner un élément par
+          son libellé` donne les formes qui le précisent. ``Libellé @ 2`` vise le deuxième champ de
+          la ligne, la borne haute d'un intervalle par exemple. Quand c'est une case ou un bouton
+          radio qui nomme le champ (« Database table » dans SE11), son texte convient aussi.
+        - ``value`` : le texte à saisir. Un ``Secret`` n'est pas écrit dans le journal.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant du champ, à garder pour la suite du test. Échoue quand aucun champ
+        modifiable ne correspond, quand le champ de ce libellé est protégé, quand plusieurs
+        correspondent, et quand SAP n'a pas gardé la valeur telle quelle (trop longue pour le champ,
+        par exemple).
+
+        Une liste déroulante est refusée avant toute saisie. L'échec donne son identifiant : choisir
+        son entrée avec `Select Combo Box Entry By Key`.
 
         Exemple :
         | `Run Transaction`    SE16
@@ -158,26 +190,46 @@ class SemanticKeywords:
         | ${value}=    `Get Value`    ${id}
         | Should Be Equal    ${value}    SCARR
         """
-        eid = self._resolve_semantic_unique(label, _INPUT_TYPES,
-                                            _as_bool(exact),
-                                            changeable_only=True,
-                                            scope_radius=_as_radius(scope_radius)
-                                            ).element.id
+        element = self._resolve_semantic_unique(label, _INPUT_TYPES,
+                                                _as_bool(exact),
+                                                changeable_only=True,
+                                                scope_radius=_as_radius(scope_radius)
+                                                ).element
+        eid = element.id
+        if element.type == "GuiComboBox":
+            self.take_screenshot()
+            raise ValueError(
+                "'%s' désigne une liste déroulante (%s) : elle ne se remplit pas par un texte. "
+                "Choisir son entrée avec Select Combo Box Entry By Key et cet identifiant ; Get "
+                "Combo Box Entries liste les clés." % (label, eid))
         self.input_text(eid, value)
         return eid
 
     def read_field_by_label(self, label, exact: bool = False, scope_radius=None):
-        """Retourne la *valeur actuelle* du champ désigné par son libellé
-        (relue via COM à l'instant de l'appel, pas depuis la perception).
+        """Lit la valeur d'un champ, désigné par le libellé affiché à côté.
 
-        Résolution en *cascade* (même principe que la grammaire : la première
-        étape qui produit des matches gagne) : d'abord les champs
-        *modifiables*, ainsi une position de grille compte les mêmes champs
-        que `Find Element By Label` et `Fill Field By Label` (jamais le « to »
-        en lecture seule d'un selection screen) ; puis, si aucun, les champs en
-        lecture seule : la façon dont un dynpro d'*affichage* montre ses
-        valeurs. L'ambiguïté de l'étape gagnante reste remontée, jamais
-        tranchée.
+        Marche sur un écran de saisie comme sur un écran d'affichage : un champ modifiable est
+        cherché d'abord, puis un champ en lecture seule. Quand on connaît l'identifiant du champ,
+        prendre `Get Value`.
+
+        Arguments :
+        - ``label`` : le libellé du champ. S'il revient ailleurs à l'écran, `Désigner un élément par
+          son libellé` donne les formes qui le précisent.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend un texte : le contenu d'un champ, ``checked`` ou ``unchecked`` pour une case ou un
+        bouton radio, l'entrée affichée d'une liste déroulante. Une date et un nombre arrivent au
+        format de l'utilisateur SAP, ``01.09.2026`` par exemple.
+
+        Quand un bouton radio porte ce texte et qu'un champ le suit (« Database table » dans SE11),
+        c'est l'état du bouton qui est rendu. Pour le champ, garder l'identifiant que rend `Fill
+        Field By Label` et le lire par `Get Value`.
+
+        Échoue quand aucun libellé ne correspond, en donnant ceux que l'écran affiche, et quand
+        plusieurs correspondent. Un champ de mot de passe n'est jamais lu.
 
         Exemple :
         | `Run Transaction`    SM37
@@ -187,17 +239,28 @@ class SemanticKeywords:
         eid = self._resolve_semantic_unique(label, _READ_TYPES,
                                             _as_bool(exact),
                                             prefer_changeable=True,
-                                            scope_radius=_as_radius(scope_radius)
-                                            ).element.id
+                                            scope_radius=_as_radius(scope_radius),
+                                            value_wanted=True).element.id
         return self.get_value(eid)
 
     def click_button_by_label(self, label, exact: bool = False, scope_radius=None):
-        """Clique le bouton (ou onglet) désigné par son texte ou son tooltip.
-        ``exact=False`` ignore le suffixe raccourci clavier des tooltips SAP
-        (``Enregistrer (Ctrl+S)`` matché par ``Enregistrer``). Les entrées de
-        menu sont volontairement hors cible (elles dupliquent le texte des
-        boutons de toolbar) : passer par `Find Element By Label` avec
-        ``control_types=GuiMenu`` pour un menu. Retourne l'id résolu.
+        """Clique un bouton ou un onglet, désigné par son texte ou par son info-bulle.
+
+        Un bouton qui ne montre qu'une icône se trouve par son info-bulle, le texte affiché quand la
+        souris passe dessus. Une entrée de menu n'est jamais cliquée : pour elle, prendre `Select
+        Menu Item`. Quand on connaît l'identifiant du bouton, prendre `Click Element`.
+
+        Arguments :
+        - ``label`` : le texte ou l'info-bulle du bouton. Le début suffit : ``Save`` trouve ``Save
+          (Ctrl+S)``.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant du bouton. Le keyword n'attend pas la réponse de SAP : appeler `Wait
+        Until Busy Done` ensuite. Échoue quand aucun texte ne correspond, en donnant ceux que
+        l'écran affiche, et quand plusieurs boutons correspondent, en les listant.
 
         Exemple :
         | `Click Button By Label`    Number of Entries
@@ -212,125 +275,24 @@ class SemanticKeywords:
         self.click_element(eid)
         return eid
 
-    def pick_f4_value(self, field_id, value, column=None, timeout=None):
-        """Ouvre l'*aide à la recherche* (F4, matchcode) du champ
-        ``field_id``, choisit l'entrée ``value`` dans le popup de résultats et
-        referme le tout : le geste quotidien « F4 puis double-clic » en un
-        keyword. Retourne la valeur du champ après sélection.
-
-        Deux formes de popup couvertes : la *grille* de résultats
-        (GuiGridView : la ligne dont une colonne, ou la seule colonne
-        ``column`` si son titre est fourni, vaut ``value``, choisie par
-        double-clic) et la *liste à labels* (l'entrée au texte exact,
-        choisie par F2). Valeur introuvable = popup refermé (F12) puis échec
-        listant un échantillon des valeurs disponibles ; popup toujours
-        ouvert après le choix (aide F4 à étapes, onglet de restriction) =
-        échec nommant `Get Screen Signature` pour piloter ce dialogue par
-        ids. La comparaison est exacte, blancs de bordure ignorés.
-
-        Exemple :
-        | ${value}=    `Pick F4 Value`    wnd[0]/usr/ctxtI1-LOW    LH
-        | Should Be Equal    ${value}    LH
-        """
-        field = self.session.findById(field_id)
-        field.SetFocus()
-        self.send_vkey(4)
-        self.wait_until_busy_done()
-        self.wait_until_element_present("wnd[1]", timeout=timeout)
-        elements = self._screen_elements()
-        wanted = str(value).strip()
-        calendar = self._calendar_shell(elements)
-        if calendar is not None:
-            self.send_vkey(12, window=1)
-            self.wait_until_busy_done()
-            self.take_screenshot()
-            raise AssertionError(
-                "L'aide F4 de '%s' est un CALENDRIER (GuiShell/Calendar '%s'), "
-                "pas une liste de valeurs : choisir la date avec Pick Calendar "
-                "Date (date ISO AAAA-MM-JJ), ou la saisir avec Input Date."
-                % (field_id, calendar))
-        grid = next((el for el in elements if el.type == "GuiGridView"), None)
-        if grid is not None:
-            picked = self._pick_f4_from_grid(grid.id, wanted, column)
-        else:
-            picked = self._pick_f4_from_labels(elements, wanted)
-        if not picked:
-            sample = self._f4_available_values(grid, elements, column)
-            self.send_vkey(12, window=1)   # F12 : refermer proprement le popup
-            self.wait_until_busy_done()
-            self.take_screenshot()
-            raise AssertionError(
-                "Aucune entrée '%s' dans l'aide F4 de '%s'%s. Valeurs "
-                "visibles (extrait) : %s"
-                % (value, field_id,
-                   " (colonne '%s')" % column if column else "",
-                   sample or "aucune lisible"))
-        self.wait_until_busy_done()
-        if self.session.findById("wnd[1]", False) is not None:
-            self.take_screenshot()
-            raise AssertionError(
-                "L'aide F4 de '%s' est restée ouverte après la sélection de "
-                "'%s' (aide à étapes ou onglet de restriction) : piloter ce "
-                "dialogue par ids (Get Screen Signature sur la fenêtre "
-                "active)." % (field_id, value))
-        return self.get_value(field_id)
-
-    def pick_calendar_date(self, field_id, iso_date, timeout=None):
-        """Ouvre l'aide F4 d'un champ DATE (un calendrier, ``GuiShell`` de
-        sous-type ``Calendar``), y sélectionne ``iso_date`` (``AAAA-MM-JJ``) et
-        laisse le popup se refermer : le geste « F4 puis clic sur le jour ».
-        Retourne la valeur du champ après sélection (au format de
-        l'utilisateur). Vérifié live (SM37, 2026-09-07) : poser
-        ``SelectionInterval = "AAAAMMJJ,AAAAMMJJ"`` sélectionne ET referme.
-        Aide F4 qui n'est pas un calendrier = échec nommant `Pick F4 Value`.
-
-        Exemple :
-        | `Run Transaction`    SM37
-        | ${value}=    `Pick Calendar Date`    wnd[0]/usr/ctxtBTCH2170-FROM_DATE    2026-09-01
-        | Should Be Equal    ${value}    01.09.2026
-        """
-        match = _ISO_DATE.match(str(iso_date))
-        if match is None:
-            raise ValueError(
-                "Date %r attendue en ISO 8601 (AAAA-MM-JJ) pour Pick Calendar Date."
-                % (iso_date,))
-        compact = "".join(match.groups())
-        field = self.session.findById(field_id)
-        field.SetFocus()
-        self.send_vkey(4)
-        self.wait_until_busy_done()
-        self.wait_until_element_present("wnd[1]", timeout=timeout)
-        elements = self._screen_elements()
-        calendar = self._calendar_shell(elements)
-        if calendar is None:
-            self.send_vkey(12, window=1)
-            self.wait_until_busy_done()
-            self.take_screenshot()
-            raise AssertionError(
-                "L'aide F4 de '%s' n'est pas un calendrier (aucun "
-                "GuiShell/Calendar dans wnd[1]) : utiliser Pick F4 Value."
-                % field_id)
-        try:
-            self.session.findById(calendar).SelectionInterval = "%s,%s" % (compact, compact)
-        except com_error as exc:
-            self.send_vkey(12, window=1)
-            self.wait_until_busy_done()
-            raise AssertionError(
-                "Le calendrier '%s' a refusé la date %s (%s)." % (calendar, iso_date, exc))
-        self.wait_until_busy_done()
-        if self.session.findById("wnd[1]", False) is not None:
-            self.send_vkey(12, window=1)
-            self.wait_until_busy_done()
-            self.take_screenshot()
-            raise AssertionError(
-                "Le calendrier de '%s' est resté ouvert après la sélection de %s."
-                % (field_id, iso_date))
-        return self.get_value(field_id)
-
     def select_checkbox_by_label(self, label, exact: bool = False, scope_radius=None):
-        """Coche la case désignée par son TEXTE PROPRE (« Sched. ») ou par un
-        libellé voisin (même grammaire que `Find Element By Label`, cibles
-        restreintes aux ``GuiCheckBox``). Retourne l'id résolu.
+        """Coche une case, désignée par le texte qu'on lit à l'écran.
+
+        Utile quand on ne connaît pas l'identifiant technique de la case. Quand on l'a, `Select
+        Checkbox` fait le même geste. Une case déjà cochée reste telle quelle.
+
+        Arguments :
+        - ``label`` : le texte de la case, ou le libellé affiché à côté. Quand ce texte revient
+          ailleurs à l'écran, `Désigner un élément par son libellé` donne les formes qui le
+          précisent.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant de la case, à garder pour la suite du test. Échoue quand aucun texte ne
+        correspond, en donnant ceux que l'écran affiche, quand plusieurs correspondent, et quand la
+        case est protégée.
 
         Exemple :
         | `Select Checkbox By Label`    Sched.
@@ -343,7 +305,23 @@ class SemanticKeywords:
         return eid
 
     def unselect_checkbox_by_label(self, label, exact: bool = False, scope_radius=None):
-        """Décoche la case désignée par son texte ou un libellé voisin.
+        """Décoche une case, désignée par le texte qu'on lit à l'écran.
+
+        Utile quand on ne connaît pas l'identifiant technique de la case. Quand on l'a, `Unselect
+        Checkbox` fait le même geste. Une case déjà décochée reste telle quelle.
+
+        Arguments :
+        - ``label`` : le texte de la case, ou le libellé affiché à côté. Quand ce texte revient
+          ailleurs à l'écran, `Désigner un élément par son libellé` donne les formes qui le
+          précisent.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant de la case, à garder pour la suite du test. Échoue quand aucun texte ne
+        correspond, en donnant ceux que l'écran affiche, quand plusieurs correspondent, et quand la
+        case est protégée.
 
         Exemple :
         | `Unselect Checkbox By Label`    Canceled
@@ -356,8 +334,22 @@ class SemanticKeywords:
         return eid
 
     def select_radio_button_by_label(self, label, exact: bool = False, scope_radius=None):
-        """Sélectionne le bouton radio désigné par son texte propre
-        (« Professional User Transaction ») ou un libellé voisin. Retourne l'id.
+        """Sélectionne un bouton radio, désigné par le texte qu'on lit à l'écran.
+
+        Un bouton radio est un choix parmi plusieurs : en sélectionner un désélectionne les autres
+        du groupe. Quand on connaît son identifiant, `Select Radio Button` fait le même geste.
+
+        Arguments :
+        - ``label`` : le texte du bouton radio, ou le libellé affiché à côté. Quand ce texte revient
+          ailleurs à l'écran, `Désigner un élément par son libellé` donne les formes qui le
+          précisent.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant du bouton radio. Échoue quand aucun texte ne correspond, en donnant ceux
+        que l'écran affiche, quand plusieurs correspondent, et quand le bouton est protégé.
 
         Exemple :
         | `Run Transaction`    SE38
@@ -372,22 +364,37 @@ class SemanticKeywords:
 
     def checkbox_by_label_should_be(self, label, expected, exact: bool = False,
                                     scope_radius=None):
-        """Échoue si la case désignée par son texte n'est pas dans l'état
-        ``expected`` (``checked`` / ``unchecked``, ou un booléen).
+        """Vérifie qu'une case est cochée ou décochée, en la désignant par le texte qu'on lit à
+        l'écran.
+
+        Vaut aussi pour un bouton radio. Quand on connaît l'identifiant de la case, `Element Value
+        Should Be` fait la même vérification.
+
+        Arguments :
+        - ``label`` : le texte de la case, ou le libellé affiché à côté. Quand ce texte revient
+          ailleurs à l'écran, `Désigner un élément par son libellé` donne les formes qui le
+          précisent.
+        - ``expected`` : l'état attendu, ``checked`` (cochée) ou ``unchecked`` (décochée). ``True``
+          et ``False`` conviennent aussi ; un autre mot est refusé.
+        - ``exact`` : par défaut, le début du texte suffit. ``True`` exige le texte entier.
+        - ``scope_radius`` : avec la forme ``Cadre >> Libellé`` seulement, quand ``Cadre`` est un
+          libellé et non un cadre dessiné : jusqu'où chercher autour de lui, en pixels (100 par
+          défaut).
+
+        Rend l'identifiant de la case. Échoue quand l'état est différent, en donnant les deux, et
+        quand aucun texte ou plusieurs correspondent. L'état est lu une seule fois : après un geste
+        qui interroge SAP, appeler d'abord `Wait Until Busy Done`.
 
         Exemple :
         | `Select Checkbox By Label`    Finished
         | `Checkbox By Label Should Be`    Finished    checked
         """
+        wanted = _as_checked_state(expected)
         eid = self._resolve_semantic_unique(label, _CHECK_TYPES + _RADIO_TYPES,
                                             _as_bool(exact),
                                             scope_radius=_as_radius(scope_radius)
                                             ).element.id
         actual = self.get_value(eid)
-        if isinstance(expected, bool) or str(expected).strip().lower() in _TRUTHY + ("false", "0", "no", "off"):
-            wanted = "checked" if _as_bool(expected) else "unchecked"
-        else:
-            wanted = str(expected).strip().lower()
         if actual != wanted:
             self.take_screenshot()
             raise AssertionError(
@@ -396,67 +403,14 @@ class SemanticKeywords:
 
     # -- helpers (méthodes internes) ------------------------------------------
 
-    @staticmethod
-    def _calendar_shell(elements):
-        """L'id du ``GuiShell/Calendar`` de la fenêtre modale, ou ``None``."""
-        for element in elements:
-            if (element.type == "GuiShell" and element.subtype == "Calendar"
-                    and element.id.startswith("wnd[1]")):
-                return element.id
-        return None
-
-    def _pick_f4_from_grid(self, grid_id, wanted, column):
-        """Cherche ``wanted`` dans la grille de résultats F4 et la choisit par
-        double-clic (le geste standard des aides à la recherche). ``column``
-        (titre visible) restreint la recherche à une colonne."""
-        grid = self.session.findById(grid_id)
-        column_ids = list(grid.ColumnOrder)
-        if column not in (None, "", "None"):
-            column_ids = [self.get_column_id_by_title(grid_id, column)]
-        for row in range(int(getattr(grid, "RowCount", 0) or 0)):
-            for col_id in column_ids:
-                if str(grid.GetCellValue(row, col_id)).strip() == wanted:
-                    grid.SetCurrentCell(row, col_id)
-                    grid.DoubleClickCurrentCell()
-                    return True
-        return False
-
-    def _pick_f4_from_labels(self, elements, wanted):
-        """Variante liste (aides F4 simples rendues en labels) : focalise
-        l'entrée au texte exact puis F2 (« choisir »)."""
-        for element in elements:
-            if element.type == "GuiLabel" and (element.text or "").strip() == wanted:
-                self.session.findById(element.id).SetFocus()
-                self.send_vkey(2, window=1)
-                return True
-        return False
-
-    def _f4_available_values(self, grid_element, elements, column):
-        """Échantillon (trié, dédoublonné) des valeurs visibles du popup F4,
-        pour rendre l'échec « valeur introuvable » actionnable."""
-        values = []
-        if grid_element is not None:
-            grid = self.session.findById(grid_element.id)
-            column_ids = list(grid.ColumnOrder)
-            if column not in (None, "", "None"):
-                try:
-                    column_ids = [self.get_column_id_by_title(grid_element.id,
-                                                              column)]
-                except ValueError:
-                    pass
-            for row in range(min(10, int(getattr(grid, "RowCount", 0) or 0))):
-                for col_id in column_ids[:1]:
-                    values.append(str(grid.GetCellValue(row, col_id)).strip())
-        else:
-            values = [(el.text or "").strip() for el in elements
-                      if el.type == "GuiLabel" and (el.text or "").strip()]
-        unique = sorted({value for value in values if value})
-        return ", ".join(unique[:10])
-
     def _resolve_semantic_unique(self, locator, types, exact,
                                  changeable_only=False, scope_radius=None,
-                                 prefer_changeable=False, fallback_types=None):
+                                 prefer_changeable=False, fallback_types=None,
+                                 value_wanted=False):
         """Résolution + exigence d'unicité, avec erreurs auto-corrigibles.
+
+        ``value_wanted`` : un texte statique ne répond pas pour lui-même (``Read Field By
+        Label    Valid`` rendait « Valid », le libellé demandé).
 
         ``prefer_changeable`` : cascade en deux passes, cibles modifiables
         d'abord (positions de grille alignées sur Find/Fill), repli sur toutes
@@ -485,6 +439,8 @@ class SemanticKeywords:
                                        changeable_only=changeable_only,
                                        scope_radius=scope_radius)
             fallback_won = bool(matches)
+        if value_wanted:
+            matches = [match for match in matches if not _is_static_text(match)]
         if len(matches) == 1:
             if fallback_won:
                 # La NATURE de la cible change : la dire (contre-revue du
@@ -493,6 +449,15 @@ class SemanticKeywords:
                             "SEULE : %s (aucune cible modifiable ne correspondait)."
                             % (locator, matches[0].element.id))
             return matches[0]
+        if not matches and changeable_only:
+            locked = resolve_semantic(elements, locator, types=types, exact=exact,
+                                      scope_radius=scope_radius)
+            if len(locked) == 1 and not _is_static_text(locked[0]):
+                self.take_screenshot()
+                raise AssertionError(
+                    "Le libellé '%s' désigne %s, un champ protégé sur cet écran : rien n'a été saisi. "
+                    "Passer d'abord en modification ; Read Field By Label lit sa valeur."
+                    % (locator, locked[0].element.id))
         if not matches:
             scoped = scope_hint(elements, locator, exact=exact,
                                 scope_radius=scope_radius)
@@ -519,27 +484,32 @@ class SemanticKeywords:
             "  - %s  (%s, via %s)" % (m.element.id, m.element.type, m.via)
             for m in matches)
         raise AssertionError(
-            "Libellé '%s' ambigu : %d éléments correspondent. Désambiguïser "
-            "avec 'Gauche @ Haut', exact=True ou control_types.\nCandidats :\n%s"
+            "Libellé '%s' ambigu : %d éléments correspondent. Préciser "
+            "avec 'Cadre >> Libellé', 'Gauche @ Haut' ou exact=True.\nCandidats :\n%s"
             % (locator, len(matches), candidates))
 
     def lookup_business_term(self, term, domain=None, threshold: float = 0.8):
-        """*DEPRECATED* depuis la 0.8.6 : employer ``Lookup Business Term`` de
-        ``sapfx_common.vocabulary`` (``Library    sapfx_common.vocabulary``), même
-        contrat et même résultat. Ce keyword sera retiré deux versions plus tard.
+        """*DEPRECATED* : employer le keyword du même nom de la bibliothèque
+        ``sapfx_common.vocabulary``.
 
-        Résout un *terme métier* (français ou anglais, synonymes compris)
-        vers sa fiche SAP : canonique, champ ABAP, table de référence, domaine.
+        Même résultat, mêmes arguments. L'importer par une ligne ``Library`` ; tant que la suite
+        importe aussi cette bibliothèque-ci, écrire le nom complet :
+        ``sapfx_common.vocabulary.Lookup Business Term``. Cette copie sera retirée dans une
+        prochaine version.
 
-        Le pont entre la langue d'un plan de test (« le fournisseur », « la
-        compagnie aérienne ») et les champs techniques des écrans de sélection
-        (LIFNR, CARRID…), utilisé tel quel par les agents sap-planner /
-        sap-generator. Vocabulaire partagé ECC↔Fiori
-        (``sapfx_common.vocabulary``, concept issu de playwright-praman,
-        Apache-2.0, NOTICE) : MM/SD/FI + modèle Flight de démo (nos suites
-        SE16). Ambiguïté ou score sous ``threshold`` = échec listant les
-        candidats, jamais de premier-match silencieux. ``domain`` restreint
-        au module. Dict JSON-safe (rf-mcp).
+        Le keyword donne le champ et la table SAP qui se cachent derrière un mot du métier :
+        ``fournisseur`` mène au champ ``LIFNR``. Il consulte un petit dictionnaire livré avec la
+        bibliothèque et ne touche pas à SAP.
+
+        Arguments :
+        - ``term`` : le mot, en français ou en anglais, synonymes compris.
+        - ``domain`` : le module SAP où chercher, ``MM``, ``SD``, ``FI`` ou ``FLIGHT``. Sans lui,
+          tous.
+        - ``threshold`` : la ressemblance exigée, de 0 à 1 ; 0.8 par défaut.
+
+        Rend un dictionnaire : ``canonical``, ``abap_field``, ``table``, ``domain``, ``synonyms``,
+        ``description``, ``score`` et ``matched_via``. Échoue quand aucun terme n'est assez proche
+        ou quand deux se valent, en donnant les candidats.
 
         Exemple :
         | ${entry}=    `Lookup Business Term`    compagnie aérienne

@@ -29,6 +29,7 @@ from pythoncom import com_error
 from robot.api import logger
 from robot.api.types import Secret
 
+from sapfx_common.com_safety import raise_if_session_is_lost
 from sapfx_common.secrets import reveal_secret
 from sapfx_common.vkeys import VirtualKey, resolve_vkey, vkey_name
 
@@ -53,10 +54,19 @@ class InputKeywords:
         def get_element_type(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def click_element(self, element_id: GuiElementIdInput):
-        """Clique ``element_id`` : presse un bouton, sélectionne un onglet ou
-        une entrée de menu. Pour une case, un bouton radio ou une combo,
-        employer `Select Checkbox`, `Select Radio Button` ou `Select Combo Box
-        Entry By Key`. La synchronisation reste à l'appelant.
+        """Clique un bouton, un onglet ou une entrée de menu, désigné par son identifiant.
+
+        Quand on ne connaît que le texte du bouton, prendre `Click Button By Label`. Pour les autres
+        éléments, chaque geste a son keyword : `Select Checkbox`, `Select Radio Button`, `Select
+        Combo Box Entry By Key`, `Double Click Grid Cell`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du bouton, de l'onglet ou de l'entrée de menu (voir
+          `Trouver l'identifiant d'un élément`).
+
+        Le keyword n'attend pas la réponse de SAP : appeler `Wait Until Busy Done` ensuite. Échoue
+        quand l'élément est absent, en nommant l'écran affiché, et quand il est d'un autre type.
+        Pour un bouton qui tarde à apparaître, `Click Element With Retry` fait plusieurs essais.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -79,14 +89,24 @@ class InputKeywords:
         self._explicit_pause()
 
     def input_text(self, element_id: GuiElementIdInput, text):
-        """Saisit ``text`` dans le champ ``element_id`` puis RELIT le champ :
-        un écart (saisie tronquée par la longueur du champ, champ protégé)
-        échoue en nommant la valeur obtenue. Champs pris en charge : texte,
-        texte à aide F4, mot de passe, OK-code, et éditeur de texte
-        (``GuiShell`` de sous-type ``TextEdit``).
+        """Saisit un texte dans un champ, désigné par son identifiant, et vérifie que le champ l'a
+        gardé.
 
-        La valeur est journalisée, sauf sur un champ masqué ou quand ``text``
-        est un ``Secret`` : préférer `Input Password` pour un mot de passe.
+        Le texte remplace le contenu du champ. Convient aussi au champ de commande (en haut à
+        gauche, où l'on tape le code d'une transaction) et à la zone de texte libre d'un éditeur.
+        Quand on ne connaît que le libellé, prendre `Fill Field By Label`. Une date et un nombre se
+        saisissent au format de l'utilisateur SAP : `Input Date` et `Input Number` font la
+        conversion.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du champ (voir `Trouver l'identifiant d'un élément`).
+        - ``text`` : le texte à saisir. Il est écrit dans le journal, sauf quand c'est un ``Secret``
+          ou que le champ est un champ de mot de passe ; dans ces deux cas, il n'est pas relu non
+          plus.
+
+        Échoue quand le champ contient autre chose après la saisie, en donnant la valeur obtenue. La
+        cause est en général un texte trop long, coupé par SAP, ou un champ protégé. Le texte n'est
+        envoyé au serveur qu'avec la touche Entrée ou un bouton : `Send Vkey` avec ``Enter``.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -105,14 +125,21 @@ class InputKeywords:
         self._explicit_pause()
 
     def input_password(self, element_id: GuiElementIdInput, password: str | Secret):
-        """Saisit un mot de passe dans le champ identifié, sans le journaliser
-        et sans le relire (un champ masqué ne rend pas sa valeur).
+        """Saisit un mot de passe dans un champ, sans l'écrire dans le journal.
 
-        Accepte, en plus d'une chaîne, le type ``Secret`` de Robot Framework
-        7.4 ; créez la variable typée dès la ligne de commande (``-v
-        "SAP_PASSWORD: Secret:<motdepasse>"``) : sa valeur est alors masquée
-        partout, y compris en niveau de log TRACE. Le secret n'est déballé
-        qu'ici, juste avant la frontière COM.
+        Pour se connecter à SAP, `Log In To Sap` remplit tout l'écran de connexion et vérifie que la
+        connexion a réussi. Ce keyword-ci sert aux autres écrans qui demandent un mot de passe, par
+        exemple pour en changer.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du champ (voir `Trouver l'identifiant d'un élément`).
+        - ``password`` : le mot de passe, de préférence dans une variable de type ``Secret``, donnée
+          sur la ligne de commande (``-v "SAP_PASSWORD: Secret:..."``). Robot Framework la masque
+          alors dans tous ses journaux. Un texte ordinaire est accepté, mais Robot Framework
+          l'affiche au niveau de journal ``TRACE``.
+
+        Le champ n'est pas relu, car SAP ne rend pas un mot de passe : une saisie incomplète ne se
+        voit pas ici. Échoue quand l'élément est absent ou n'est pas un champ de saisie.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/txtRSYST-MANDT    001
@@ -128,8 +155,17 @@ class InputKeywords:
         self._explicit_pause()
 
     def select_checkbox(self, element_id: GuiElementIdInput):
-        """Coche la case ``element_id`` (sans effet si elle l'est déjà) et
-        RELIT son état : une case protégée qui reste décochée échoue.
+        """Coche une case, désignée par son identifiant.
+
+        Quand on ne connaît que le texte de la case, prendre `Select Checkbox By Label`. Une case
+        déjà cochée reste telle quelle.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de la case (voir `Trouver l'identifiant d'un élément`).
+
+        Le keyword attend la réponse de SAP, puis vérifie que la case est cochée. Échoue quand
+        l'élément n'est pas une case, quand la case est protégée, et quand elle a disparu après le
+        geste parce que l'écran a changé.
 
         Exemple :
         | `Run Transaction`    SM37
@@ -140,8 +176,17 @@ class InputKeywords:
         self._set_selected(element_id, "GuiCheckBox", "select checkbox", True)
 
     def unselect_checkbox(self, element_id: GuiElementIdInput):
-        """Décoche la case ``element_id`` (sans effet si elle l'est déjà) et
-        RELIT son état.
+        """Décoche une case, désignée par son identifiant.
+
+        Quand on ne connaît que le texte de la case, prendre `Unselect Checkbox By Label`. Une case
+        déjà décochée reste telle quelle.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de la case (voir `Trouver l'identifiant d'un élément`).
+
+        Le keyword attend la réponse de SAP, puis vérifie que la case est décochée. Échoue quand
+        l'élément n'est pas une case, quand la case est protégée, et quand elle a disparu après le
+        geste parce que l'écran a changé.
 
         Exemple :
         | `Run Transaction`    SM37
@@ -153,7 +198,18 @@ class InputKeywords:
         self._set_selected(element_id, "GuiCheckBox", "unselect checkbox", False)
 
     def select_radio_button(self, element_id: GuiElementIdInput):
-        """Sélectionne le bouton radio ``element_id`` et RELIT son état.
+        """Sélectionne un bouton radio, désigné par son identifiant.
+
+        Un bouton radio est un choix parmi plusieurs : en sélectionner un désélectionne les autres
+        du groupe. Quand on ne connaît que son texte, prendre `Select Radio Button By Label`.
+
+        Arguments :
+        - ``element_id`` : l'identifiant du bouton radio (voir `Trouver l'identifiant d'un
+          élément`).
+
+        Le keyword attend la réponse de SAP, puis vérifie que le bouton est sélectionné. Échoue
+        quand l'élément n'est pas un bouton radio, quand il est protégé, et quand il a disparu après
+        le geste parce que l'écran a changé.
 
         Exemple :
         | `Run Transaction`    SE38
@@ -164,14 +220,25 @@ class InputKeywords:
         self._set_selected(element_id, "GuiRadioButton", "select radio button", True)
 
     def send_vkey(self, vkey_id: VirtualKey, window: int = 0) -> None:
-        """Envoie une touche virtuelle SAP à la fenêtre ``wnd[window]`` (pas à
-        un champ : pour saisir, `Input Text`). ``vkey_id`` est un numéro
-        (``0`` = Entrée, ``3`` = F3, ``8`` = F8, ``12`` = F12...) ou une
-        combinaison (``F8``, ``Ctrl+S``, ``Shift+F3``, ``Esc`` ; casse et
-        espaces indifférents), voir le type `VirtualKey`. Table complète :
-        ``sapfx_common.vkeys``. Une combinaison inconnue est refusée avant
-        tout geste, en proposant les plus proches. La synchronisation reste à
-        l'appelant.
+        """Envoie une touche du clavier à une fenêtre SAP : Entrée, F3, F8, Ctrl+S...
+
+        La touche va à la fenêtre, pas à un champ : pour saisir un texte, prendre `Input Text`. Pour
+        une touche qui agit sur un champ précis, F4 par exemple, placer d'abord le curseur avec `Set
+        Focus`.
+
+        Arguments :
+        - ``vkey_id`` : la touche, écrite comme une combinaison (``Enter``, ``Esc``, ``F8``,
+          ``Ctrl+S``, ``Shift+F3``) ou par son numéro SAP : ``0`` pour Entrée, ``3`` pour F3
+          (retour), ``4`` pour F4, ``8`` pour F8 (exécuter), ``11`` pour Ctrl+S (enregistrer),
+          ``12`` pour F12 (annuler). Majuscules et espaces n'ont pas d'importance.
+        - ``window`` : le numéro de la fenêtre, ``0`` pour la principale (par défaut), ``1`` pour
+          une fenêtre modale ouverte par-dessus.
+
+        Le keyword n'attend pas la réponse de SAP : appeler `Wait Until Busy Done` ensuite.
+
+        Échoue quand la combinaison est inconnue, en proposant les plus proches, quand la fenêtre
+        n'est pas ouverte, et quand l'écran refuse la touche parce que sa fonction n'y est pas
+        active. L'échec nomme alors l'écran affiché.
 
         Exemple :
         | `Input Text`    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    SCARR
@@ -182,16 +249,18 @@ class InputKeywords:
         | `Element Should Be Present`    wnd[0]/usr/cntlGRID1/shellcont/shell
         """
         number = resolve_vkey(vkey_id)
-        check_save_gesture(self, vkey=number)
+        check_save_gesture(self, vkey=number, window=window)
         try:
             target = self.session.findById("wnd[%s]" % window)
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            raise_if_session_is_lost(exc, "la touche n'est pas partie")
             self.take_screenshot()
             raise ValueError("Cannot send Vkey to given window, is window wnd[%s] "
                              "actually open?" % window) from None
         try:
             target.sendVKey(number)
-        except com_error:
+        except (AttributeError, com_error) as exc:
+            raise_if_session_is_lost(exc, "rien ne dit ce que SAP a fait de la touche")
             # La fenêtre existe : c'est l'ÉCRAN qui refuse la touche, la
             # fonction n'y étant pas active (mesuré le 2026-10-08 : Ctrl+S sur
             # l'écran initial de SE16, l'accueil ou SM37). L'ancien message

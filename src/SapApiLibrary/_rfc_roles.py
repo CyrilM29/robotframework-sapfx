@@ -38,39 +38,37 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
                          allowed_prefixes: NameListInput,
                          description: str = "", authorizations: Any = None,
                          alias: str = "default") -> dict[str, Any]:
-        """Garantit un rôle PFCG de test, de façon idempotente, et rend
-        ``{"state", "role", "transactions", "profile"}``.
+        """Crée un rôle SAP réservé aux tests avec les seuls droits demandés, ou vérifie que celui qui
+        existe les porte.
 
-        Absent : créé avec ses ``transactions`` (menu du rôle), puis son
-        profil GÉNÉRÉ (``state`` vaut ``created``). Le rôle est ENTIÈREMENT
-        explicite : ``S_TCODE`` pour chaque transaction, plus
-        ``authorizations``, une liste de ``{object, field, low, high?}`` (par
-        exemple ``S_TABU_NAM`` ``ACTVT`` ``03`` pour un affichage seul). Rien
-        d'autre n'y entre, ni proposition SU24 ni étoile : un rôle de test
-        restreint ne s'élargit pas en silence, et il ne dépend pas de SU25,
-        jamais exécuté sur les images trial (le générateur refuse alors de
-        reconstruire depuis le menu, ``S#/S/318``). Un rôle dont la création
-        s'est interrompue avant la génération est COMPLÉTÉ (``completed``),
-        à condition que son titre soit ``description`` : compléter est une
-        écriture, refusée sur un rôle que ce marqueur ne désigne pas.
+        Un rôle est un ensemble de droits que l'on attribue à des utilisateurs (transaction
+        ``PFCG``). SAP en génère un profil, et c'est ce profil qui donne les droits. Le keyword
+        écrit dans SAP : il crée le rôle et génère son profil. Un rôle existant n'est jamais
+        modifié. `Delete Test Role` le supprime, avec la même description.
 
-        Présent avec exactement les mêmes transactions et exactement les
-        mêmes valeurs (``S_TCODE`` compris) : laissé (``present``). Présent
-        mais différent, une valeur manquante comme une valeur EN TROP : REFUSÉ
-        en nommant l'écart, jamais réécrit (un rôle restreint élargi par
-        ailleurs ne passe pas pour le rôle demandé).
+        Arguments :
+        - ``role`` : le nom du rôle, 30 caractères au plus.
+        - ``transactions`` : les transactions que le rôle autorise à lancer, en liste ou séparées
+          par des virgules.
+        - ``allowed_prefixes`` : les débuts de nom autorisés, par exemple ``ZSAPFX_``. Tout autre
+          nom est refusé, comme les rôles livrés par SAP (``SAP_...``).
+        - ``description`` : le titre du rôle, 80 caractères au plus. Obligatoire pour créer un rôle :
+          `Delete Test Role` le demande.
+        - ``authorizations`` : les autres droits, une liste de dictionnaires. Chacun porte
+          ``object``, ``field``, ``low``, et si besoin ``high`` pour un intervalle ou ``auth``
+          (``1``, ``2``...) pour séparer deux autorisations d'un même objet.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
 
-        Le PROFIL est vérifié aussi (depuis le 2026-10-08) : un rôle n'accorde
-        que ce que porte son profil généré. Un rôle modifié dans PFCG sans
-        régénération (``AGR_1016-PSTATE`` vide), ou dont le profil actif ne
-        porte pas exactement ses valeurs, est REFUSÉ en nommant l'écart, même
-        quand ses valeurs déclarées sont celles demandées : ses utilisateurs
-        auraient les droits de l'ancien profil. Il n'est pas régénéré d'office.
+        Le lancement des transactions est ajouté d'office (objet ``S_TCODE``), rien d'autre. Lancer
+        SE16 ne suffit donc pas pour lire une table : ajouter aussi ``S_TABU_DIS``.
 
-        ``allowed_prefixes`` est OBLIGATOIRE (liste blanche, une liste vide
-        refuse tout) et un rôle livré (``SAP_*``, espace de noms) est refusé
-        même listé. Rien n'est écrit quand la connexion est ouverte dans le
-        mandant ``000``.
+        Rend un dictionnaire : ``state`` (``created``, ``present``, ou ``completed`` quand une
+        création interrompue a été terminée), ``role``, ``transactions`` et ``profile``, le nom du
+        profil.
+
+        Échoue si le rôle existe avec d'autres droits ou un profil qui n'est pas à jour, en nommant
+        l'écart : le corriger dans ``PFCG``, ou le supprimer et relancer. Rien n'est écrit dans le
+        mandant 000.
 
         Exemple :
         | ${role}=    `Ensure Test Role`    ZSAPFX_EPM_DISPLAY    SE16
@@ -86,9 +84,11 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
                 "n'accorderait rien et ne prouverait rien." % name)
         manual = user_provisioning.manual_authorizations(authorizations, tcodes)
         if not self._role_exists(name, alias):
+            # refusé avant d'écrire : sans ce titre, `Delete Test Role` ne saurait pas le reprendre
+            title = user_provisioning.require_marker(name, description, kind="role")
             self.call_rfc(
                 "PRGN_RFC_CREATE_ACTIVITY_GROUP", alias=alias,
-                ACTIVITY_GROUP=name, ACTIVITY_GROUP_TEXT=str(description)[:80],
+                ACTIVITY_GROUP=name, ACTIVITY_GROUP_TEXT=title,
                 NO_DIALOG="X", ONLY_TCODE_ASSIGNMENT="X",
                 TCODES=[{"TCODE": code} for code in tcodes])
             self._generate_role_profile(name, manual, alias)
@@ -138,17 +138,28 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
         user_provisioning.require_writable_client(attributes.get("client"))
 
     def get_role_authorizations(self, role: str, alias: str = "default") -> dict[str, Any]:
-        """Lit un rôle PFCG SANS rien écrire et rend ``{"role", "exists",
-        "title", "values", "profile"}`` : ``values`` est la liste triée des
-        valeurs DÉCLARÉES (``AGR_1251`` hors lignes supprimées, ``{object,
-        field, low, high}``, ``S_TCODE`` compris), ``profile`` le verdict du
-        profil GÉNÉRÉ (``current``, ``profiles``, ``reasons``,
-        ``missing_in_profile``, ``extra_in_profile``) : ce qu'un rôle accorde
-        est ce que porte son profil, pas ce qu'il déclare. Un rôle absent rend
-        ``exists`` faux, des valeurs vides et ``profile`` à ``None``.
+        """Lit les droits que porte un rôle SAP, sans rien modifier.
 
-        La voie de lecture d'une campagne d'habilitations, là où `Ensure Test
-        Role` est un keyword d'ÉCRITURE soumis à la politique de session.
+        Un rôle déclare des droits, et SAP en génère un profil, qui seul les donne aux utilisateurs.
+        Quand le rôle change sans que le profil soit régénéré, les deux diffèrent : le keyword
+        montre les deux. Pour vérifier une liste de droits exacte, prendre `Role Should Grant
+        Exactly`.
+
+        Arguments :
+        - ``role`` : le nom du rôle.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``exists`` : faux si le rôle est inconnu ; le keyword n'échoue pas pour autant ;
+        - ``role`` et ``title`` : le nom et le titre ;
+        - ``values`` : les droits déclarés, une liste de ``object``, ``field``, ``low`` et ``high``
+          ;
+        - ``profile`` : l'état du profil, vide si le rôle est inconnu. ``current`` est vrai quand le
+          profil est à jour ; sinon ``reasons``, ``missing_in_profile`` et ``extra_in_profile``
+          disent ce qui diffère.
+
+        Si ``current`` est faux, régénérer le profil dans la transaction ``PFCG`` avant de juger les
+        droits d'un utilisateur.
 
         Exemple :
         | ${role}=    `Get Role Authorizations`    ZSAPFX_TABU_DIS_SC    alias=abap2023
@@ -166,13 +177,26 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
 
     def get_table_authorization_group(self, table: TableNameInput,
                                       alias: str = "default") -> dict[str, Any]:
-        """Le groupe d'autorisation EFFECTIF de ``table``, celui que contrôle
-        ``S_TABU_DIS`` (champ ``DICBERCLS``), lu dans ``TDDAT`` : rend
-        ``{table, declared, class, group}``. ``declared`` dit si la table a une
-        ligne, ``class`` la classe lue, ``group`` le groupe contrôlé. Une table
-        SANS ligne ou à classe VIDE est contrôlée sous ``&NC&`` (mesuré sur la
-        758 : SU53 nomme ``&NC&`` pour ``SCARR``, sans ligne, et pour
-        ``DD02L``, à classe vide). Lecture seule.
+        """Dit quel groupe d'autorisation protège une table SAP.
+
+        SAP protège l'affichage et la modification des tables par groupes. L'objet d'autorisation
+        ``S_TABU_DIS`` contrôle le groupe de la table, dans son champ ``DICBERCLS``, et l'action,
+        dans son champ ``ACTVT``. Ce keyword donne la valeur à mettre dans un rôle de test, ou à
+        passer à `Check User Authorization`. Lecture seule.
+
+        Arguments :
+        - ``table`` : le nom de la table, ``T000`` par exemple.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``table`` : le nom lu ;
+        - ``group`` : le groupe que SAP contrôle ;
+        - ``declared`` : vrai si la table a une ligne dans la liste des groupes ;
+        - ``class`` : la valeur lue dans cette ligne.
+
+        Une table sans groupe est contrôlée sous ``&NC&``, « non classée ».
+
+        Échoue si la table n'existe pas dans ce système : vérifier son nom dans la transaction SE11.
 
         Exemple :
         | ${t000}=    `Get Table Authorization Group`    T000    alias=abap2023
@@ -183,18 +207,36 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
         name = str(table).strip().upper()
         rows = self.read_rfc_table("TDDAT", ["TABNAME", "CCLASS"], alias=alias,
                                    options="TABNAME = %s" % abap_quote(name))
+        # une table absente du dictionnaire passerait sinon pour une table « non classée »
+        if not rows and not self.read_rfc_table("DD02L", ["TABNAME"], alias=alias,
+                                                options="TABNAME = %s" % abap_quote(name)):
+            raise AssertionError(
+                "La table %s n'existe pas dans ce système : elle n'a pas de groupe "
+                "d'autorisation. Vérifier son nom dans la transaction SE11." % name)
         return user_provisioning.table_authorization_group(name, rows)
 
     def role_should_grant_exactly(self, role: str, transactions: NameListInput,
                                   authorizations: Any = None,
                                   alias: str = "default") -> dict[str, Any]:
-        """Échoue sauf si le rôle ``role`` existe, déclare EXACTEMENT
-        ``S_TCODE`` pour chaque transaction de ``transactions`` plus les
-        ``authorizations`` (liste de ``{object, field, low, high?}``, la forme
-        d'`Ensure Test Role`), ni moins ni plus, et si son profil généré porte
-        exactement ces valeurs. L'échec nomme les valeurs absentes, en trop, ou
-        la raison pour laquelle le profil n'est pas à jour. Lecture seule ; rend
-        `Get Role Authorizations`.
+        """Vérifie qu'un rôle SAP donne les droits attendus, ni plus ni moins.
+
+        C'est le contrôle d'un rôle restreint : un droit en trop fait échouer le test autant qu'un
+        droit absent. Le keyword vérifie aussi que le profil généré est à jour, puisque c'est lui
+        qui donne les droits. Il ne modifie rien. Pour créer le rôle, prendre `Ensure Test Role`.
+
+        Arguments :
+        - ``role`` : le nom du rôle.
+        - ``transactions`` : toutes les transactions que le rôle doit autoriser, en liste ou
+          séparées par des virgules.
+        - ``authorizations`` : tous les autres droits attendus, une liste de dictionnaires
+          ``object``, ``field``, ``low`` et, pour un intervalle, ``high``. Ne pas y répéter les
+          transactions.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend le contenu du rôle, comme `Get Role Authorizations`.
+
+        Échoue si le rôle n'existe pas ou diffère de l'attendu. Le message liste les droits absents,
+        les droits en trop et, s'il y a lieu, la raison pour laquelle le profil n'est pas à jour.
 
         Exemple :
         | ${a1}=    Create Dictionary    object=S_TABU_DIS    field=ACTVT    low=03
@@ -224,20 +266,25 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
 
     def delete_test_role(self, role: str, allowed_prefixes: NameListInput, description: str,
                          alias: str = "default") -> dict[str, Any]:
-        """Supprime un rôle PFCG de TEST (et son profil généré) et rend
-        ``{"deleted", "role"}``, après avoir RELU son absence. Un rôle déjà
-        absent rend ``deleted`` faux.
+        """Supprime un rôle SAP réservé aux tests, avec son profil, et vérifie qu'il a disparu.
 
-        Un rôle encore ATTRIBUÉ est refusé en nommant les utilisateurs qui le
-        portent : le retirer en silence changerait les droits d'un compte
-        qu'un autre test réutilise peut-être (les utilisateurs de test sont
-        archivés pour cela). Supprimer d'abord ces utilisateurs, ou leur
-        réattribuer d'autres rôles par `Ensure Test User`. ``allowed_prefixes``
-        est OBLIGATOIRE et un rôle livré (``SAP_*``, espace de noms) est
-        refusé même listé. ``description`` est le MARQUAGE posé par
-        `Ensure Test Role` (le titre du rôle) : un rôle dont le titre diffère
-        n'est pas supprimé, comme pour les utilisateurs. Rien n'est supprimé
-        dans le mandant ``000``.
+        La suppression ne se défait pas ; `Ensure Test Role` recrée le rôle à partir de sa
+        définition.
+
+        Arguments :
+        - ``role`` : le nom du rôle à supprimer.
+        - ``allowed_prefixes`` : les débuts de nom autorisés, par exemple ``ZSAPFX_``. Tout autre
+          nom est refusé, comme les rôles livrés par SAP.
+        - ``description`` : le titre donné au rôle par `Ensure Test Role`, au mot près.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``role``, et ``deleted``, vrai quand le rôle vient d'être supprimé,
+        faux quand il n'existait déjà plus. Le keyword se pose donc sans condition dans un teardown.
+
+        Échoue sans rien supprimer si le titre du rôle est différent, si la connexion est ouverte
+        dans le mandant 000, ou si des utilisateurs portent encore le rôle. Le message les nomme :
+        les supprimer d'abord par `Delete Test User`, ou leur donner d'autres rôles par `Ensure Test
+        User`.
 
         Exemple :
         | ${removed}=    `Delete Test Role`    ZSAPFX_TMP_DEL    allowed_prefixes=ZSAPFX_
@@ -245,7 +292,7 @@ class RfcRoleKeywords(RfcSurfaceKeywords):
         | Should Be True    ${removed}[deleted]
         """
         name = user_provisioning.require_test_role(role, allowed_prefixes)
-        description = user_provisioning.require_marker(name, description)
+        description = user_provisioning.require_marker(name, description, kind="role")
         self._require_writable_client(alias)
         if not self._role_exists(name, alias):
             return {"deleted": False, "role": name}

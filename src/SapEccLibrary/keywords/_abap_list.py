@@ -1,5 +1,5 @@
-"""Mixin des *listes ABAP classiques adressées par ligne* : les lire
-alignées sur leur en-tête et cocher la ligne d'un contenu donné.
+"""Mixin des *listes ABAP classiques* : les lire en entier, alignées sur leur
+en-tête, et agir sur la ligne d'un contenu donné.
 
 Né de la fiche scénario 9 (A4H, 2026-10-01), sur les listes de SM37 (jobs),
 SP01 (spools) et l'aperçu des étapes de SM36. `Read Abap List` reconstruit
@@ -12,16 +12,27 @@ données). `Read Abap List Rows` s'en sert ; `Select Abap List Row` coche la
 case de la ligne voulue (le préalable de « Job > Delete » dans SM37 et de
 « Display contents » dans SP01) et relit son état.
 
-`Read Abap List` reste tel quel (compatibilité). Logique pure dans
-``sapfx_common.abap_list``.
+`Read Abap List` garde sa forme (compatibilité). SAP GUI n'expose que la page
+affichée : tous ces keywords font défiler la liste et rendent les numéros de
+ligne de la LISTE, pas de l'écran. Logique pure dans ``sapfx_common.abap_list``
+(lignes, en-tête) et ``sapfx_common.abap_list_pages`` (pages recollées).
 """
 from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
 from robot.api import logger
 
-from sapfx_common.abap_list import (aligned_rows, attach_icons, find_list_cell, list_cells,
-                                    list_summary, matching_rows)
+from sapfx_common.abap_list import (aligned_rows, attach_icons, find_list_cell,
+                                    list_cells, list_summary, matching_rows, reconstruct_rows)
+from sapfx_common.abap_list_pages import ListPages, list_area, row_contents, shifted_id
+
+# Chaque page coûte un aller-retour avec SAP : au-delà, la lecture prend des minutes.
+_MAX_LIST_ROWS = 5000
+
+
+def _without_message(elements):
+    """L'écran sans sa barre de statut : un message n'est pas un écran qui s'ouvre."""
+    return [(item.id, item.text) for item in elements if "/sbar" not in item.id]
 
 
 class AbapListKeywords:
@@ -31,49 +42,160 @@ class AbapListKeywords:
         # Contrat du composite (SapEccLibrary), pour mypy seulement : les
         # keywords annotés (type GuiElementId) font vérifier leurs corps.
         def _screen_elements(self, *args: Any, **kwargs: Any) -> Any: ...
+        def abap_list_should_be_readable(self) -> Any: ...
+        def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
         def wait_until_busy_done(self, *args: Any, **kwargs: Any) -> Any: ...
         session: Any
 
+    # -- la liste et ses pages --------------------------------------------------
+
+    def _list_scrollbar(self, area):
+        """``(position, maximum, lignes par page)`` de l'ascenseur de la liste."""
+        try:
+            bar = self.session.findById(area).verticalScrollbar
+            return int(bar.Position), int(bar.Maximum), int(bar.PageSize)
+        except (AttributeError, com_error, TypeError, ValueError) as exc:
+            raise AssertionError(
+                "L'ascenseur de la liste (%s) ne se lit pas (%s) : la liste pourrait continuer "
+                "sous l'écran, elle n'est donc pas rendue. Attendre la fin de l'affichage par "
+                "Wait Until Busy Done, puis relire." % (area, exc)) from exc
+
+    def _scroll_list(self, area, position):
+        """Fait défiler la liste ; rend la position où elle se trouve vraiment."""
+        try:
+            self.session.findById(area).verticalScrollbar.Position = position
+        except (AttributeError, com_error) as exc:
+            raise AssertionError("La liste (%s) refuse de défiler jusqu'à la ligne %d : %s."
+                                 % (area, position, exc)) from exc
+        self.wait_until_busy_done()
+        return self._list_scrollbar(area)[0]
+
+    def _read_list_pages(self, first_page_only=False):
+        """La liste affichée, toutes pages recollées, l'ascenseur remis où il était. Une liste
+        d'une seule page, ou un écran sans liste, est lu une fois et rendu tel quel."""
+        elements = self._screen_elements()
+        area = list_area(elements)
+        start, maximum, page_size = self._list_scrollbar(area) if area else (0, 0, 1)
+        if maximum + page_size > _MAX_LIST_ROWS and not first_page_only:
+            raise AssertionError(
+                "La liste compte environ %d lignes, plus que les %d que la bibliothèque lit en la "
+                "faisant défiler : restreindre la sélection du rapport."
+                % (maximum + page_size, _MAX_LIST_ROWS))
+        pages, position = ListPages(area, page_size), start
+        try:
+            if start:
+                position = self._scroll_list(area, 0)
+                elements = self._screen_elements()
+            while True:
+                following = pages.add(position, elements)
+                if first_page_only or following > position >= maximum:
+                    return pages
+                reached = self._scroll_list(area, min(following, maximum))
+                if reached == position:
+                    raise AssertionError(
+                        "La liste ne défile pas au-delà de la ligne %d alors que l'ascenseur en "
+                        "annonce d'autres : elle n'est pas rendue tronquée." % position)
+                position = reached
+                maximum = self._list_scrollbar(area)[1]     # change d'une page à l'autre
+                elements = self._screen_elements()
+        except ValueError as exc:
+            raise AssertionError("La liste n'a pas pu être lue en entier : %s. Soit elle a changé "
+                                 "pendant la lecture (la relire une fois l'affichage terminé), soit "
+                                 "ses pages ne se distinguent pas." % exc) from exc
+        finally:
+            if area and position != start:
+                self._scroll_list(area, start)
+
+    def _show_list_row(self, pages, number):
+        """Met à l'écran la ligne ``number`` de la liste ; rend ce qu'il faut ôter à ce numéro pour
+        avoir la ligne d'écran. La ligne est relue quand la liste a défilé : agir sur sa voisine ne
+        se verrait pas."""
+        if len(pages.pages) == 1:
+            return 0
+        position = self._list_scrollbar(pages.area)[0]
+        target, offset = pages.show(number, position)
+        if target != position:
+            self._scroll_list(pages.area, target)
+            shown = row_contents(self._screen_elements()).get(number - offset, ())
+            if shown != pages.rows.get(number, ()):
+                raise AssertionError(
+                    "La ligne %d de la liste n'est pas revenue à l'écran après défilement (lu %r) : "
+                    "la liste a changé, la relire." % (number, shown))
+        return offset
+
+    def read_abap_list(self):
+        """Lit une liste ABAP classique en entier, ligne par ligne.
+
+        Une liste ABAP classique est la sortie texte d'un rapport : des textes disposés en colonnes,
+        sans grille derrière. SM37 et SP01 en affichent. Pour une grille ALV, prendre `Read Grid`.
+
+        Rend une liste de lignes, chacune étant la liste de ses textes, de gauche à droite. Les
+        cellules vides sont absentes, si bien que la deuxième valeur d'une ligne n'est pas toujours
+        celle de la deuxième colonne. Pour lire par colonne, prendre `Read Abap List Rows`, qui
+        range chaque valeur sous son titre.
+
+        Le keyword fait défiler une longue liste pour la lire toute, puis la remet où elle était.
+        Un rapport à sauts de page répète son en-tête à chaque page : ces lignes sont rendues aussi.
+        Tout écran SAP porte des textes, et ceux d'un écran ordinaire seraient rendus comme une
+        liste : vérifier d'abord où l'on est, avec `Current Screen Should Be` par exemple.
+
+        Échoue quand l'écran ne porte aucun texte lisible (`Abap List Should Be Readable` le vérifie
+        d'avance et dit quoi faire), et au-delà de 5000 lignes : restreindre alors la sélection du
+        rapport.
+
+        Exemple :
+        | `Use Standard List In Data Browser`
+        | `Reach Se16 Selection Screen`    SCARR
+        | `Send Vkey`    8
+        | ${lines}=    `Read Abap List`
+        | Should Be Equal    ${lines}[2][1]    CARRID
+        | Should Be Equal    ${lines}[3][1]    AA
+        | `Use ALV Grid In Data Browser`
+        """
+        # la liste SE16 standard (dynpro ``SAPMSSY0/120``) se lit sans le mode accessibilité de SAP
+        # GUI. Le cas d'un shell opaque sans aucun label, que ce mode corrigerait, n'a jamais été
+        # observé.
+        # page par page : la géométrie ne vaut qu'entre des textes affichés ensemble.
+        rows = [row for page in self._read_list_pages().pages for row in reconstruct_rows(page)]
+        if not rows:
+            # Même diagnostic (et même message) que le préflight : une seule
+            # source de vérité pour « pourquoi cette liste est illisible ».
+            self.abap_list_should_be_readable()
+            self.take_screenshot()
+            raise AssertionError(
+                "Aucune liste ABAP détectée sur l'écran actif : des labels sont "
+                "présents mais aucun n'est positionné (géométrie indisponible).")
+        return rows
+
     def read_abap_list_rows(self, header="auto", rows="auto", icons: bool = False):
-        """Lit la liste classique affichée en *lignes alignées sur l'en-tête* :
-        une liste de dicts ``{titre d'en-tête: valeur}`` où chaque cellule est
-        rattachée à sa colonne par la COLONNE de son identifiant
-        (``lbl[64,13]``), une cellule absente valant ``""``, plus ``_row``
-        (ligne de liste), ``_selectable`` et ``_checkbox`` (identifiant de la
-        case de sélection, vide sans case).
+        """Lit une liste ABAP classique en rangeant chaque valeur sous le titre de sa colonne.
 
-        ``header`` : ``auto`` (dans une liste à cases, la ligne SANS case,
-        au-dessus des lignes à case, dont les cellules commencent aux mêmes
-        colonnes que celles des lignes à case qui la suivent, puis la plus
-        fournie : le rappel des critères de SM37 porte lui aussi des cases,
-        et la ligne d'information de la liste SE16 standard porte plus de
-        cellules que l'en-tête ; sans case, la première ligne d'au moins
-        deux cellules ; jamais une ligne ENCADRÉE, bloc de synthèse ou
-        message, comme « Number of Entries Displayed » en tête de SM58 et de
-        SMQ1, voir `Read Abap List Summary`), le TEXTE d'une cellule
-        d'en-tête, ou le numéro de sa ligne de liste. Une liste qui ne porte
-        que des lignes encadrées (SM58 sans sélection, SMQ1 vide : « Nothing
-        was selected. ») rend ``[]``, le message journalisé. ``rows`` :
-        ``selectable`` (seules les lignes à case : une liste sélectionnable
-        SANS donnée rend ``[]``), ``all``, ou ``auto`` (``selectable`` si la
-        liste porte des cases, sinon toutes les lignes sous l'en-tête moins
-        les lignes de MESSAGE, reconnues à leur forme : une seule cellule
-        qui recouvre plusieurs colonnes).
+        Une liste ABAP classique est la sortie texte d'un rapport : des textes disposés en colonnes,
+        sans grille derrière. SM37 et SP01 en affichent. Pour une grille ALV, prendre `Read Grid`.
+        `Abap List Should Be Readable` vérifie d'avance que la liste se lit.
 
-        ``icons=True`` ajoute à chaque ligne ``_icons`` : ``{titre d'en-tête:
-        nom d'icône}`` des cellules SANS texte qui portent une icône. Une liste
-        classique rend souvent un état par une icône seule (la colonne
-        « Actv » de SMICM : ``S_OKAY`` sur un service actif, rien sur un
-        inactif), que le texte de la cellule, vide dans les deux cas, ne
-        distingue pas ; le nom d'icône est technique, donc locale-safe. Un
-        appel COM par CHAQUE cellule vide des lignes rendues, toutes colonnes
-        confondues (une cellule vide sans icône rend simplement ``""``) ; une
-        icône ILLISIBLE fait échouer toute la lecture en nommant la cellule,
-        même hors de la colonne qui intéresse l'appelant, jamais lue comme une
-        absence.
+        Arguments :
+        - ``header`` : la ligne des titres. Par défaut, le keyword la reconnaît. S'il se trompe,
+          donner le texte exact d'un titre, ou son numéro de ligne SAP, le second nombre de
+          ``lbl[4,13]`` quand la liste est en haut.
+        - ``rows`` : ``auto`` rend les lignes à case à cocher si la liste en a, sinon toutes celles
+          sous les titres, sans les messages ni les titres répétés à chaque page. ``selectable`` ne garde que les lignes à case, ``all``
+          rend tout.
+        - ``icons`` : ``True`` lit aussi les icônes, ce qui est plus lent. Par défaut, elles sont
+          ignorées, et une cellule qui n'affiche qu'une icône se lit vide.
 
-        Les titres d'en-tête sont des textes LOCALISÉS : les nommer appartient
-        au page object, jamais à une suite. Lecture seule.
+        Rend une liste de dictionnaires ``{titre: valeur}``, avec un texte vide pour une cellule
+        absente. S'y ajoutent ``_row`` (le numéro de ligne dans la liste), ``_selectable`` (la ligne
+        a une case), ``_checkbox`` (l'identifiant de cette case) et, sur demande, ``_icons``
+        (``{titre: nom d'icône}``). Une liste sans donnée rend une liste vide. Les titres suivent la
+        langue de connexion.
+
+        Le keyword fait défiler une longue liste pour la lire toute, puis la remet où elle était.
+        Au-delà du premier écran, ``_checkbox`` ne désigne plus rien d'affiché : cocher par `Select
+        Abap List Row`.
+
+        Échoue quand aucune ligne de titres n'est reconnue (donner alors ``header``), et au-delà de
+        5000 lignes : restreindre la sélection du rapport.
 
         Exemple :
         | ${rows}=    `Read Abap List Rows`
@@ -84,7 +206,10 @@ class AbapListKeywords:
         | ${services}=    `Read Abap List Rows`    icons=True
         | Should Be Equal    ${services}[1][_icons][Actv]    S_OKAY
         """
-        elements = self._screen_elements()
+        # avec ``icons=True``, un appel COM par cellule vide des lignes rendues, toutes colonnes
+        # confondues : c'est pourquoi l'option est éteinte par défaut.
+        pages = self._read_list_pages()
+        elements = pages.elements
         result = aligned_rows(elements, header=header, rows=rows)
         for skipped in result["ignored"]:
             logger.info("Ligne %s de la liste ignorée (une cellule sur "
@@ -93,16 +218,33 @@ class AbapListKeywords:
         if str(icons).strip().lower() not in ("true", "yes", "1"):
             return result["rows"]
         wanted_rows = {int(row["_row"]) for row in result["rows"]}
+        return attach_icons(result, self._read_list_icons(
+            pages, [cell for cell in list_cells(elements)
+                    if cell.kind == "lbl" and not cell.text and cell.row in wanted_rows]))
+
+    def _read_list_icons(self, pages, cells):
+        """``{identifiant: icône}`` des cellules qui en portent une, chacune lue sur la page qui
+        l'affiche."""
+        if len(pages.pages) == 1:
+            return self._read_displayed_icons(pages, cells)
+        start = self._list_scrollbar(pages.area)[0]
+        try:
+            return self._read_displayed_icons(pages, cells)
+        finally:
+            self._scroll_list(pages.area, start)
+
+    def _read_displayed_icons(self, pages, cells):
         found = {}
         unreadable = []
-        for cell in list_cells(elements):
-            if cell.kind != "lbl" or cell.text or cell.row not in wanted_rows:
-                continue
+        shown_row, offset = None, 0
+        for cell in cells:
+            if cell.row != shown_row:
+                shown_row, offset = cell.row, self._show_list_row(pages, cell.row)
             try:
                 # la PROPRIÉTÉ est lue dans le try, jamais par un getattr à
                 # défaut : un proxy sur un thread étranger lève AttributeError
                 # sur IconName, et ce défaut se lirait « aucune icône »
-                icon = str(self.session.findById(cell.id).IconName or "")
+                icon = str(self.session.findById(shifted_id(cell.id, -offset)).IconName or "")
             except (AttributeError, com_error) as exc:
                 # une icône illisible n'est jamais « aucune icône » : l'absence
                 # d'icône PORTE une valeur (« Actv » vide = service inactif)
@@ -115,21 +257,23 @@ class AbapListKeywords:
                 "Read Abap List Rows icons=True : %d cellule(s) dont l'icône n'a pas pu être "
                 "lue, donc impossible à distinguer d'une cellule sans icône : %s"
                 % (len(unreadable), ", ".join(unreadable[:10])))
-        return attach_icons(result, found)
+        return found
 
     def read_abap_list_summary(self):
-        """Lit le bloc de synthèse ENCADRÉ en tête de la liste classique
-        affichée : une entrée ``{row, label, value}`` par ligne, dans l'ordre,
-        une ligne de titre rendant ``value`` vide.
+        """Lit les compteurs encadrés en tête d'une liste ABAP classique.
 
-        Les moniteurs SM58, SMQ1 et SMQ2 y portent leurs compteurs (« Number
-        of Entries Displayed », « Number of failed entries ») : ce sont eux, et
-        non les lignes de la liste, qui disent combien d'entrées le moniteur
-        a sélectionnées (SM58 n'affiche ses données qu'une ligne sur deux). Une
-        liste SANS bloc rend ``[]``, jamais une erreur : c'est la forme de SM58
-        lancé avec ses réglages par défaut, qui ne montre que « Nothing was
-        selected. ». Les libellés sont localisés : les nommer appartient au
-        page object ; les valeurs restent du texte. Lecture seule.
+        Une liste ABAP classique est la sortie texte d'un rapport, sans grille. Les moniteurs de
+        files SM58, SMQ1 et SMQ2 y placent un cadre qui dit combien d'entrées ils ont trouvées.
+        C'est ce nombre qu'il faut lire, plutôt que de compter les lignes affichées : SM58, par
+        exemple, n'écrit ses données qu'une ligne sur deux. Pour les lignes elles-mêmes, `Read Abap
+        List Rows`.
+
+        Rend une liste de dictionnaires, un par ligne du cadre : ``row`` (le numéro de ligne),
+        ``label`` (le libellé) et ``value`` (la valeur, en texte ; ``Convert To Integer`` avant de
+        calculer). Une ligne de titre a une valeur vide.
+
+        Une liste sans cadre rend une liste vide, sans échouer. C'est le cas de SM58 quand sa
+        sélection ne trouve rien. Les libellés suivent la langue de connexion.
 
         Exemple :
         | `Run Transaction`    SMQ1
@@ -137,61 +281,85 @@ class AbapListKeywords:
         | ${summary}=    `Read Abap List Summary`
         | Length Should Be    ${summary}    3
         """
-        return list_summary(self._screen_elements())
+        return list_summary(self._read_list_pages(first_page_only=True).elements)
 
     def double_click_abap_list_cell(self, text, column=None, header="auto"):
-        """Double-clique (F2) sur la cellule d'une ligne de la liste classique
-        affichée dont le texte vaut EXACTEMENT ``text`` (dans la colonne
-        d'en-tête ``column`` si elle est donnée), puis VÉRIFIE que l'écran a
-        changé : nouveau niveau de liste (SMQ2 : la file, puis ses LUW),
-        écran de détail ou fenêtre. Rend l'identifiant de la cellule visée.
+        """Double-clique une cellule d'une liste ABAP classique, désignée par son texte.
 
-        Aucune cellule ou plusieurs = échec listant un échantillon ou les
-        candidats, jamais la première venue ; un double-clic qui ne change
-        rien échoue en le disant. Le geste ne fait que NAVIGUER dans une liste
-        de lecture : une action (exécuter, supprimer) reste un bouton à
-        presser explicitement.
+        Une liste ABAP classique est la sortie texte d'un rapport, sans grille. Le double-clic y
+        ouvre le détail d'une ligne ou le niveau suivant : dans SMQ2, la file, puis ses unités. Pour
+        une grille ALV, prendre `Double Click Grid Cell` ; pour cocher une ligne, `Select Abap List
+        Row`.
+
+        Arguments :
+        - ``text`` : le texte entier de la cellule, majuscules comprises. Les espaces du début et de
+          la fin ne comptent pas.
+        - ``column`` : le titre de la colonne où chercher, écrit comme à l'écran, majuscules
+          comprises. Par défaut, toutes ; à donner quand le texte se répète.
+        - ``header`` : la ligne des titres, comme dans `Read Abap List Rows`. La recherche porte sur
+          les lignes placées dessous.
+
+        Toute la liste est cherchée, et elle défile au besoin jusqu'à la cellule. Rend l'identifiant
+        de celle-ci à l'écran. Le keyword attend la réponse de SAP, puis vérifie que l'écran a
+        changé. `Send Vkey` avec ``F3`` revient à la liste.
+
+        Échoue quand aucune cellule ne porte ce texte, quand plusieurs le portent, ou quand rien ne
+        s'est ouvert.
 
         Exemple :
         | ${cell}=    `Double Click Abap List Cell`    LH    column=CARRID
         | `Send Vkey`    F3
         """
-        elements = self._screen_elements()
+        pages = self._read_list_pages()
         try:
-            cell = find_list_cell(elements, text, column=column, header=header)
+            cell = find_list_cell(pages.elements, text, column=column, header=header)
         except ValueError as exc:
             raise AssertionError(str(exc)) from exc
-        before = [(item.id, item.text) for item in elements]
+        cell_id = shifted_id(cell.id, -self._show_list_row(pages, cell.row))
+        displayed = pages.elements if len(pages.pages) == 1 else self._screen_elements()
+        before = _without_message(displayed)
         try:
-            self.session.findById(cell.id).setFocus()
-            self.session.findById("wnd[0]").sendVKey(2)
+            self.session.findById(cell_id).setFocus()
+            # F2 à la fenêtre qui porte la liste : une liste en fenêtre modale n'est pas wnd[0]
+            self.session.findById(cell_id.split("/")[0]).sendVKey(2)
         except (AttributeError, com_error) as exc:
-            raise AssertionError("Double-clic impossible sur %s : %s" % (cell.id, exc)) from exc
+            raise AssertionError("Double-clic impossible sur %s : %s" % (cell_id, exc)) from exc
         self.wait_until_busy_done()
-        after = [(item.id, item.text) for item in self._screen_elements()]
-        if after == before:
+        shown = self._screen_elements()
+        if _without_message(shown) == before:
+            message = next((item.text.strip() for item in shown if item.type == "GuiStatusbar"), "")
             raise AssertionError(
-                "Le double-clic sur %s (%r) n'a rien ouvert : l'écran est inchangé."
-                % (cell.id, text))
-        return cell.id
+                "Le double-clic sur %s (%r) n'a rien ouvert : l'écran est inchangé.%s"
+                % (cell_id, text, " Message de SAP : %s" % message if message else ""))
+        return cell_id
 
     def select_abap_list_row(self, text, column=None, header="auto"):
-        """Coche la case de sélection de la ligne dont une cellule vaut
-        EXACTEMENT ``text`` (dans la colonne d'en-tête ``column`` si elle est
-        donnée), RELIT la case, et rend la ligne (dict de `Read Abap List
-        Rows`).
+        """Coche la case d'une ligne de liste ABAP classique, désignée par le texte d'une cellule.
 
-        Aucune ligne = échec listant un échantillon des valeurs (de la
-        colonne, ou des premières cellules) ; plusieurs lignes = échec les
-        listant, jamais la première venue ; ligne sans case = échec. Le
-        préalable des actions de liste (« Job > Delete » de SM37, « Display
-        contents » de SP01), qui agissent sur les lignes COCHÉES.
+        Une liste ABAP classique est la sortie texte d'un rapport, sans grille. Dans SM37 ou SP01,
+        les actions du menu portent sur les lignes cochées : cocher d'abord, agir ensuite. Pour une
+        grille ALV, prendre `Select Grid Rows`.
+
+        Arguments :
+        - ``text`` : le texte entier d'une cellule de la ligne, majuscules comprises.
+        - ``column`` : le titre de la colonne où chercher, écrit comme à l'écran, majuscules
+          comprises. Par défaut, toutes ; à donner quand le texte se répète.
+        - ``header`` : la ligne des titres, comme dans `Read Abap List Rows`.
+
+        Toute la liste est cherchée, et elle défile au besoin jusqu'à la ligne. Rend la ligne
+        cochée, sous la forme que donne `Read Abap List Rows` : ``${row}[_row]`` ou la valeur sous
+        un titre. La case est relue. Les lignes déjà cochées le restent, et l'action suivante
+        porterait aussi sur elles : partir d'une liste où rien n'est coché.
+
+        Échoue quand aucune ligne à case ne porte ce texte, avec un échantillon des valeurs lues, ou
+        quand plusieurs le portent.
 
         Exemple :
         | ${row}=    `Select Abap List Row`    LH    column=CARRID
         | Should Be Equal    ${row}[CARRNAME]    Lufthansa
         """
-        rows = self.read_abap_list_rows(header=header, rows="selectable")
+        pages = self._read_list_pages()
+        rows = aligned_rows(pages.elements, header=header, rows="selectable")["rows"]
         found = matching_rows(rows, text, column)
         if not found:
             sample = [row.get(column, "") if column else
@@ -207,6 +375,7 @@ class AbapListKeywords:
                 % (len(found), text, " dans la colonne %r" % column if column else "",
                    [row["_row"] for row in found]))
         row = found[0]
+        row["_checkbox"] = shifted_id(row["_checkbox"], -self._show_list_row(pages, row["_row"]))
         try:
             box = self.session.findById(row["_checkbox"])
             box.selected = True

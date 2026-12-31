@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import secrets
 import string
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
+from sapfx_common.rfc_reads import sap_name
 from sapfx_common.robot_args import as_name_list
 
 #: Comptes livrés avec les images, ou d'exploitation, jamais touchés.
@@ -54,6 +55,14 @@ OBJECT_MISSING = "object_missing"
 
 #: Les dix couples champ/valeur qu'accepte ``AUTHORITY_CHECK``.
 MAX_CHECK_FIELDS = 10
+
+#: Les dix colonnes de ``TOBJ`` qui nomment les champs d'un objet d'autorisation.
+AUTHORIZATION_FIELD_COLUMNS = ("FIEL1", "FIEL2", "FIEL3", "FIEL4", "FIEL5",
+                               "FIEL6", "FIEL7", "FIEL8", "FIEL9", "FIEL0")
+
+#: Les champs dont la valeur est un nom technique, rangé en majuscules :
+#: transaction, table, groupe d'autorisation, fonction ou groupe de fonctions.
+NAME_VALUED_FIELDS = ("TCD", "TABLE", "DICBERCLS", "RFC_NAME")
 
 #: Longueur du nom d'un objet d'autorisation (``TOBJ-OBJCT``, CHAR 10).
 AUTHORIZATION_OBJECT_LENGTH = 10
@@ -133,19 +142,21 @@ def require_assignable_roles(roles: Any) -> list[str]:
     return names
 
 
-def require_writable_client(client: Any) -> str:
+def require_writable_client(client: Any, what: str = "utilisateur ni rôle de test",
+                            remedy: str = "") -> str:
     """Le mandant de la connexion s'il n'est pas ``000`` : on n'y crée, ne
-    modifie ni ne supprime jamais un utilisateur ou un rôle (mandant de
-    référence, règle du dépôt)."""
+    modifie ni ne supprime jamais rien (mandant de référence, règle du dépôt).
+    ``what`` nomme ce qui allait être écrit, ``remedy`` ce qu'il faut faire quand
+    le mandant n'est pas connu."""
     value = str(client or "").strip()
     if not value:
         raise ValueError(
-            "Le mandant de la connexion RFC est illisible : aucun utilisateur ni "
-            "rôle de test n'est écrit sans le connaître.")
-    if value == "000":
+            "Le mandant de la connexion est illisible : aucun %s n'est écrit sans "
+            "le connaître.%s" % (what, " " + remedy if remedy else ""))
+    if not value.strip("0"):
         raise ValueError(
-            "La connexion RFC est ouverte dans le mandant 000 (mandant de "
-            "référence) : on n'y écrit jamais un utilisateur ni un rôle de test.")
+            "La connexion est ouverte dans le mandant 000 (mandant de "
+            "référence) : aucun %s n'y est jamais écrit." % what)
     return value
 
 
@@ -153,7 +164,7 @@ def normalize_names(value: Any, argument: str) -> list[str]:
     """Liste de noms en majuscules, dédoublonnée, ordre conservé."""
     seen: list[str] = []
     for name in as_name_list(value, argument):
-        upper = name.strip().upper()
+        upper = sap_name(name)
         if upper and upper not in seen:
             seen.append(upper)
     return seen
@@ -269,7 +280,8 @@ def require_password_changed(user: str, answer: Mapping[str, Any]) -> None:
 def check_fields(fields: Mapping[str, Any]) -> dict[str, str]:
     """Les paramètres ``FIELDn``/``VALUEn`` d'``AUTHORITY_CHECK`` depuis
     ``{champ: valeur}``. Zéro champ est REFUSÉ (le module répond alors
-    « autorisé » à tout utilisateur), plus de dix aussi."""
+    « autorisé » à tout utilisateur), plus de dix aussi. La valeur garde sa
+    casse, sauf pour :data:`NAME_VALUED_FIELDS`."""
     items = [(str(k).strip().upper(), str(v).strip()) for k, v in fields.items()]
     items = [(k, v) for k, v in items if k]
     if not items:
@@ -283,8 +295,21 @@ def check_fields(fields: Mapping[str, Any]) -> dict[str, str]:
     params: dict[str, str] = {}
     for position, (field, value) in enumerate(items, 1):
         params["FIELD%d" % position] = field
-        params["VALUE%d" % position] = value
+        params["VALUE%d" % position] = value.upper() if field in NAME_VALUED_FIELDS else value
     return params
+
+
+def require_declared_fields(obj: str, declared: Sequence[str], fields: Iterable[str]) -> None:
+    """Refuse un champ que l'objet d'autorisation ne porte pas, en listant les
+    siens : SAP répond alors « non autorisé » à tout utilisateur, sans erreur."""
+    unknown = [name for name in (str(f).strip().upper() for f in fields)
+               if name and name not in declared]
+    if unknown:
+        raise ValueError(
+            "Champ(s) %s inconnu(s) de l'objet d'autorisation %s, qui porte : %s. SAP "
+            "répondrait « non autorisé » à tout utilisateur, sans signaler l'erreur. "
+            "La transaction SU21 décrit les champs de chaque objet."
+            % (", ".join(unknown), obj, ", ".join(declared) or "aucun champ"))
 
 
 def authority_verdict(exception_key: str) -> str:
@@ -351,6 +376,21 @@ def valid_roles(assignments: Sequence[Mapping[str, Any]], today: str) -> list[st
     return sorted(names)
 
 
+def require_exact_roles(user: str, obtained: Sequence[str], wanted: Sequence[str],
+                        composite_children: Iterable[str] = ()) -> None:
+    """Échoue si les rôles valides d'un utilisateur de test ne sont pas ceux
+    demandés, en nommant l'écart. ``composite_children`` : les rôles simples que
+    SAP attribue de lui-même avec un rôle composite demandé."""
+    missing = sorted(set(wanted) - set(obtained))
+    extra = sorted(set(obtained) - set(wanted) - set(composite_children))
+    if missing or extra:
+        raise AssertionError(
+            "Les rôles de l'utilisateur de test %s ne sont pas ceux demandés (absents : %s ; "
+            "en trop : %s). Un rôle absent n'existe sans doute pas dans ce mandant : le créer "
+            "par `Ensure Test Role`. Un rôle en trop se retire dans la transaction SU01."
+            % (user, ", ".join(missing) or "aucun", ", ".join(extra) or "aucun"))
+
+
 def describe_values(values: Any) -> list[str]:
     """Valeurs d'autorisation ``(objet, champ, bas, haut)`` en clair, triées."""
     return ["%s %s=%s%s" % (obj, field, low, "-" + high if high else "")
@@ -405,17 +445,19 @@ def require_current_profile(role: str, verdict: Mapping[str, Any]) -> None:
             % (role, "; ".join(verdict["reasons"])))
 
 
-def require_marker(user: str, description: Any) -> str:
-    """Le marquage (description technique) d'un utilisateur de test : exigé,
-    80 caractères au plus (``TECHDESC``)."""
+def require_marker(name: str, description: Any, kind: str = "user") -> str:
+    """Le marquage d'un objet de test (``kind`` : ``user``, sa description
+    technique, ou ``role``, son titre) : exigé, 80 caractères au plus."""
+    what, other = (("le rôle de test", "un rôle de production") if kind == "role"
+                   else ("l'utilisateur de test", "un compte humain"))
     marker = str(description or "").strip()
     if not marker:
         raise ValueError(
-            "description est obligatoire pour l'utilisateur de test %s : c'est "
-            "son MARQUAGE, sans lequel un compte existant au préfixe admis ne se "
-            "distingue pas d'un compte humain." % user)
+            "description est obligatoire pour %s %s : c'est son MARQUAGE, sans lequel "
+            "rien ne le distingue d'%s au même préfixe." % (what, name, other))
     if len(marker) > 80:
-        raise ValueError("La description de %s dépasse 80 caractères (TECHDESC)." % user)
+        raise ValueError("La description donnée pour %s %s dépasse 80 caractères (%d), le "
+                         "plus que SAP garde." % (what, name, len(marker)))
     return marker
 
 

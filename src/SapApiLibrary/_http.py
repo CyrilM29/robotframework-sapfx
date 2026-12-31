@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import gzip
-import re
 import ssl
 import urllib.parse
 import urllib.request
@@ -24,6 +23,7 @@ from typing import Any, Optional, Union
 
 from robot.api.types import Secret
 
+from sapfx_common import odata_path
 from sapfx_common.secrets import reveal_secret
 
 _TRUTHY = ("1", "true", "yes", "on")
@@ -32,9 +32,9 @@ _TRUTHY = ("1", "true", "yes", "on")
 # message Gateway (<message>...</message>), pas de quoi noyer le log.
 _BODY_EXCERPT = 400
 
-# Suffixe de clé OData (``Products('X')`` -> ``Products``) : ce qu'on retire
-# pour déduire l'entity set d'un chemin d'entité.
-_KEY_SUFFIX = re.compile(r"\([^()]*\)\s*$")
+# Les refus d'une LECTURE qui ne disent rien d'une écriture au même endroit : la liste
+# ne se lit pas (400, 405, 501), pas par ce compte (403), ou la clé n'existe pas (404).
+_READ_REFUSED_HTTP = frozenset({400, 403, 404, 405, 501})
 
 # Encodage des paramètres de query. Le défaut d'``urlencode`` est celui des
 # formulaires HTML (``application/x-www-form-urlencoded``), qui rend l'espace
@@ -60,6 +60,70 @@ def _url_origin(url: str) -> tuple[str, str, Optional[int]]:
     default_port = 443 if parsed.scheme.lower() == "https" else 80
     return (parsed.scheme.lower(), (parsed.hostname or "").lower(),
             parsed.port or default_port)
+
+
+def _local_reference(url: str, base_url: str) -> str:
+    """Une adresse complète d'un AUTRE hôte ramenée à son chemin, rendue telle quelle
+    sinon : derrière un relais ou un conteneur, le serveur fabrique ses liens avec son
+    nom interne, que le poste de test ne joint pas."""
+    if url.startswith(("http://", "https://")) and _url_origin(url) != _url_origin(base_url):
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.path + ("?" + parsed.query if parsed.query else "")
+    return url
+
+
+def _service_root_path(path: str) -> str:
+    """Le chemin du service qui porte ``path``, barre finale comprise. Un service SAP se
+    reconnaît à son préfixe ; ailleurs, c'est ce qui précède la première liste à clé, ou
+    le dernier segment (``/processor/Travel(1)/Items`` et ``/processor/Travel`` rendent
+    ``/processor/``)."""
+    given = str(path)
+    known = odata_path.odata_service_root(given)
+    if known:
+        root = known + "/"
+    else:
+        head = urllib.parse.urlsplit(given).path.split("(", 1)[0].rstrip("/")
+        root = head.rpartition("/")[0] + "/"
+    return urllib.parse.urljoin(given, root) if "://" in given else root
+
+
+def _same_target(session: _ApiSession, other: _ApiSession) -> bool:
+    """Les deux sessions visent-elles les mêmes données : même serveur, même
+    chemin de base, même mandant ?"""
+    def target(one: _ApiSession) -> tuple:
+        path = urllib.parse.urlsplit(one.base_url).path.rstrip("/")
+        return _url_origin(one.base_url), path, one.sap_client
+    return target(session) == target(other)
+
+
+def _refuse_incomplete_credentials(user: Optional[str], password: Any, token_url: Optional[str],
+                                   client_id: Optional[str], client_secret: Any,
+                                   client_cert: Optional[str], client_key: Optional[str]) -> None:
+    """Refuse une moitié d'identifiants : la session partirait sans authentification,
+    ou avec un mot de passe vide que SAP compte comme un échec de connexion. Un mot de
+    passe vide mais DONNÉ passe : un serveur CAP local en ouvre ses utilisateurs."""
+    missing = None
+    if user and password is None:
+        missing = ("user", "password", "Un compte sans mot de passe se donne avec password=${EMPTY}.")
+    elif not user and reveal_secret(password):
+        missing = ("password", "user", "Sans lui, le système refuserait la connexion.")
+    elif not token_url and (client_id or reveal_secret(client_secret)):
+        missing = ("client_id ou client_secret", "token_url",
+                   "C'est l'adresse qui délivre les jetons OAuth2, lue dans la clé de service.")
+    elif client_key and not client_cert:
+        missing = ("client_key", "client_cert", "C'est le fichier du certificat qui va avec la clé.")
+    if missing:
+        raise ValueError("Open Api Session : %s est donné sans %s (une variable non renseignée, "
+                         "peut-être). %s" % missing)
+
+
+def _refuse_protected_key() -> str:
+    """Appelée par OpenSSL quand la clé du certificat client est chiffrée. Sans elle,
+    il demande le mot de passe à la console et le test reste bloqué."""
+    raise ValueError(
+        "Open Api Session : la clé privée du certificat client est protégée par un mot de "
+        "passe. Fournir une clé sans mot de passe (openssl pkey -in <clé protégée> -out <clé "
+        "sans mot de passe>), rangée hors du dépôt.")
 
 
 def _has_query_param(url: str, name: str) -> bool:
@@ -121,6 +185,8 @@ class _RequestError(AssertionError):
     """Échec HTTP auto-corrigible porteur du statut et des en-têtes de la
     réponse : le protocole CSRF juge sur l'en-tête ``x-csrf-token`` (la voie
     fiable), pas sur le texte du message."""
+
+    ROBOT_SUPPRESS_NAME = True
 
     def __init__(self, message: str, status: int, headers: dict):
         super().__init__(message)
@@ -220,7 +286,8 @@ class _ApiSession:
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
             if client_cert:
-                context.load_cert_chain(client_cert, client_key)
+                context.load_cert_chain(client_cert, client_key,
+                                        password=_refuse_protected_key)
             self.tls_context = context
         handlers: list[urllib.request.BaseHandler] = [
             urllib.request.HTTPCookieProcessor(self.cookies),

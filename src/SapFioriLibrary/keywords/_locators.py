@@ -1,26 +1,22 @@
-"""Mixin resolution UI5 : moteurs role et xpath, popups, chaine de repli.
+"""Mixin resolution UI5 : moteurs role et xpath, chaine de repli.
 
 `Resolve Ui5 Control` (controlType/properties/bindingPath/viewId/idSuffix/
 containedIn), `Resolve Ui5 By Xpath` (arbre de controles), `Get Ui5 Xpath`
-(le plus court unique), `Get Ui5 Ids`, les popups OUVERTS (`Get Ui5 Open
-Popups`, `Click Ui5 Dialog Button` : confirmation par POSITION, jamais le
-texte localise) et `Resolve Ui5 With Fallback` (chaine
+(le plus court unique), `Get Ui5 Ids` et `Resolve Ui5 With Fallback` (chaine
 role->xpath->sid->wc->dom, reparation journalisee + telemetrie).
 
 Extrait de ``SapFioriLibrary.py`` (convention #13).
 """
+import re
 from typing import TYPE_CHECKING, Any
-
-import json
 
 from robot.api import logger
 
 from sapfx_common.healing_telemetry import record_healing
 
 from .._ui5_js import (
+    ALLOWED_PROPERTY_PRIORITY,
     BEST_XPATH_JS,
-    DIALOG_BUTTON_JS,
-    OPEN_POPUPS_JS,
     RESOLVE_DOM_JS,
     RESOLVE_ROLE_JS,
     RESOLVE_VISIBLE_ROLE_JS,
@@ -34,7 +30,27 @@ from .._ui5_runtime import (
     build_wc_selector,
     selector_to_json,
 )
+from ._base import PermanentFailure
 from sapfx_common.argument_types import Ui5XpathInput
+
+#: Ce que l'arbre des contrôles porte en attributs (`buildTree`).
+XPATH_ATTRIBUTES = ("id", "controlType", *ALLOWED_PROPERTY_PRIORITY)
+
+
+def known_attributes_only(xpath: str) -> str:
+    """Le chemin, ou l'échec immédiat d'un attribut que l'arbre ne porte jamais : il ne
+    correspondrait à aucun contrôle, quel que soit le délai. Un ``@`` dans un texte cité n'en
+    est pas un."""
+    unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", "''", str(xpath))
+    unknown = [name for name in re.findall(r"(?:@|attribute::)\s*([\w.:-]+)(?![\w.:-]|\s*\()", unquoted)
+               if name not in XPATH_ATTRIBUTES]
+    if unknown:
+        raise PermanentFailure(
+            "L'arbre des contrôles ne porte pas %s : %s ne désignera jamais rien. Attributs connus : %s. "
+            "Pour une autre propriété, `Resolve Ui5 Control` avec properties=." % (
+                ", ".join("@" + name for name in unknown), xpath,
+                ", ".join("@" + name for name in XPATH_ATTRIBUTES)))
+    return str(xpath)
 
 
 class LocatorKeywords:
@@ -51,114 +67,139 @@ class LocatorKeywords:
         def _pick(self, *args: Any, **kwargs: Any) -> Any: ...
         def _pick_id(self, *args: Any, **kwargs: Any) -> Any: ...
         def _relaxed_hint(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _resolve_one(self, *args: Any, **kwargs: Any) -> str: ...
         def _resolve(self, *args: Any, **kwargs: Any) -> Any: ...
         def _scoped_selector(self, *args: Any, **kwargs: Any) -> Any: ...
 
     # -- mots-clés de résolution ----------------------------------------------
 
     def resolve_ui5_control(self, index: int = 0, **selector_parts):
-        """Résout un contrôle UI5 par type/propriétés vers un sélecteur Browser.
+        """Attend un contrôle UI5 et rend son sélecteur, à donner à un keyword de la bibliothèque
+        Browser.
 
-        Accepte l'un des paramètres suivants : ``controlType`` (``sap.m.Button`` ou simplement
-        ``Button``), ``properties`` (sous-chaîne + insensible à la casse, ou ``/regex/flags``),
-        ``id``, ``bindingPath``, ``viewId``. Retourne ``css=[id="<controlId>"]``.
+        Pour cliquer, remplir ou lire, `Click Ui5 Control`, `Fill Ui5 Input` et `Get Ui5 Text` sont
+        plus directs. Celui-ci sert aux gestes qu'ils ne couvrent pas : survoler (``Hover``),
+        capturer un seul contrôle (``Take Screenshot``), lire un état (``Get Element States``),
+        cliquer du bouton droit.
 
-        Lorsque plusieurs contrôles correspondent, ``index`` (base 0) en sélectionne un ;
-        le nombre de correspondances est journalisé afin qu'un sélecteur ambigu soit visible
-        et ne soit jamais tronqué silencieusement.
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
 
-        ``idSuffix`` matche la *fin* de l'id du contrôle : le motif des ids
-        stables Fiori Elements V4 (``idSuffix=fe::table::<Entity>::LineItem::Table``),
-        dont le préfixe app/route varie mais dont le suffixe est déterministe.
+        Rend un texte, ``css=[id="..."]``. Le contrôle est dessiné dans la page, mais pas forcément
+        visible : `Ui5 Control Should Be Visible` le vérifie. Ne pas garder le sélecteur d'un écran
+        à l'autre, l'identifiant change souvent quand la page se redessine : le redemander avant
+        chaque geste.
 
-        ``viewId`` restreint aux contrôles de cette *vue* : la vue propriétaire
-        est cherchée en remontant la hiérarchie, et à défaut l'identifiant donné
-        est cherché dans l'id du contrôle. La seconde forme sert à porter la
-        recherche sur un CONTENEUR (``viewId=<id de la liste>`` ne retient que
-        les lignes de cette liste, dont les ids de fabrique le contiennent) ;
-        la première couvre les contrôles à id entièrement généré, que la seconde
-        ne pouvait pas voir.
-
-        ``containedIn`` restreint aux contrôles dont le *nœud DOM* descend de
-        celui du contrôle désigné (id exact, sinon suffixe d'id, sinon nœud DOM
-        de cet id : c'est la valeur que `Get Ui5 Ids` vient de servir). ``viewId`` suit
-        la propriété (vue, agrégations), ``containedIn`` suit le rendu : ce sont
-        deux relations distinctes, et c'est pourquoi la seconde ne remplace pas
-        la première. Elle existe pour le cas mesuré live où un contrôle est rendu
-        DANS un autre par un composant séparé (une tuile de launchpad dont le
-        titre et le compteur ne sont ni dans sa vue, ni dans ses agrégations, ni
-        dans son contexte de liaison). Conteneur absent ou non rendu = aucune
-        correspondance.
+        Échoue quand rien ne correspond à la fin du délai. Le message dit si des contrôles de ce
+        type existent sur la page : si oui, c'est une propriété ou un identifiant qui ne correspond
+        pas ; si non, c'est le mauvais écran, ou un écran qui charge encore. Un nom d'argument mal
+        écrit échoue tout de suite, en listant ceux qui existent.
 
         Exemple :
         | ${selector}=    `Resolve Ui5 Control`    idSuffix=fe::FilterBar::Travel-btnSearch
         | Should Start With    ${selector}    css=
         """
-        selector = build_control_selector(**selector_parts)
-        ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
-        if not ids:
-            raise AssertionError(
-                "No UI5 control matched %s on the current page.%s"
-                % (selector, self._relaxed_hint(selector_parts)))
-        return self._pick(ids, int(index), str(selector))
+        return self._scoped_selector('css=[id="%s"]' % self._resolve_one(selector_parts, index))
 
     def resolve_ui5_by_xpath(self, xpath: Ui5XpathInput, index: int = 0):
-        """Résout un contrôle via un *UI5 XPath hiérarchique* sur l'arbre des contrôles.
+        """Attend un contrôle UI5 désigné par un chemin XPath, et rend son sélecteur pour la
+        bibliothèque Browser.
 
-        Les noms de balises de l'arbre correspondent aux types courts des contrôles et les
-        attributs aux propriétés des contrôles, ce qui permet d'exprimer l'ancestralité et
-        des prédicats, par exemple :
+        XPath est un langage de chemins. Ici il parcourt l'arbre des contrôles UI5, pas le HTML :
+        ``//Dialog//Button[@text='OK']`` désigne le bouton OK contenu dans un dialogue. Il sert
+        quand c'est la place du contrôle qui le distingue ; sinon `Resolve Ui5 Control` est plus
+        lisible. Pour cliquer directement, prendre `Click Ui5 By Xpath`.
 
-        | //Table//ColumnListItem//Button[@text='Edit']
-        | //Page[@title='Orders']//SearchField
+        Arguments :
+        - ``xpath`` : le chemin, qui commence par ``/``, ``(`` ou ``.``. Les noms sont les types
+          courts (``Button``, ``Dialog``).
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
 
-        Retourne ``css=[id="<controlId>"]`` pour la correspondance de rang ``index`` (la première
-        par défaut). Remarque : la correspondance d'attributs XPath est exacte ou par ``contains()``
-        selon XPath 1.0 ; utiliser `Resolve Ui5 Control` pour une correspondance insensible
-        à la casse ou par sous-chaîne.
+        Le chemin peut porter sur ``@id``, ``@controlType`` (le type en entier) et les propriétés de
+        texte ou d'état les plus courantes : ``@text``, ``@title``, ``@value``, ``@label``,
+        ``@placeholder``, ``@icon``, ``@state``... Les autres, ``@enabled`` par exemple, échouent
+        tout de suite : passer par ``properties=`` de `Resolve Ui5 Control`. La comparaison est
+        exacte, majuscules comprises ; ``contains(@text, 'Ord')`` cherche une partie du texte.
+
+        Rend un texte, ``css=[id="..."]``. Échoue quand rien ne correspond à la fin du délai. Une
+        faute de syntaxe échoue tout de suite, avec la raison du navigateur. `Get Ui5 Xpath` donne
+        un chemin correct pour un contrôle connu.
 
         Exemple :
         | ${selector}=    `Resolve Ui5 By Xpath`    //SearchField[1]
         | Should Start With    ${selector}    css=
         """
-        ids = self._resolve(RESOLVE_XPATH_JS, xpath, xpath)
+        ids = self._resolve(RESOLVE_XPATH_JS, known_attributes_only(xpath), xpath)
         return self._pick(ids, int(index), "xpath %s" % xpath)
 
-    def ui5_control_should_be_visible(self, **selector_parts):
-        """Vérifie qu'au moins un contrôle UI5 correspond au sélecteur, est
-        rendu ET occupe un rectangle non nul.
+    def ui5_control_should_be_visible(self, *, timeout=None, **selector_parts):
+        """Attend qu'un contrôle UI5 soit visible, et échoue s'il ne l'est pas à temps.
 
-        La présence au registre rendu ne suffit pas : mesuré live (2026-08-26,
-        shell Work Zone), un champ de recherche RENDU garde un rectangle 0x0
-        en permanence (implémentation désactivée par la configuration), et
-        cette assertion passait dessus, le vert-et-faux type. Le contrat
-        rejoint celui des miroirs `Wc Control Should Be Visible` /
-        `Dom Element Should Be Visible`, qui exigeaient déjà le rect non nul.
-        L'échec distingue les deux causes : aucune correspondance, ou des
-        correspondances toutes de rectangle nul (en les nommant).
+        C'est la vérification de base d'une page SAP Fiori, et la bonne façon d'attendre un écran
+        après une navigation : prendre un contrôle que lui seul possède. Pour vérifier une
+        disparition, prendre `Ui5 Control Should Not Be Visible` ; pour un texte, `Ui5 Text Should
+        Be`.
+
+        Arguments :
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre la page`).
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+
+        Un seul contrôle visible qui correspond suffit. Visible veut dire qu'il occupe une place à
+        l'écran : UI5 garde parfois dans la page un contrôle masqué, qui n'en occupe aucune. L'échec
+        distingue les deux cas : rien ne correspond, ou des contrôles correspondent sans être
+        visibles, et il donne alors leurs identifiants.
+
+        Une page SAP Fiori replie son en-tête, donc la barre de filtres, quand on descend dans la
+        liste. Ce qu'il contient n'est alors plus visible, et l'échec le dit. Un clic ou une saisie
+        n'ont pas besoin de cette vérification : ils déplient l'en-tête d'eux-mêmes.
 
         Exemple :
-        | `Ui5 Control Should Be Visible`    idSuffix=SEPMRA_C_PD_Product--responsiveTable
+        | `Ui5 Control Should Be Visible`    idSuffix=SEPMRA_C_PD_Product--responsiveTable    timeout=30s
         """
         selector = build_control_selector(**selector_parts)
-        ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
+        payload = selector_to_json(selector)
+        if self._resolve(RESOLVE_VISIBLE_ROLE_JS, payload, str(selector), timeout=timeout):
+            return
+        ids = self._evaluate(RESOLVE_ROLE_JS, arg=payload) or []
         if not ids:
             raise AssertionError("Expected a UI5 control matching %s, found none.%s"
                                  % (selector, self._relaxed_hint(selector_parts)))
-        visible = self._evaluate(RESOLVE_VISIBLE_ROLE_JS,
-                                 arg=selector_to_json(selector)) or []
-        if not visible:
+        button = self._folded_header_button(str(ids[0]))
+        if button:
             raise AssertionError(
-                "%d contrôle(s) UI5 correspondent à %s mais AUCUN n'occupe un "
-                "rectangle non nul (rendus, invisibles à l'écran : %s). Un "
-                "contrôle peut rester rendu à 0x0 quand son implémentation "
-                "est désactivée par la configuration ou sa zone repliée : "
-                "vérifier avec `Get Ui5 Property` / `Get Ushell Config`."
-                % (len(ids), selector, ", ".join(str(i) for i in ids[:5])))
+                "%s n'est pas visible : il est dans l'en-tête de la page, replié. Un geste sur lui déplie "
+                "l'en-tête ; pour le déplier seul : Click Ui5 Control    id=%s" % (ids[0], button))
+        raise AssertionError(
+            "%d contrôle(s) UI5 correspondent à %s mais AUCUN n'occupe un "
+            "rectangle non nul (rendus, invisibles à l'écran : %s). Un "
+            "contrôle peut rester rendu à 0x0 quand son implémentation "
+            "est désactivée par la configuration ou sa zone repliée : "
+            "vérifier avec `Get Ui5 Property` / `Get Ushell Config`."
+            % (len(ids), selector, ", ".join(str(i) for i in ids[:5])))
 
     def get_ui5_match_count(self, **selector_parts):
-        """Retourne le nombre de contrôles rendus qui correspondent actuellement au sélecteur (0+).
-        N'attend pas : utile pour les assertions sur la cardinalité de listes/tableaux.
+        """Compte les contrôles UI5 de la page qui correspondent à une description.
+
+        La page est lue telle qu'elle est à cet instant : le keyword n'attend pas. Sur une page SAP
+        Fiori, les lignes arrivent souvent après un aller-retour vers le serveur, et un compte lu
+        trop tôt est faux. Pour attendre un nombre de contrôles, prendre `Wait For Ui5 Match Count`
+        ; pour les lignes d'une table, `Wait For Ui5 Table Rows`.
+
+        Arguments :
+        - ``selector_parts`` : ce qui désigne les contrôles, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+
+        Rend un nombre, 0 compris. Un 0 ne prouve pas une absence : une page qui charge encore en
+        rend un aussi, tout comme une page sans UI5. Un nombre positif ne prouve pas non plus que
+        l'œil voit quelque chose : un contrôle masqué, un dialogue refermé par exemple, est compté
+        tant qu'il reste dans la page. Pour vérifier qu'un contrôle est parti, prendre `Ui5 Control
+        Should Not Be Visible`. Un nom d'argument mal écrit échoue, en listant ceux qui existent.
 
         Exemple :
         | ${rows}=    `Get Ui5 Match Count`    controlType=sap.m.ColumnListItem
@@ -169,33 +210,20 @@ class LocatorKeywords:
         return len(ids)
 
     def get_ui5_ids(self, **selector_parts):
-        """Retourne les *identifiants* des contrôles rendus qui correspondent au
-        sélecteur, dans l'ordre du registre (liste, vide si rien ne matche).
+        """Donne les identifiants des contrôles UI5 qui correspondent à une description.
 
-        Le complément de `Get Ui5 Match Count` (combien) et de
-        `Get Ui5 Properties` (quelles valeurs) : celui-ci répond *lesquels*.
-        C'est la lecture qui manquait quand l'ancre documentée est un SUFFIXE
-        d'identifiant : sur un shell dont les préfixes de vue sont générés et
-        les positions de liste variables, seule la liste des ids réellement
-        rendus permet de découvrir les entrées présentes au lieu de les
-        supposer.
+        Un identifiant sert surtout à chercher ensuite dans une zone : l'identifiant d'une carte ou
+        d'un dialogue, donné à ``containedIn=``, limite la recherche à ce qu'il contient. La page
+        est lue telle qu'elle est à cet instant : attendre d'abord le contrôle avec `Ui5 Control
+        Should Be Visible`.
 
-        Accepte les mêmes parties de sélecteur que `Resolve Ui5 Control`, dont
-        ``containedIn`` (containment DOM), qui répond à « quels contrôles sont
-        rendus À L'INTÉRIEUR de celui-ci », question qu'aucune autre partie ne
-        pose : ``viewId`` suit la vue propriétaire ou l'id de fabrique, donc la
-        propriété, quand ``containedIn`` suit le rendu. Par exemple :
+        Arguments :
+        - ``selector_parts`` : ce qui désigne les contrôles, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
 
-        | ${tuiles}=    `Get Ui5 Ids`    controlType=sap.ushell.ui.launchpad.Tile
-        | ${titre}=     `Get Ui5 Property`    header    controlType=sap.m.GenericTile
-        | ...           containedIn=${tuiles}[0]
-
-        N'attend pas et ne lève pas : c'est une lecture, pas une assertion
-        (voir `Ui5 Control Should Be Visible` pour exiger une présence). Comme
-        tous les moteurs de la bibliothèque, ne voit que les contrôles RENDUS :
-        un contrôle déclaré mais sans nœud DOM n'y figure pas, ce qui est le
-        comportement voulu (`visible` peut valoir vrai sur un contrôle que le
-        shell n'a jamais construit).
+        Rend une liste de textes, vide quand rien ne correspond ou que la page n'a pas UI5. Les
+        contrôles masqués en font partie. Un identifiant comme ``__button3`` est numéroté par UI5 et
+        change d'une ouverture à l'autre : s'en servir dans le même test, ne jamais l'écrire en dur.
 
         Exemple :
         | ${ids}=    `Get Ui5 Ids`    controlType=sap.m.Button    idSuffix=listReportFilter-btnGo
@@ -205,150 +233,29 @@ class LocatorKeywords:
         ids = self._evaluate(RESOLVE_ROLE_JS, arg=selector_to_json(selector)) or []
         return [str(i) for i in ids]
 
-    def get_ui5_open_popups(self):
-        """Retourne les popups actuellement *OUVERTS* (dialogues et
-        popovers), une liste de dicts JSON-safe ``{id, controlType, kind,
-        state, buttons, technology}``.
-
-        Le pendant Fiori de `Get Open Windows` (ECC), et il existe pour la même
-        raison qu'un test ne doit jamais deviner : un dialogue fermé reste
-        *rendu*. Mesuré live sur un launchpad ABAP, le dialogue « À propos »
-        garde son nœud DOM après acquittement, donc `Get Ui5 Match Count` en
-        rapporte encore 1 : ni un comptage ni une résolution ne distinguent
-        ouvert de fermé. Deux sources, cumulées : ``sap.m.InstanceManager``
-        pour les popups UI5 classiques (``technology=ui5``), et le balayage
-        PROFOND des popups Web Components ouverts (``technology=wc`` :
-        ``ui5-popover`` / ``ui5-dialog`` / ``ui5-menu`` / ``ui5-toast``, tags scopés
-        compris, témoin = leur propriété ``open``). Le second existe parce que
-        le menu utilisateur d'un shell Work Zone est un popover WC (mesuré
-        live 2026-08-26) : ouvert, ce keyword rendait ``[]``, et ses entrées
-        restent rendues menu fermé, exactement le piège que ce keyword doit
-        lever. Une entrée WC porte en plus ``css`` (le chemin résolvable de
-        l'hôte, son ``id`` étant souvent vide) et ``state`` vide.
-
-        Filtrer une entrée WC par ``kind`` et ``technology``, *jamais* par
-        ``id`` : mesuré sur le même shell, le popover du menu utilisateur
-        remonte l'id de l'hôte INTERNE au shadow root (``user-menu-rp``) et un
-        ``controlType`` portant le suffixe de scoping de l'application
-        (``ui5-responsive-popover-6bfd01e3``), jamais l'identifiant ushell que
-        l'on croirait trouver (``sapUshellUserActionsMenuPopover``). Les deux
-        dépendent de l'implémentation du composant et du build du site.
-
-        ``state`` porte la propriété d'état d'un dialogue UI5 quand elle
-        existe (``Error``, ``Warning``, ``None``) : c'est l'ancre
-        locale-indépendante d'un refus, là où le titre et le texte sont
-        traduits. ``kind`` vaut ``dialog``, ``popover`` ou ``toast``,
-        ``buttons`` compte les boutons rendus (0 côté WC).
-
-        Lecture pure. Échoue si la portée courante n'a NI runtime UI5 NI popup
-        Web Components ouvert (sonder d'abord avec `Ui5 Runtime Is Present`) ;
-        sur une page wc/hybride sans runtime, les popups WC ouverts sont
-        retournés au lieu de l'échec d'avant.
-
-        Exemple :
-        | `Click Ui5 Control`    id=meAreaHeaderButton
-        | Wait Until Keyword Succeeds    20s    0.5s    `Ui5 Control Should Be Visible`    controlType=sap.m.Popover
-        | ${popups}=    `Get Ui5 Open Popups`
-        | Length Should Be    ${popups}    1
-        | Should Be Equal    ${popups}[0][kind]    popover
-        """
-        result = self._evaluate(OPEN_POPUPS_JS, arg=None)
-        if result is None:
-            raise AssertionError(
-                "Ni runtime UI5 ni popup Web Components ouvert sur la portée "
-                "courante : impossible de lister les popups. Sonder d'abord "
-                "avec `Ui5 Runtime Is Present`, et vérifier la portée de "
-                "frame avec `Get Ui5 Frame Stack`.")
-        return [dict(entry) for entry in result]
-
-    def click_ui5_dialog_button(self, position: int = 0, id=None):
-        """Clique le bouton d'index ``position`` (base 0) du *dialogue ouvert le
-        plus récent*, et non un bouton désigné par son libellé.
-
-        L'adresse d'un bouton de dialogue est sa POSITION : les boutons d'une
-        MessageBox portent un identifiant généré (``__mbox-btn-0``) et un texte
-        TRADUIT. Deux campagnes live l'ont payé, l'une en français et l'autre en
-        anglais, sur des dialogues par ailleurs identiques. La position suit
-        l'ordre du dialogue, jamais une convention : sur une confirmation, 0
-        acquitte souvent et 1 annule, mais le refus de navigation du launchpad
-        1.120 porte ``[0] Copy`` et ``[1] Close`` (acquitter en 0 copie le
-        message et laisse le dialogue ouvert).
-
-        Sans dialogue ouvert, vise le *popover* ouvert le plus récent : ses
-        boutons de pied, et à défaut les boutons de son CONTENU, dans l'ordre
-        des agrégations. C'est la forme d'une confirmation Fiori Elements
-        (abandon d'un brouillon : un popover sans pied, son unique bouton dans
-        le contenu, relevé le 2026-09-24 sur ABAP Platform 2023, où ce keyword
-        échouait en « aucun dialogue ouvert »). Un dialogue ouvert reste
-        prioritaire, et ses boutons de contenu ne sont jamais comptés.
-
-        ``id`` désigne le popup OUVERT à viser (la clé ``id`` rendue par `Get Ui5
-        Open Popups`), au lieu du plus récent : après un refus de sauvegarde
-        Fiori Elements, le popover des messages reste ouvert à côté de la
-        confirmation qu'on vient d'attendre. Un ``id`` qui n'est pas ouvert
-        échoue en listant ceux qui le sont.
-
-        Échoue en nommant la cause : aucun dialogue ni popover ouvert (et `Get
-        Ui5 Open Popups` pour le constater), ou position hors des boutons
-        rendus, avec leur nombre. Ne referme rien de lui-même : c'est le popup
-        qui décide de ce que fait son bouton.
-
-        Exemple :
-        | `Click Ui5 Control`    controlType=sap.m.Button    properties={'text': '/^Dialog$/'}
-        | `Ui5 Control Should Be Visible`    controlType=sap.m.Dialog
-        | `Click Ui5 Dialog Button`    0
-        """
-        request: dict[str, Any] = {"position": int(position)}
-        if id not in (None, "", "None"):
-            request["id"] = str(id)
-        payload = json.dumps(request)
-        result = self._evaluate(DIALOG_BUTTON_JS, arg=payload)
-        if result is None:
-            raise AssertionError(
-                "Aucun runtime UI5 sur la portée courante : impossible de cliquer "
-                "un bouton de dialogue. Sonder d'abord avec `Ui5 Runtime Is Present`.")
-        result = dict(result)
-        error = result.get("error")
-        if error == "no_dialog":
-            raise AssertionError(
-                "Aucun dialogue ni popover UI5 ouvert : rien à cliquer en position "
-                "%s. `Get Ui5 Open Popups` dit ce qui est réellement ouvert."
-                % position)
-        if error == "not_open":
-            raise AssertionError(
-                "Le popup '%s' n'est pas ouvert (ouverts : %s) : rien à cliquer en "
-                "position %s." % (result.get("dialog"),
-                                  ", ".join(result.get("open") or []) or "aucun",
-                                  position))
-        noun = "popover" if result.get("kind") == "popover" else "dialogue"
-        if error == "out_of_range":
-            raise AssertionError(
-                "Le %s ouvert '%s' porte %s bouton(s) rendu(s) : la position "
-                "%s est hors bornes." % (noun, result.get("dialog"),
-                                         result.get("count"), position))
-        if error:
-            raise AssertionError(
-                "Impossible de désigner le bouton en position %s du %s ouvert "
-                "(%s)." % (position, noun, error))
-        dom_id = result.get("id")
-        self._act_with_retry(
-            lambda: self._browser().click(self._scoped_selector('css=[id="%s"]' % dom_id)),
-            "click dialog button at position %s" % position)
-
     def get_ui5_xpath(self, index: int = 0, **selector_parts):
-        """Résout un contrôle puis retourne son *UI5 XPath unique le plus court*.
+        """Donne le chemin XPath le plus court qui désigne un contrôle UI5, et lui seul, sur la page
+        affichée.
 
-        Porté depuis playwright-sap : le ``//suffixe`` le plus court du chemin du contrôle dans
-        l'arbre qui résout toujours vers exactement ce contrôle. Pratique pour la génération de
-        code et pour convertir un contrôle trouvé en localisateur hiérarchique stable et lisible.
+        Sert à mettre un test au point : on décrit le contrôle comme on peut, et on obtient un
+        chemin à donner à `Resolve Ui5 By Xpath` ou `Click Ui5 By Xpath`.
+
+        Arguments :
+        - ``index`` : lequel prendre quand plusieurs correspondent, à partir de 0 (le premier par
+          défaut).
+        - ``selector_parts`` : ce qui désigne le contrôle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+
+        Rend un texte, ``//SearchField[1]`` par exemple. Le chemin n'est garanti que pour la page du
+        moment. Quand il se termine par un rang, il désigne un autre contrôle dès qu'il s'en ajoute
+        un devant : avant de l'écrire dans un test, le remplacer si possible par une propriété
+        stable. Échoue quand rien ne correspond à la fin du délai.
 
         Exemple :
         | ${xpath}=    `Get Ui5 Xpath`    idSuffix=fe::FilterBar::Travel::BasicSearchField-inner
         | Should Be Equal    ${xpath}    //SearchField[1]
         """
-        selector = build_control_selector(**selector_parts)
-        ids = self._resolve(RESOLVE_ROLE_JS, selector_to_json(selector), str(selector))
-        dom_id = self._pick_id(ids, index, selector)
+        dom_id = self._resolve_one(selector_parts, index)
         xpath = self._evaluate(BEST_XPATH_JS, arg=dom_id)
         if not xpath:
             raise AssertionError("Could not compute a UI5 XPath for control '%s'." % dom_id)
@@ -356,44 +263,37 @@ class LocatorKeywords:
 
     def resolve_ui5_with_fallback(self, xpath=None, sid=None, wc=None, dom=None,
                                   attempt_timeout="3s", **selector_parts):
-        """Résout un contrôle par *chaîne de fallback* : rôle -> UI5 XPath -> SID -> WC -> DOM.
+        """Cherche un contrôle de plusieurs façons, dans l'ordre, et rend le sélecteur de la première
+        qui réussit.
 
-        Le pattern d'auto-réparation des localisateurs (jamais silencieux) : on
-        essaie chaque forme de sélecteur fournie, dans l'ordre de stabilité
-        décroissante, avec ``attempt_timeout`` par tentative. Si un repli
-        aboutit, un WARNING journalise quel localisateur primaire a dérivé : le
-        test passe, la dérive est visible et corrigeable dans ``resources/``
-        (et consignée dans le journal de télémétrie si ``SAPFX_HEALING_LOG``
-        est défini, voir ``sapfx_common.healing_telemetry``). Par exemple :
+        Sert à garder un test utilisable quand une mise à jour de l'application change la
+        description d'un contrôle. La première forme donnée est la principale ; les autres sont des
+        secours. Quand un secours a servi, le journal porte un avertissement qui nomme la forme
+        principale à corriger : le test reste vert, la correction reste à faire. Les formes sont
+        essayées dans l'ordre de la liste.
 
-        | ${sel}=    `Resolve Ui5 With Fallback`
-        | ...    controlType=Button    properties={'text': 'Commander'}
-        | ...    xpath=//Dialog//Button[2]
-        | ...    sid=wnd[0]/tbar[1]/btn[8]
-        | ...    wc={'tag': 'Button', 'text': 'Commander'}
+        Arguments :
+        - ``selector_parts`` : la description habituelle, en arguments nommés : ``controlType=``,
+          ``properties=``, ``idSuffix=``... (voir `Désigner un contrôle UI5`).
+        - ``xpath`` : un chemin dans l'arbre des contrôles, comme pour `Resolve Ui5 By Xpath`.
+        - ``sid`` : un identifiant SAP GUI, pour le WebGUI, comme pour `Click Sid`.
+        - ``wc`` : un dictionnaire de critères UI5 Web Components, ``{'tag': 'Button', 'text':
+          'Commander'}``.
+        - ``dom`` : un dictionnaire de critères HTML, ``{'role': 'button', 'name': 'Commander'}``.
+        - ``attempt_timeout`` : combien de temps essayer chaque forme, ``3s`` par défaut.
 
-        ``wc=`` (dict ou littéral de dict) est le repli Web Components
-        (`Resolve Wc Control`), pour une app re-plateformée en UI5 Web
-        Components dont le registre UI5 a disparu. ``dom=`` (dict ou littéral
-        de dict, clés de `Resolve Dom Element`) est le DERNIER repli : le
-        moteur DOM générique, pour une zone re-plateformée hors de tout cadre
-        SAP (widget React/Angular…). Échoue (avec le détail par moteur) si
-        aucune forme ne résout. Au moins une forme (rôle, ``xpath=``,
-        ``sid=``, ``wc=`` ou ``dom=``) est requise.
-
-        Une réparation ne retient qu'un contrôle UNIQUE : une forme de repli qui
-        en désigne plusieurs est refusée (« ambiguous repair », les premiers
-        nommés) et la chaîne passe à la suivante. Jusqu'au 2026-11-18 elle
-        retenait le premier en silence : mesuré sur l'aperçu Fiori Elements des
-        voyages d'a4h, un repli ``//Button`` « réparait » le bouton Go vers le
-        sélecteur de variante (fiche scénario 171). Le
-        WARNING et la ligne du journal (``resolved``) nomment le contrôle retenu.
+        Rend un texte, à donner à un keyword de la bibliothèque Browser, ``Click`` par exemple. Un
+        secours qui désigne plusieurs contrôles est refusé, faute de savoir lequel est le bon ; la
+        forme principale, elle, prend le premier. Échoue quand aucune forme n'aboutit, en donnant la
+        raison de chacune, et quand aucune n'est donnée.
 
         Exemple :
         | ${selector}=    `Resolve Ui5 With Fallback`    idSuffix=listReportFilter-btnBasicSearch
         | ...    xpath=//SearchField[1]    attempt_timeout=10s
         | Should Start With    ${selector}    css=
         """
+        # une forme de secours qui désigne plusieurs contrôles est refusée, parce que retenir le
+        # premier avait « réparé » un bouton Go vers un autre bouton, en silence (``//Button``).
         # Chaque tentative : (description, résolution -> liste des correspondances,
         # choix -> sélecteur). Une REPARATION (tentative de repli) qui trouve plusieurs
         # contrôles est refusée : retenir le premier cliquerait peut-être ailleurs.
@@ -406,7 +306,7 @@ class LocatorKeywords:
                              lambda ids: self._pick(ids, 0, str(selector))))
         if xpath:
             attempts.append(("xpath %s" % xpath,
-                             lambda: self._resolve(RESOLVE_XPATH_JS, xpath, xpath,
+                             lambda: self._resolve(RESOLVE_XPATH_JS, known_attributes_only(xpath), xpath,
                                                    timeout=attempt_timeout),
                              lambda ids: self._pick(ids, 0, "xpath %s" % xpath)))
         if sid:

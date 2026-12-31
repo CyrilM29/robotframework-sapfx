@@ -30,10 +30,12 @@ INACTIVE = "inactive"
 UNREADABLE = "unreadable"
 INCONSISTENT = "inconsistent"
 
-# Types pleins qui distinguent les deux mises en page (relevés en 1.120 pour
-# la branche classique ; la classe de section de la branche espaces est vue
-# CHARGEABLE dans ce runtime, jamais vue rendue sur le banc).
+# Types pleins qui distinguent les deux mises en page. L'accueil classique rend
+# les deux premiers en 1.120 et le conteneur de groupes SEUL en 1.71 (relevé sur
+# S/4HANA 1909 le 2026-12-28) ; une page d'espace n'en rend aucun (1.120, le
+# 2026-11-23).
 CLASSIC_HOME_TYPE = "sap.ushell.components.homepage.DashboardContent"
+CLASSIC_GROUPS_CONTAINER_TYPE = "sap.ushell.ui.launchpad.DashboardGroupsContainer"
 CLASSIC_GROUP_TYPE = "sap.ushell.ui.launchpad.TileContainer"
 SPACES_SECTION_TYPE = "sap.ushell.ui.launchpad.Section"
 
@@ -122,7 +124,7 @@ def classify_rendered(types: Optional[Dict[str, int]],
                 "reason": "l'écran courant (%s) n'est pas l'accueil" % (location or "?")}
     counts = {str(k): int(v) for k, v in (types or {}).items()}
     total = sum(counts.values())
-    home = counts.get(CLASSIC_HOME_TYPE, 0)
+    home = max(counts.get(CLASSIC_HOME_TYPE, 0), counts.get(CLASSIC_GROUPS_CONTAINER_TYPE, 0))
     groups = counts.get(CLASSIC_GROUP_TYPE, 0)
     sections = counts.get(SPACES_SECTION_TYPE, 0)
     base = {"controls": total, "classic_home": home, "groups": groups,

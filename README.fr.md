@@ -55,6 +55,8 @@ une et documentées sur leur propre page de la référence des keywords :
 des artefacts JSON déterministes, et `sapfx_common.rap_preview` construit le
 chemin de l'aperçu Fiori Elements d'un service RAP.
 
+🌐 **[Page du projet SAPFX](https://www.aicabra.com/sapfx.html)** sur AI Cabra.
+
 📖 **[Documentation des keywords](https://cyrilm29.github.io/robotframework-sapfx/)**
 (en anglais) : une page de référence par bibliothèque et une pour les modules
 de `sapfx_common`, chaque keyword avec ses arguments ; chaque keyword des trois
@@ -92,6 +94,38 @@ Les systèmes SAP encore accessibles gratuitement pour s'exercer (SAP a arrêté
 l'image Docker ABAP Platform Trial), ainsi que les prérequis côté SAP, sont
 décrits dans [docs/testing-without-sap.fr.md](docs/testing-without-sap.fr.md).
 
+**Depuis la 0.8.8 ou une version antérieure** : deux mots de passe pouvaient se
+montrer là où ils ne devaient pas, et la 0.8.9 ferme les deux.
+
+- Sur une page qui reprend le focus pendant son chargement, comme la page de
+  connexion d'un système ABAP, un mot de passe saisi par
+  `Log In Via Identity Provider`, `Fill Ui5 Input`, `Fill Dom Input`,
+  `Fill Wc Input` ou `Fill Sid Input` pouvait arriver dans un autre champ,
+  visible à l'écran et sur une capture.
+- Le mot de passe d'un SAProuter porté par une chaîne de connexion (`/P/...`)
+  était répété par `Open Connection By String` quand il échouait, et par
+  `Get Open Sap Gui Connections` et `Sap Gui Should Have No Open Connection`.
+
+Si c'est votre cas, cherchez le mot de passe dans vos anciennes captures, vos
+`output.xml` et vos `log.html`, et changez-le s'ils ont été partagés.
+
+Cette version fait aussi échouer, en disant pourquoi, beaucoup de keywords qui
+donnaient une réponse fausse sans rien dire : une suite verte pour une mauvaise
+raison peut devenir rouge. Les changements que vous avez le plus de chances de
+rencontrer :
+
+- `Status Message Should Be Success` échoue sur une barre de statut vide, et
+  `User Should Not Be Authorized` sur un champ d'autorisation mal orthographié.
+- `Read Abap List` rend toute la liste, et non la seule page affichée, et
+  `Read Ui5 Table` ne décale plus les valeurs quand une colonne est masquée.
+- `Wait Until Api Available` s'arrête à la première connexion refusée :
+  réessayer pouvait verrouiller le compte SAP.
+- Les keywords de job de fond jugent le mandant de la connexion (`client=*`
+  pour tous).
+- `tag=` désigne un seul UI5 Web Component, et non plus toute sa famille : un
+  compte peut baisser.
+- `Run Transaction` refuse un code qui commence par `/o`.
+
 **Depuis la 0.8.7 ou une version antérieure** : `Log In Via Identity Provider`,
 `Fill Ui5 Input`, `Fill Dom Input` et `Fill Wc Input` écrivaient en clair dans
 `output.xml` la valeur saisie, même donnée comme un `Secret`. La 0.8.8 ne le
@@ -127,9 +161,7 @@ Read The Clients Table In SE16
     Open Sap Logon
     Connect To Session With Retry
     Open Connection    ${CONNECTION}
-    Input Text        wnd[0]/usr/txtRSYST-BNAME    ${USER}
-    Input Password    wnd[0]/usr/pwdRSYST-BCODE    ${PASSWORD}
-    Send Vkey    0
+    Log In To Sap    ${USER}    ${PASSWORD}
     Scripting Should Be Fully Enabled
     Use ALV Grid In Data Browser
     Input Text    wnd[0]/usr/ctxtDATABROWSE-TABLENAME    T000
@@ -186,7 +218,12 @@ Count The Products
 - **Une vraie synchronisation**, jamais d'attente fixe : `Wait Until Busy Done`,
   `Wait Until Element Present` (SAP GUI), `Wait For Ui5 Idle` (réseau,
   indicateurs d'occupation et période de calme continue, sur les pages UI5 et
-  non UI5).
+  non UI5). L'état qu'un test attend a son keyword, sans boucle de reprise : un
+  popup ouvert ou fermé (`Wait For Ui5 Popup`), un contrôle parti
+  (`Ui5 Control Should Not Be Visible`), un toast, un thème, l'écran SAP GUI
+  attendu (`Current Screen Should Be`), les lignes qu'une mise à jour asynchrone
+  écrit (`Wait For Rfc Table Rows`, `Wait For Odata Entities`). Une page
+  illisible n'est jamais prise pour une absence.
 - **Des assertions indépendantes de la langue** : `Run Transaction` compare
   la transaction réellement active à celle demandée, jamais un texte
   traduit ; `Get Status Message Identity` lit la classe, le type et le numéro
@@ -197,14 +234,39 @@ Count The Products
   (`Element Should Be Changeable`), jamais sur son titre traduit.
 - **Des tableaux lus comme des données** : grilles ALV par titre de colonne
   (`Read Grid`, `Read Full Grid`, `Get Grid Column Titles`), table controls,
-  arbres, listes ABAP classiques, tables UI5 et grilles SAP GUI for HTML ; un
+  arbres, listes ABAP classiques, tables UI5 et grilles SAP GUI for HTML, lues
+  jusqu'à la dernière ligne par `Read Full Ui5 Table` et `Read Full Webgui Grid` ; un
   seul contrat d'extraction pour tous les canaux, qui refuse une lecture
   partielle au lieu de la faire passer pour complète, et cinq formats d'export
   (CSV, JSON Lines, XLSX, SVG, Parquet).
-- **Des localisateurs humains** (SAP GUI) : `Fill Field By Label`,
+- **La bonne ligne, par une valeur qu'elle porte** : `Find Row By Column Value`
+  (SAP GUI), `Click Ui5 Table Row` (SAP Fiori) et `Double Click Webgui Grid Row`
+  (une transaction classique dans le navigateur) descendent jusqu'à elle, où
+  qu'un tri ou une nouvelle entrée l'ait déplacée.
+- **Des localisateurs humains** : sur SAP GUI, `Fill Field By Label`,
   `Click Button By Label`, `Read Field By Label`, par libellé visible et
-  géométrie ; une ambiguïté est toujours remontée avec ses candidats, jamais
-  tranchée par un premier résultat silencieux.
+  géométrie ; sur SAP Fiori, `label=` dans tout keyword qui prend un sélecteur
+  de contrôle (`Click Ui5 Control    label=Go`). Une ambiguïté est toujours
+  remontée avec ses candidats, jamais tranchée par un premier résultat
+  silencieux.
+- **Un écran entier en un appel** : `Fill Screen Fields`
+  (SAP GUI), `Fill Ui5 Fields` (SAP Fiori) et `Fill Webgui Fields` (une
+  transaction classique dans le navigateur) prennent des couples
+  `Libellé=valeur`, dates, cases et listes comprises ; `Read ...` et
+  `... Should Be` font le reste. `Fill Table Control Rows` (SAP GUI) et
+  `Add Ui5 Table Rows` (SAP Fiori) ajoutent les postes d'une commande, ligne
+  après ligne, par titre de colonne. `Pick F4 Value`, `Pick Ui5 Value Help` et
+  `Pick Webgui F4 Value` choisissent une valeur dans l'aide à la saisie d'un
+  champ.
+- **Un choix par sa clé, la même dans toutes les langues** :
+  `Select Combo Box Entry By Key` (SAP GUI), `Select Ui5 Dropdown Entry By Key`
+  et `Select Ui5 Tab By Key` (SAP Fiori) ; `Set Ui5 Checked State` met une case
+  ou un interrupteur dans l'état voulu.
+- **Les transactions classiques dans le navigateur** (SAP GUI for HTML) :
+  `Run Webgui Transaction` change de transaction dans la session ouverte,
+  `Webgui Status Message Should Be` juge le message par son type,
+  `Send Webgui Vkey` échoue quand la page ne transmet pas la touche à SAP, et
+  `Log Off Webgui Session` termine la session.
 - **Cinq moteurs de résolution côté web** : UI5 `role` et `xpath`
   hiérarchique (`//Table//Button[@text='Edit']`), `sid` pour SAP GUI for HTML,
   `wc` pour les pages UI5 Web Components sans runtime classique, et `dom` (rôle
@@ -242,7 +304,10 @@ Count The Products
   certificat TLS que STRUST déclare confronté à celui que l'ICM sert, et la
   nature d'un service OData (RAP, BOPF, Gateway ou CAP) prouvée par son
   `$metadata` (`Get Odata Service Nature`).
-- **Plusieurs sessions SAP GUI** par alias dans une même suite, la navigation
+- **Plusieurs sessions SAP GUI** par alias dans une même suite (`Log In To Sap`
+  garde les autres connexions de l'utilisateur sauf demande contraire,
+  `Close Sap Gui Connection` ferme une connexion et vérifie qu'elle a disparu),
+  la navigation
   dans le launchpad SAP Fiori par intent et la connexion par un fournisseur
   d'identité, les compteurs de tuiles lus comme des nombres
   (`Get Flp Tile Counter`), le mode Espaces et Pages lu de trois façons
@@ -275,8 +340,11 @@ quelques-unes à chaque version.
 Désormais, un keyword public ne quitte la bibliothèque libre qu'après un avis
 de dépréciation : sa documentation commence par *DEPRECATED* et nomme son
 remplaçant (Robot Framework avertit alors à chaque appel), ce README le cite,
-et il n'est retiré qu'au plus tôt deux versions et 90 jours plus tard. Aucun
-keyword n'est déprécié aujourd'hui.
+et il n'est retiré qu'au plus tôt deux versions et 90 jours plus tard.
+
+Déprécié aujourd'hui, depuis la version 0.8.6 : `Lookup Business Term` dans les
+trois bibliothèques. Importer `Library    sapfx_common.vocabulary` et appeler le
+keyword du même nom qui s'y trouve : mêmes arguments, même résultat.
 
 ## Au-delà du test
 

@@ -39,15 +39,25 @@ class TlsPostureKeywords(RfcGatewayKeywords):
     """Mixin de :class:`SapApiLibrary` : certificat STRUST, services ICM, fil TLS."""
 
     def list_strust_identities(self, alias: str = "default") -> list[dict[str, str]]:
-        """Liste les identités du magasin STRUST par RFC
-        (``SSFR_GET_ALL_STRUST_IDENTITIES``) : ``{identity, context,
-        application, tree_key, description}``, dans l'ordre de l'arbre de
-        STRUST. ``identity`` (``SSLS/DFAULT``) est ce que prennent les autres
-        keywords ; ``tree_key`` (``SSLSDFAULT``) est la clé du nœud dans l'arbre
-        de l'écran. Un message bloquant du module fait échouer en le nommant.
+        """Donne les emplacements de certificats que le système SAP connaît, ceux de la transaction
+        STRUST.
 
-        Une identité LISTÉE n'a pas forcément de PSE : la liste vient de la
-        configuration, le PSE de la base (`Strust Identity Exists`).
+        STRUST range les certificats du système dans des *PSE*, des coffres qui contiennent une clé
+        privée et son certificat. Chacun a une identité, ``SSLS/DFAULT`` par exemple pour le
+        certificat que le serveur présente en HTTPS. Les autres keywords STRUST demandent cette
+        identité.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend une liste de dictionnaires, dans l'ordre de l'écran :
+        - ``identity`` : ``SSLS/DFAULT``, la forme à donner aux autres keywords ;
+        - ``context`` et ``application`` : ses deux moitiés ;
+        - ``tree_key`` : la même identité sans la barre, ``SSLSDFAULT`` ;
+        - ``description`` : son libellé.
+
+        Une identité de la liste n'a pas forcément de certificat : `Strust Identity Exists` le dit.
+        Échoue quand SAP refuse la lecture, en donnant l'identité du message.
 
         Exemple :
         | ${identities}=    `List Strust Identities`    alias=tls12
@@ -71,10 +81,21 @@ class TlsPostureKeywords(RfcGatewayKeywords):
         return name, bytes(der), tls.bapiret_errors(result.get("ET_BAPIRET2"))
 
     def strust_identity_exists(self, identity: str, alias: str = "default") -> bool:
-        """Vrai si l'identité STRUST ``identity`` (``SSLS/DFAULT`` ou la clé
-        d'arbre ``SSLSDFAULT``) porte un certificat propre en base, faux si le
-        module répond qu'elle n'a pas de PSE (``1S/E/406``). Ne fait jamais
-        échouer pour cette absence ; tout autre refus du module, si.
+        """Dit si une identité de STRUST possède un certificat.
+
+        STRUST, la transaction SAP des certificats, affiche des emplacements dont certains sont
+        vides. Pour les lister, prendre `List Strust Identities` ; pour lire le certificat, `Get
+        Strust Own Certificate`.
+
+        Arguments :
+        - ``identity`` : l'identité, ``SSLS/DFAULT`` ou ``SSLSDFAULT``.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend ``True`` ou ``False``. Un ``True`` ne dit rien de l'échéance du certificat ni de son
+        usage, seulement qu'il y en a un.
+
+        Échoue quand SAP refuse la lecture pour une autre raison, un droit absent par exemple, et
+        quand l'identité n'a pas la bonne forme : quatre lettres, puis un nom.
 
         Exemple :
         | ${exists}=    `Strust Identity Exists`    SSLS/ANONYM    alias=tls12
@@ -89,21 +110,29 @@ class TlsPostureKeywords(RfcGatewayKeywords):
         return bool(der)
 
     def get_strust_own_certificate(self, identity: str, alias: str = "default") -> dict[str, Any]:
-        """Lit le *certificat propre* d'une identité STRUST par RFC et rend
-        ``{identity, subject, issuer, self_signed, serial, valid_from,
-        valid_to, valid_from_raw, valid_to_raw, algorithm, der_sha256,
-        der_sha1, der_length}``. ``der_sha1`` est l'empreinte que STRUST
-        AFFICHE (« Checksum (SHA1) », en hexadécimal à deux-points) : elle
-        relie l'écran au certificat lu par RFC. ``valid_from`` et ``valid_to`` sont en ISO UTC, lus en temps
-        ASN.1 (``20380101000001Z``) : ni la langue ni le format de date de
-        l'utilisateur n'y entrent, à l'inverse de l'écran de STRUST.
+        """Lit le certificat qu'une identité de STRUST présente aux autres, avec ses dates.
 
-        ``identity`` : ``SSLS/DFAULT`` (le PSE « SSL server Standard ») ou la
-        clé d'arbre ``SSLSDFAULT``. Une identité sans PSE (``1S/E/406``), un DER
-        vide ou une analyse sans dates lèvent ``StrustIdentityNotFoundError``
-        en nommant la cause et les identités existantes : ce keyword ne rend
-        jamais une fiche aux dates vides, qu'une garde d'échéance lirait comme
-        un certificat sans problème.
+        STRUST est la transaction SAP des certificats. Pour juger directement l'échéance, prendre
+        `Strust Certificate Should Be Valid`.
+
+        Arguments :
+        - ``identity`` : l'identité, ``SSLS/DFAULT`` pour le certificat HTTPS habituel du serveur.
+          `List Strust Identities` donne les autres.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire :
+        - ``subject`` et ``issuer`` : à qui le certificat appartient, qui l'a signé ;
+        - ``self_signed`` : ``True`` quand ce sont les mêmes ;
+        - ``valid_from`` et ``valid_to`` : les dates, en temps universel (UTC), la même forme pour
+          tous les utilisateurs ;
+        - ``valid_from_raw`` et ``valid_to_raw`` : les mêmes, comme SAP les écrit
+          (``20380101000001Z``) ;
+        - ``der_sha256`` : son empreinte, à comparer à celle de `Get Served Tls Certificate` ;
+        - ``der_sha1`` : l'empreinte que STRUST affiche, sans ses deux-points ;
+        - ``identity``, ``serial``, ``algorithm`` et ``der_length``.
+
+        Échoue quand l'identité n'a pas de certificat, en citant celles du système, et quand le
+        certificat est illisible.
 
         Exemple :
         | ${cert}=    `Get Strust Own Certificate`    SSLS/DFAULT    alias=tls12
@@ -129,12 +158,30 @@ class TlsPostureKeywords(RfcGatewayKeywords):
     def get_certificate_expiry_verdict(self, valid_to: str, valid_from: Optional[str] = None,
                                        warning_days: int = 30,
                                        now: Optional[str] = None) -> dict[str, Any]:
-        """Rend le verdict d'échéance d'un certificat SANS échouer :
-        ``{verdict, valid_to, valid_from, now, days_remaining, warning_days}``,
-        ``verdict`` valant ``valid``, ``expiring``, ``expired``,
-        ``not_yet_valid`` ou ``unknown``. Pour éprouver une garde à un instant
-        donné et asserter le verdict EXACT ; la garde elle-même est
-        `Certificate Expiry Should Be Valid`.
+        """Dit si un certificat est encore valide, à partir de ses dates, sans faire échouer le test.
+
+        Rien n'est lu dans SAP : le keyword calcule. Il sert surtout à éprouver un seuil d'alerte à
+        une date choisie. Pour faire échouer le test sur un certificat périmé, prendre `Certificate
+        Expiry Should Be Valid`.
+
+        Arguments :
+        - ``valid_to`` : la date de fin, comme SAP l'écrit (``20380101000001Z``) ou en ISO
+          (``AAAA-MM-JJ``).
+        - ``valid_from`` : la date de début. Sans elle, un certificat qui n'est pas encore valide
+          passe pour valide.
+        - ``warning_days`` : à combien de jours de la fin donner l'alerte (30 par défaut).
+        - ``now`` : la date à laquelle juger, en ISO. Sans elle, l'heure du poste qui lance le test.
+
+        Rend un dictionnaire : ``verdict``, ``days_remaining`` (un nombre de jours, négatif une fois
+        la date passée), ``valid_to``, ``valid_from``, ``now`` et ``warning_days``. ``verdict`` vaut
+        :
+        - ``valid`` ;
+        - ``expiring`` : il reste moins de ``warning_days`` jours ;
+        - ``expired`` : la date est passée ;
+        - ``not_yet_valid`` : la date de début est à venir ;
+        - ``unknown`` : ``valid_to`` est vide.
+
+        Échoue quand une date est illisible ou ``warning_days`` négatif.
 
         Exemple :
         | ${verdict}=    `Get Certificate Expiry Verdict`    20380101000001Z    valid_from=20170404065301Z    warning_days=30    now=2037-12-02T00:00:01Z
@@ -147,15 +194,26 @@ class TlsPostureKeywords(RfcGatewayKeywords):
     def certificate_expiry_should_be_valid(self, valid_to: str, valid_from: Optional[str] = None,
                                            warning_days: int = 30, now: Optional[str] = None,
                                            subject: str = "le certificat") -> dict[str, Any]:
-        """Juge une échéance de certificat et échoue sauf verdict ``valid`` :
-        ``expired``, ``expiring`` (moins de ``warning_days`` jours),
-        ``not_yet_valid`` et ``unknown`` (échéance absente) échouent en nommant
-        l'échéance MESURÉE, l'instant de référence et le seuil. Rend le verdict
-        (``days_remaining`` compris).
+        """Vérifie qu'un certificat est valide et qu'il le reste assez longtemps.
 
-        Dates en temps ASN.1 (``20380101000001Z``) ou ISO. ``now`` (ISO) fixe
-        l'instant de référence : c'est ainsi qu'on voit la garde MORDRE sans
-        toucher au certificat (``now=2038-01-02`` rend ``expired``).
+        Le keyword juge des dates qu'on lui donne. Pour un certificat rangé dans STRUST, `Strust
+        Certificate Should Be Valid` lit et juge d'un coup ; pour connaître l'état sans échouer,
+        prendre `Get Certificate Expiry Verdict`.
+
+        Arguments :
+        - ``valid_to`` : la date de fin, comme SAP l'écrit (``20380101000001Z``) ou en ISO
+          (``AAAA-MM-JJ``).
+        - ``valid_from`` : la date de début. Sans elle, un certificat qui n'est pas encore valide
+          passe pour valide.
+        - ``warning_days`` : combien de jours le certificat doit encore durer (30 par défaut).
+        - ``now`` : la date à laquelle juger, en ISO. Sans elle, l'heure du poste qui lance le test.
+          Une date après la fin montre que la vérification sait échouer.
+        - ``subject`` : comment nommer le certificat dans le message d'échec.
+
+        Rend le dictionnaire de `Get Certificate Expiry Verdict`, dont ``days_remaining``.
+
+        Échoue quand le certificat est périmé, bientôt périmé ou pas encore valide, en donnant
+        l'échéance, la date du jugement et le seuil. Une date de fin vide échoue aussi.
 
         Exemple :
         | ${verdict}=    `Certificate Expiry Should Be Valid`    20380101000001Z    valid_from=20170404065301Z    warning_days=30
@@ -170,11 +228,27 @@ class TlsPostureKeywords(RfcGatewayKeywords):
     def strust_certificate_should_be_valid(self, identity: str, warning_days: int = 30,
                                            now: Optional[str] = None,
                                            alias: str = "default") -> dict[str, Any]:
-        """Lit le certificat propre de l'identité STRUST ``identity`` par RFC
-        (`Get Strust Own Certificate`) et échoue sauf s'il est valide au moins
-        ``warning_days`` jours encore, en nommant l'identité, l'échéance
-        mesurée et le seuil. Rend ``{certificate, verdict}``. Une identité sans
-        certificat échoue aussi (jamais un « valide » faute de date).
+        """Vérifie que le certificat d'une identité de STRUST est valide et le reste assez longtemps.
+
+        STRUST est la transaction SAP des certificats. Un certificat HTTPS périmé coupe les
+        navigateurs et les systèmes partenaires : ce test prévient avant. Il juge le certificat
+        rangé dans STRUST ; `Get Served Tls Certificate` montre celui que le serveur présente
+        réellement.
+
+        Arguments :
+        - ``identity`` : l'identité, ``SSLS/DFAULT`` pour le certificat HTTPS habituel du serveur.
+          `List Strust Identities` donne les autres.
+        - ``warning_days`` : combien de jours le certificat doit encore durer (30 par défaut).
+        - ``now`` : la date à laquelle juger, en ISO (``AAAA-MM-JJ``). Sans elle, l'heure du poste
+          qui lance le test.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire à deux clés : ``certificate``, celui de `Get Strust Own Certificate`,
+        et ``verdict``, celui de `Get Certificate Expiry Verdict`. Les jours restants se lisent donc
+        dans ``${checked}[verdict][days_remaining]``.
+
+        Échoue quand le certificat est périmé, bientôt périmé ou pas encore valide, avec l'échéance
+        et le seuil, et quand l'identité n'a pas de certificat.
 
         Exemple :
         | ${checked}=    `Strust Certificate Should Be Valid`    SSLS/DFAULT    warning_days=30    alias=tls12
@@ -188,16 +262,24 @@ class TlsPostureKeywords(RfcGatewayKeywords):
         return {"certificate": certificate, "verdict": verdict}
 
     def read_icm_services(self, alias: str = "default") -> dict[str, Any]:
-        """Lit les services de l'ICM par RFC (``ICM_GET_INFO``) et rend
-        ``{status_code, services}``, chaque service ``{protocol,
-        protocol_code, port, host, active, keep_alive, processing_timeout,
-        external_bind}``. Le protocole est nommé par la carte relevée
-        (1 HTTP, 2 HTTPS, 4 SMTP) ; un code inconnu rend ``unmapped``.
+        """Donne les ports que le serveur SAP ouvre pour HTTP, HTTPS et SMTP, avec leur état.
 
-        Le port est celui que l'ICM DÉCLARE dans le conteneur ou le serveur :
-        une publication sur un autre port de l'hôte (50101 pour 50001 sur le
-        banc) n'y apparaît pas. Ce que SMICM affiche, l'état actif compris, que
-        l'écran ne rend que par une icône.
+        L'ICM est le composant d'un système ABAP qui reçoit ces requêtes ; la transaction ``SMICM``
+        affiche la même liste. Pour vérifier un seul port, prendre `Icm Service Should Be Active`.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``status_code``, l'état de l'ICM tel que SAP le code, et
+        ``services``, une liste de dictionnaires :
+        - ``protocol`` : ``HTTP``, ``HTTPS``, ``SMTP``, ou ``unmapped`` pour un autre, dont
+          ``protocol_code`` donne le numéro ;
+        - ``port`` : le port, en texte (``0`` quand le service n'en a pas) ;
+        - ``active`` : ``True`` ou ``False`` ;
+        - ``host``, ``keep_alive``, ``processing_timeout`` et ``external_bind``.
+
+        Le port est celui que SAP connaît. Quand un conteneur ou un relais le publie sous un autre
+        numéro, ce numéro n'apparaît pas ici.
 
         Exemple :
         | ${icm}=    `Read Icm Services`    alias=tls12
@@ -208,13 +290,24 @@ class TlsPostureKeywords(RfcGatewayKeywords):
 
     def icm_service_should_be_active(self, protocol: str, port: Optional[str] = None,
                                      alias: str = "default") -> dict[str, Any]:
-        """Échoue sauf si l'ICM déclare un service ``protocol`` (``HTTPS``...)
-        ACTIF sur ``port`` (tout port sans lui), en distinguant le service
-        déclaré mais INACTIF du service ABSENT, et en listant tous les services
-        avec leur état. Rend le service trouvé.
+        """Vérifie que le serveur SAP écoute en HTTP, HTTPS ou SMTP, sur un port donné au besoin.
 
-        ``port`` est le port de l'ICM, pas sa publication sur l'hôte : sur le
-        banc, ``HTTPS 50101`` est ABSENT de l'ICM, qui sert 50001.
+        La réponse vient de l'ICM, le composant d'un système ABAP qui reçoit ces requêtes. Pour voir
+        toute la liste, prendre `Read Icm Services`.
+
+        Arguments :
+        - ``protocol`` : ``HTTP``, ``HTTPS`` ou ``SMTP``.
+        - ``port`` : le port attendu, ``50001`` par exemple. Sans lui, n'importe quel port convient.
+          Donner celui que SAP connaît, même si un conteneur ou un relais le publie sous un autre
+          numéro.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend le service trouvé, un dictionnaire comme ceux de `Read Icm Services`. Quand plusieurs
+        conviennent, c'est le premier qui est actif.
+
+        Échoue dans deux cas, que le message distingue : le service est déclaré mais éteint, ou il
+        n'est pas déclaré du tout. Les services du système y sont listés avec leur état. Un service
+        actif prouve que SAP écoute ; un pare-feu peut encore bloquer le port.
 
         Exemple :
         | ${service}=    `Icm Service Should Be Active`    HTTPS    port=50001    alias=tls12
@@ -229,15 +322,27 @@ class TlsPostureKeywords(RfcGatewayKeywords):
 
     def get_served_tls_certificate(self, host: str, port: Any, server_name: Optional[str] = None,
                                    timeout: str = "10s") -> dict[str, Any]:
-        """Établit une poignée de main TLS avec l'hôte ``host`` sur le port ``port`` et rend le
-        certificat que le serveur PRÉSENTE : ``{host, port, der_sha256,
-        der_length, tls_version, cipher}``. Aucun identifiant n'est envoyé,
-        aucune requête HTTP n'est faite ; la chaîne n'est PAS vérifiée (le but
-        est d'observer le certificat, auto-signé compris, pas de s'y fier).
+        """Se connecte à un port HTTPS et rend l'empreinte du certificat que le serveur présente.
 
-        Comparer ``der_sha256`` à celui de `Get Strust Own Certificate` dit si
-        le certificat servi est celui que STRUST déclare. Connexion refusée,
-        délai dépassé et port sans TLS échouent chacun en le nommant.
+        Comparée à celle de `Get Strust Own Certificate`, l'empreinte dit si le serveur utilise bien
+        le certificat rangé dans STRUST. Aucune session n'est nécessaire, et aucun identifiant n'est
+        envoyé.
+
+        Arguments :
+        - ``host`` : le nom du serveur seul, ``my-sap-host``, sans ``https://``.
+        - ``port`` : le port HTTPS, tel qu'on le joint depuis le poste du test.
+        - ``server_name`` : le nom à demander, quand un même port sert plusieurs certificats. Sans
+          lui, ``host``.
+        - ``timeout`` : combien de temps attendre au plus, 10 secondes par défaut.
+
+        Rend un dictionnaire : ``der_sha256`` (l'empreinte), ``der_length``, ``tls_version`` et
+        ``cipher`` (la version et la suite de chiffrement employées), ``host`` et ``port``.
+
+        Le certificat est lu sans être jugé : un certificat périmé ou auto-signé passe. Pour
+        l'échéance, prendre `Strust Certificate Should Be Valid`.
+
+        Échoue en donnant la cause : rien n'écoute sur ce port, délai dépassé, port qui ne parle pas
+        TLS ou refuse l'échange, serveur introuvable.
 
         Exemple :
         | ${served}=    `Get Served Tls Certificate`    localhost    50001

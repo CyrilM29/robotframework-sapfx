@@ -11,7 +11,7 @@ d'une ligne absolue. Le pilotage COM vit dans le mixin.
 """
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 def unique_titles(raw_titles: Sequence[str]) -> list[str]:
@@ -128,6 +128,33 @@ def window_for_row(row: int, total_rows: int, visible_rows: int) -> tuple[int, i
     max_position = max(0, total_rows - visible_rows)
     position = min(row - (row % visible_rows), max_position)
     return position, row - position
+
+
+def as_entry_rows(rows: Any, *, first_filled: bool = True) -> list[dict[str, Any]]:
+    """Les lignes à saisir : une liste de dictionnaires (colonne, valeur), ou un seul dictionnaire.
+    ``first_filled`` refuse une première valeur vide : dans un tableau SAP GUI, c'est elle qui dit
+    qu'une ligne est remplie."""
+    given = [rows] if hasattr(rows, "items") else rows
+    if not isinstance(given, (list, tuple)) or not given:
+        raise ValueError("Les lignes se donnent dans une liste de dictionnaires, un par ligne (titre de "
+                         "colonne et valeur) ; reçu : %r." % (rows,))
+    wanted = []
+    for number, row in enumerate(given, 1):
+        if not hasattr(row, "items") or not row:
+            raise ValueError("La ligne %d n'est pas un dictionnaire (titre de colonne et valeur) : %r."
+                             % (number, row))
+        values = {str(title): value for title, value in row.items()}
+        first = next(iter(values))
+        if first_filled and (values[first] is None or not str(values[first]).strip()):
+            raise ValueError("La ligne %d commence par la colonne '%s', vide : commencer par une colonne "
+                             "que toute ligne remplie porte." % (number, first))
+        wanted.append(values)
+    return wanted
+
+
+def described_row(values: Mapping[str, Any]) -> str:
+    """Une ligne à saisir, écrite pour un message d'échec."""
+    return ", ".join("%s=%s" % (title, value) for title, value in values.items())
 
 
 def drop_trailing_blank_rows(rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:

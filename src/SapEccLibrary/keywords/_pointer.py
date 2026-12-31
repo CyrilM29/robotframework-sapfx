@@ -44,12 +44,22 @@ class PointerKeywords:
         session: Any
 
     def get_element_screen_region(self, element_id: GuiElementIdInput):
-        """Région *écran* (pixels physiques) d'un élément : dict ``left`` /
-        ``top`` / ``width`` / ``height``, les propriétés ``ScreenLeft`` /
-        ``ScreenTop`` de l'API (position absolue à l'écran, pas relative à la
-        fenêtre). C'est la moitié « perception » du repli coordonnées : un
-        agent la croise avec la capture d'écran pour choisir un point dans une
-        zone opaque.
+        """Donne la position et la taille d'un élément SAP GUI, en pixels de l'écran du poste.
+
+        Sert à situer une zone sur une image du bureau, ou à calculer un point pour un outil qui
+        travaille en coordonnées. Pour cliquer à un endroit précis d'un élément, `Click Element At
+        Offset` fait le calcul lui-même. Un test ordinaire n'en a pas besoin : `Click Element`
+        s'adresse à l'élément par son identifiant.
+
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+
+        Rend un dictionnaire de nombres : ``left`` et ``top``, le coin en haut à gauche, compté
+        depuis le bord de l'écran du poste et non de la fenêtre SAP ; ``width`` et ``height``, la
+        largeur et la hauteur.
+
+        Ces nombres changent dès que la fenêtre bouge ou change de taille : les lire juste avant de
+        s'en servir. Échoue quand l'élément n'est pas à l'écran.
 
         Exemple :
         | ${region}=    `Get Element Screen Region`    wnd[0]/usr/cntlGRID1/shellcont/shell
@@ -69,18 +79,28 @@ class PointerKeywords:
 
     def click_element_at_offset(self, element_id: GuiElementIdInput, x_pct: float = 0.5, y_pct: float = 0.5,
                                 button: Literal["left", "right", "double"] = "left", focus: bool = True):
-        """Clic *matériel* à une position relative DANS un élément, le repli
-        pour les zones que l'API ne scripte pas (intérieur d'un GuiShell,
-        GuiChart, cibles de drag & drop).
+        """Clique avec la vraie souris du poste, à un endroit précis d'un élément SAP GUI.
 
-        ``x_pct`` / ``y_pct`` : position dans l'élément, de 0.0 (bord gauche/haut)
-        à 1.0 (bord droit/bas), défaut le centre. ``button`` : ``left`` /
-        ``right`` / ``double``. ``focus=True`` met d'abord la fenêtre SAP au
-        premier plan (un clic matériel atterrit sur ce qui est VISIBLE à ces
-        coordonnées). Retourne le point cliqué ``{"x": ..., "y": ...}``,
-        journalisé, jamais silencieux.
+        C'est le dernier recours, pour les zones que SAP GUI ne laisse pas conduire autrement :
+        l'intérieur d'un graphique, un dessin. Partout ailleurs, `Click Element`, ou `Click Grid
+        Cell` dans une grille, sont plus sûrs, car ils ne dépendent pas de ce qui est visible.
 
-        À croiser avec la perception visuelle (`Get Element Screen Region`).
+        Arguments :
+        - ``element_id`` : l'identifiant de l'élément (voir `Trouver l'identifiant d'un élément`).
+        - ``x_pct``, ``y_pct`` : où cliquer dans l'élément, de ``0`` (à gauche, en haut) à ``1`` (à
+          droite, en bas). ``0.5`` par défaut, donc le centre.
+        - ``button`` : ``left`` par défaut, ``right`` pour un clic droit, ``double`` pour un
+          double-clic.
+        - ``focus`` : par défaut, la fenêtre SAP passe d'abord au premier plan. ``False`` la laisse
+          où elle est.
+
+        Rend le point cliqué, un dictionnaire ``x`` et ``y`` en pixels de l'écran.
+
+        La souris clique sur ce qui se voit à cet endroit. Si une autre fenêtre couvre SAP, c'est
+        elle qui reçoit le clic, et le keyword passe quand même : vérifier l'effet juste après, avec
+        `Current Screen Should Be` par exemple. La session du poste doit être ouverte et
+        déverrouillée, et personne ne doit toucher la souris. Échoue quand l'élément est absent, ou
+        quand une position sort de l'intervalle de 0 à 1.
 
         Exemple :
         | ${point}=    `Click Element At Offset`    wnd[0]/usr/cntlGRID1/shellcont/shell    0.1    0.15

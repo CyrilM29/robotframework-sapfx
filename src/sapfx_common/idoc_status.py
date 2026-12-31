@@ -155,6 +155,8 @@ def format_wait_timeout(docnum: str, timeout: str, verdict: Mapping[str, str],
                         expected: Any) -> str:
     """Le message d'un délai dépassé : le dernier statut ET ce qui le fait
     normalement avancer."""
+    if not verdict["status"]:
+        return "Le statut de l'IDoc %s n'a pas pu être lu une seule fois en %s." % (docnum, timeout)
     wanted = parse_expected(expected)
     target = "un statut de succès" if wanted is None else "le statut %s" % "/".join(wanted)
     hint = ADVANCE_HINTS.get(verdict["status"])

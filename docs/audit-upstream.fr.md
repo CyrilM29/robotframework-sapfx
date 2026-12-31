@@ -39,7 +39,7 @@ circonscrites et bien définies : exactement ce que nous ajoutons dans `SapEccLi
 |---|--------|-----------------------|-----------------|
 | 1 | **Pas de synchronisation réelle.** Seulement un `time.sleep(self.explicit_wait)` fixe après chaque mot-clé. Pas de polling `session.Busy`, pas de « attendre jusqu'à présence ». | `explicit_wait` défini par `set_explicit_wait` ; chaque mot-clé se termine par `time.sleep`. | `keywords/_waits.py` : `Wait Until Busy Done`, `Wait Until Element Present`, `Wait Until Element Value Is`. |
 | 2 | **Vérification de transaction dépendante de la locale.** La détection d'une tcode inconnue compare par correspondance de chaîne dans la barre de statut en **néerlandais/anglais/allemand uniquement**. | `run_transaction` compare avec `"Transactie %s bestaat niet"`, `"Transaction %s does not exist"`, `"Transaktion %s existiert nicht"`. | `Run Transaction` compare la transaction active (`session.Info.Transaction`) au code demandé (indépendant de la locale). |
-| 3 | **Pas de bootstrap de connexion.** Suppose que le Logon Pad est déjà en cours d'exécution ; la documentation demande de le démarrer avec la bibliothèque AutoIt/Process. | `connect_to_session` lève « is Sap Logon Pad open? » si ce n'est pas le cas. | `keywords/_connection.py` : `Open Sap Logon` (lancement de l'exe + attente du moteur), `Close Sap Logon`, `Connect To Session With Retry`. |
+| 3 | **Pas de bootstrap de connexion.** Suppose que le Logon Pad est déjà en cours d'exécution ; la documentation demande de le démarrer avec la bibliothèque AutoIt/Process. | `connect_to_session` lève « is Sap Logon Pad open? » si ce n'est pas le cas. | `keywords/_connection.py` : `Open Sap Logon` (lancement de l'exe + attente du moteur), `Close Sap Logon`, `Connect To Session With Retry`. `keywords/_connection_close.py` : `Close Sap Gui Connection` ferme une connexion avec toutes ses sessions sans passer par l'écran, et vérifie qu'elle a disparu. |
 | 4 | **Grille adressée uniquement par identifiant de colonne technique.** Il faut connaître `"MATNR"` etc. (trouvé via le Scripting Tracker externe). | `get_cell_value(table_id, row, col_id)` prend un `col_id` brut. | `keywords/_grid.py` : résolution des colonnes par titre visible, `Read Grid` → liste de dicts. |
 | 5 | **Pas d'utilitaires pour les messages de statut.** | (sans objet) | `Get Status Message`, `Status Message Should Be Success`. |
 
@@ -87,7 +87,8 @@ son en-tête, et `NOTICE` garde l'attribution Apache 2.0.
 | `Take Screenshot`, `Enable Screenshots On Error`, `Disable Screenshots On Error` | `keywords/_screenshots.py` | la fenêtre SAP (modal compris) est capturée en PNG, pas l'écran entier ; une capture impossible ne masque jamais l'erreur d'origine |
 | `Set Explicit Wait` | `keywords/_waits.py` | toute durée Robot Framework, ancienne valeur rendue |
 | `Doubleclick Element`, `Select Context Menu Item` | `keywords/_grid_actions.py` | une grille ALV est visée par cellule au lieu de l'API des arbres |
-| `Select Node`, `Select Node Link` | `keywords/_trees.py` | sélection vérifiée en relisant `SelectedNode` |
+| `Select Node` | `keywords/_trees.py` | sélection vérifiée en relisant `SelectedNode` |
+| `Select Node Link` | `keywords/_tree_items.py` | un item qui n'est pas un lien est refusé ; attend SAP après le clic |
 | `Select From List By Label` | `keywords/_combobox.py` | mode affichage et libellé inconnu refusés, sélection relue |
 | `Run Transaction` | `SapEccLibrary.py` | la transaction active est comparée au code demandé, quelle que soit la langue |
 

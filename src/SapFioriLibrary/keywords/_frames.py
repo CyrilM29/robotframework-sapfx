@@ -10,17 +10,18 @@ launchpad reconnue par ce qu'elle est, jamais par un id genere
 Extrait de ``SapFioriLibrary.py`` (convention #13).
 """
 
+from typing import TYPE_CHECKING, Any
+
 from robot.api import logger
+from robot.utils import timestr_to_secs
 
+from sapfx_common.polling import poll_until
 
-from .._ui5_js import (
-    IFRAMES_PROBE_JS,
-)
-from .._ui5_runtime import (
-    choose_app_frame,
-)
+from .._ui5_js import IFRAMES_PROBE_JS
+from .._ui5_runtime import choose_app_frame
 
-
+_APP_FRAMES_JS = ("() => [...document.querySelectorAll('iframe')].map(f => ("
+                  "{src: f.src || '', width: f.clientWidth, height: f.clientHeight}))")
 
 
 class FrameKeywords:
@@ -28,32 +29,31 @@ class FrameKeywords:
     Suppose la page active de Browser accessible via ``self._browser()``
     et la plomberie de ``_base.py`` disponible par composition."""
 
+    if TYPE_CHECKING:
+        # Contrat du composite (SapFioriLibrary), pour mypy seulement.
+        poll_interval: Any
+        def _browser(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _eval_scope(self) -> Any: ...
+
     # -- contexte de frame (Work Zone / cFLP : apps dans des iframes) ----------
 
     def set_ui5_frame(self, frame_selector=None):
-        """Cible une *iframe* pour toute la résolution UI5 à venir.
+        """Fait chercher la bibliothèque dans un cadre de la page, ou de nouveau dans la page
+        principale.
 
-        SAP Build Work Zone et le cFLP ouvrent chaque application dans une
-        iframe (souvent cross-origin) : le shell top-level n'a PAS les contrôles
-        de l'app dans son registre UI5. Donner ici le sélecteur Browser de
-        l'iframe fait exécuter le bundle de résolution *dans la frame de
-        l'app* et préfixe tous les sélecteurs retournés avec ``<frame> >>>``
-        (chaînage de frames Browser/Playwright).
+        Un cadre (``iframe``) est une page posée dans la page : un launchpad y ouvre souvent ses
+        applications. Tant que la bibliothèque n'y est pas entrée, les keywords ne trouvent aucun
+        contrôle de l'application. Pour l'application ouverte par un launchpad, prendre `Push Ui5
+        App Frame`, qui trouve le cadre seul. Celui-ci sert pour un cadre qu'on désigne soi-même.
 
-        *Ne PAS écrire le sélecteur à la main sur un launchpad* : mesuré live
-        le 2026-08-23 sur SAP Build Work Zone, l'iframe de l'application porte
-        un identifiant GÉNÉRÉ par UI5, différent à chaque exécution
-        (``__container1``, puis ``__container4``, puis ``__container3`` pour la
-        même application), et aucun identifiant ne contient « application ».
-        Utiliser `Get Ui5 App Frame`, qui désigne la frame par ce qu'elle est
-        (visible, chargeant un document, occupant la zone de contenu), ou son
-        raccourci `Push Ui5 App Frame`.
+        Arguments :
+        - ``frame_selector`` : le sélecteur du cadre, écrit comme pour la bibliothèque Browser,
+          ``iframe#content`` par exemple. Sans lui, on revient à la page principale.
 
-        Sans argument (ou vide), revient à la page principale, le mode nominal
-        pour un FLP ABAP classique (apps dans le même document).
-
-        Remplace TOUTE la pile de frames (voir `Push Ui5 Frame` pour les
-        frames imbriquées d'une page hybride).
+        Le cadre remplace tous ceux où l'on était entré ; pour descendre d'un niveau de plus,
+        prendre `Push Ui5 Frame`. Le keyword ne vérifie pas que le cadre existe : une erreur de
+        sélecteur se voit au keyword suivant. Ne pas recopier un identifiant comme ``__container1``
+        : la page le fabrique, et il change d'une exécution à l'autre.
 
         Exemple :
         | ${frame}=    `Get Ui5 App Frame`
@@ -66,11 +66,20 @@ class FrameKeywords:
                     % (self._ui5_frame or "main page (no frame)"))
 
     def push_ui5_frame(self, frame_selector):
-        """*Empile* une frame sur la portée courante : le mode « pages
-        hybrides » de `Set Ui5 Frame`, pour les frames IMBRIQUÉES (un shell
-        Work Zone qui embarque une app, qui embarque elle-même une transaction
-        WebGUI) : chaque niveau s'empile, la portée effective est le chaînage
-        ``niveau1 >>> niveau2`` de Browser. Dépiler avec `Pop Ui5 Frame`.
+        """Entre dans un cadre placé à l'intérieur de celui où l'on se trouve déjà.
+
+        Un cadre (``iframe``) est une page posée dans la page. Quand une application en contient un
+        second, chaque appel descend d'un niveau, et `Pop Ui5 Frame` remonte d'un seul. Depuis la
+        page principale, le keyword entre dans le premier niveau.
+
+        Arguments :
+        - ``frame_selector`` : le sélecteur du cadre, écrit comme pour la bibliothèque Browser et
+          cherché dans le cadre courant.
+
+        Un sélecteur vide échoue. Un sélecteur qui ne correspond à rien n'échoue pas ici, mais au
+        keyword suivant : faire suivre d'une vérification, `Ui5 Control Should Be Visible` par
+        exemple. Pour l'application ouverte par un launchpad, `Push Ui5 App Frame` trouve le cadre
+        sans sélecteur.
 
         Exemple :
         | `Push Ui5 Frame`    iframe[id="sampleFrame"]
@@ -84,69 +93,110 @@ class FrameKeywords:
         self._frame_stack.append(selector)
         logger.info("UI5 resolution scope: %s" % self._ui5_frame)
 
-    def get_ui5_app_frame(self):
-        """Sélecteur de l'iframe qui porte l'*application* du launchpad.
+    def get_ui5_app_frame(self, timeout=None) -> str:
+        """Trouve le cadre dans lequel le launchpad a ouvert l'application, et rend son sélecteur.
 
-        Un cFLP ouvre chaque application dans une iframe dont l'identifiant est
-        GÉNÉRÉ par UI5 : relevé live le 2026-08-23 sur SAP Build Work Zone, la
-        même application reçoit ``__container1`` à une exécution et
-        ``__container4`` à la suivante, le compteur dépendant du nombre de
-        composants instanciés. Écrire ``iframe[id="__container1"]`` dans un test
-        revient donc à parier sur un compteur, et le pari se perd au run
-        suivant.
+        SAP Build Work Zone ouvre chaque application dans un cadre (``iframe``), une page posée dans
+        la page, dont l'identifiant change d'une exécution à l'autre. Le keyword le reconnaît
+        autrement : c'est le plus grand cadre visible de la page. Pour y entrer dans la foulée,
+        `Push Ui5 App Frame` fait les deux gestes ; celui-ci sert quand on veut le sélecteur, pour
+        la bibliothèque Browser par exemple.
 
-        Ce keyword désigne la frame par ce qu'elle EST : visible, chargeant un
-        document, occupant la plus grande surface, c'est-à-dire la zone de
-        contenu du shell. Retourne un sélecteur positionnel
-        ``iframe >> nth=N``, à passer à `Push Ui5 Frame` ou `Set Ui5 Frame`.
+        Arguments :
+        - ``timeout`` : combien de temps attendre que l'application s'ouvre et que son cadre ne
+          change plus. Sans lui, la page est lue une seule fois : à donner après un clic sur une
+          tuile.
 
-        Échoue en NOMMANT ce qui a été trouvé quand aucune application n'est
-        ouverte : sur l'accueil du launchpad il n'y a aucune iframe, et le
-        diagnostic doit dire cela plutôt que « sélecteur introuvable ».
+        Rend un sélecteur, ``iframe >> nth=0`` par exemple. Échoue quand le cadre change encore à la
+        fin du délai, et quand aucun cadre ne peut être celui d'une application, en donnant ceux de
+        la page. C'est le cas sur l'accueil d'un launchpad, et avec un launchpad qui ouvre ses
+        applications sans cadre : il n'y a alors rien à faire, les contrôles se trouvent depuis la
+        page principale.
 
         Exemple :
-        | ${frame}=    `Get Ui5 App Frame`
+        | ${frame}=    `Get Ui5 App Frame`    timeout=30s
         | Should Start With    ${frame}    iframe >> nth=
         """
-        frames = self._browser().evaluate_javascript(
-            self._eval_scope(),
-            "() => [...document.querySelectorAll('iframe')].map(f => ("
-            "{src: f.src || '', width: f.clientWidth, height: f.clientHeight}))",
-            arg=None)
-        if not isinstance(frames, list):
-            frames = []
-        index = choose_app_frame(frames)
+        frames: list = []
+        index: Any = None
+
+        def read() -> bool:
+            nonlocal frames, index
+            found = self._browser().evaluate_javascript(self._eval_scope(), _APP_FRAMES_JS, arg=None)
+            frames, previous = found if isinstance(found, list) else [], index
+            index = choose_app_frame(frames)
+            return index is not None and index == previous
+
+        def awaited() -> bool:
+            nonlocal index
+            try:
+                return read()
+            except Exception:  # noqa: BLE001 (page qui navigue : relue, et rien n'est encore vu)
+                index = None
+                return False
+
+        settled = timeout is None or poll_until(
+            awaited, timestr_to_secs(timeout), step=self.poll_interval, at_least=2)
+        if index is None:
+            read()      # la lecture unique, ou celle qui dit pourquoi l'attente a échoué
+        if index is not None and not settled:
+            raise AssertionError(
+                "Le cadre de l'application n'est pas stable au bout de %s : il change encore d'une "
+                "lecture à l'autre, et le launchpad n'a pas fini d'ouvrir l'application. Donner un "
+                "délai plus long (`timeout=`)." % timeout)
         if index is None:
             raise AssertionError(
                 "Aucune iframe d'application dans cette page (%d iframe(s) "
                 "présente(s) : %s). Une application est-elle ouverte ? Sur "
                 "l'accueil d'un launchpad il n'y en a aucune : naviguer par "
-                "`Open App By Intent` ou cliquer une tuile d'abord."
+                "`Open Fiori App` ou cliquer une tuile d'abord."
                 % (len(frames),
                    ", ".join("%sx%s %s" % (f.get("width"), f.get("height"),
                                            str(f.get("src") or "")[:60])
                              for f in frames) or "aucune"))
         return "iframe >> nth=%d" % index
 
-    def push_ui5_app_frame(self):
-        """Empile la frame de l'application du launchpad, sans avoir à en
-        connaître l'identifiant généré. Raccourci de `Get Ui5 App Frame` suivi
-        de `Push Ui5 Frame` : la façon recommandée d'entrer dans une
-        application ouverte par un cFLP. Retourne le sélecteur empilé.
+    def push_ui5_app_frame(self, timeout=None):
+        """Entre dans l'application que le launchpad vient d'ouvrir dans un cadre.
+
+        SAP Build Work Zone ouvre chaque application dans un cadre (``iframe``), une page posée dans
+        la page. Après ce keyword, tous les autres cherchent dans l'application. `Pop Ui5 Frame`
+        ramène au launchpad, ce qu'il faut faire avant de toucher à l'en-tête, au menu ou à une
+        tuile.
+
+        Arguments :
+        - ``timeout`` : combien de temps attendre que l'application s'ouvre et que son cadre ne
+          change plus. Sans lui, la page est lue une seule fois : à donner après un clic sur une
+          tuile.
+
+        Rend le sélecteur du cadre. Échoue quand le cadre change encore à la fin du délai, et quand
+        la page n'a aucun cadre d'application, en donnant ceux qu'elle a : une application qui
+        s'affiche sans cadre se teste depuis la page principale.
+
+        Entrer dans le cadre ne dit pas que l'application est dessinée : continuer avec `Wait For
+        Ui5 Ready`.
 
         Exemple :
-        | `Push Ui5 App Frame`
+        | `Push Ui5 App Frame`    timeout=30s
         | `Ui5 Control Should Be Visible`    controlType=sap.m.Button    properties={'text': 'Dialog'}
         | `Pop Ui5 Frame`
         """
-        selector = self.get_ui5_app_frame()
+        selector = self.get_ui5_app_frame(timeout=timeout)
         self.push_ui5_frame(selector)
         return selector
 
     def pop_ui5_frame(self):
-        """Dépile la frame la plus récente (`Push Ui5 Frame`) et retourne son
-        sélecteur. Échoue si la pile est vide : un pop de trop est un bug de
-        scénario, jamais ignoré silencieusement.
+        """Sort du cadre où l'on se trouve et remonte d'un niveau.
+
+        C'est le pendant de `Push Ui5 Frame` et de `Push Ui5 App Frame` : un appel pour chaque cadre
+        où l'on est entré. Après être sorti du dernier, les keywords cherchent de nouveau dans la
+        page principale, celle du launchpad. Pour revenir d'un coup à la page principale, quel que
+        soit le niveau, appeler `Set Ui5 Frame` sans argument : c'est la forme à préférer dans un
+        teardown.
+
+        Rend le sélecteur du cadre quitté. Échoue quand on est déjà sur la page principale. Le
+        navigateur, lui, ne bouge pas : l'application reste ouverte, seul change l'endroit où la
+        bibliothèque cherche.
 
         Exemple :
         | `Push Ui5 App Frame`
@@ -165,16 +215,19 @@ class FrameKeywords:
         return popped
 
     def list_page_iframes(self):
-        """Inventaire BRUT des iframes de la portée courante : liste de dicts
-        JSON-safe ``{id, src}``, dans l'ordre du DOM. La perception qui
-        permet d'asserter la STRUCTURE d'un launchpad (zéro iframe sur
-        l'accueil, une par application ouverte, destruction au retour) sans
-        jamais ancrer un test sur un identifiant généré ``__container<N>``
-        (un compteur, pas une ancre : relevés live 2026-08-23/26).
+        """Liste les cadres de la page, c'est-à-dire les pages posées à l'intérieur de la page.
 
-        Lecture pure (aucune injection), respecte `Set Ui5 Frame` /
-        `Push Ui5 Frame` (les iframes de la frame ciblée). Pour DÉSIGNER la
-        frame applicative, préférer `Get Ui5 App Frame`.
+        La liste sert à vérifier la structure d'un launchpad SAP Build Work Zone : aucun cadre sur
+        l'accueil, un par application ouverte. Elle aide aussi à comprendre pourquoi un contrôle
+        reste introuvable. Pour entrer dans l'application affichée, prendre plutôt `Push Ui5 App
+        Frame`, qui choisit le bon cadre.
+
+        Rend une liste, dans l'ordre de la page. Chaque entrée porte ``id`` (l'identifiant du cadre)
+        et ``src`` (l'adresse qu'il charge). La liste est vide quand la page n'a aucun cadre.
+
+        Ne pas écrire un ``id`` lu ici dans un test : le launchpad le fabrique et il change d'une
+        exécution à l'autre. Seuls les cadres du niveau courant sont lus, pas ceux qu'ils
+        contiennent. La lecture n'attend pas.
 
         Exemple :
         | ${iframes}=    `List Page Iframes`
@@ -184,9 +237,18 @@ class FrameKeywords:
         return list(frames) if isinstance(frames, list) else []
 
     def get_ui5_frame_stack(self):
-        """Retourne la pile de frames courante (liste de sélecteurs, du niveau
-        le plus externe au plus interne ; vide = page principale). Lecture
-        seule, JSON-safe, pour le débogage et les agents rf-mcp.
+        """Dit dans quels cadres de la page la bibliothèque est entrée.
+
+        Quand un contrôle bien visible à l'écran reste introuvable, la cause est souvent là : un
+        cadre oublié, ou un cadre où l'on est resté. La réponse vient de la bibliothèque, pas du
+        navigateur : aucune page n'est lue.
+
+        Rend la liste des sélecteurs, du cadre le plus grand au plus petit. Une liste vide signifie
+        que les keywords cherchent dans la page principale.
+
+        Pour changer d'endroit : `Push Ui5 App Frame` entre dans l'application, `Pop Ui5 Frame`
+        remonte d'un niveau, et `Set Ui5 Frame` sans argument revient à la page principale. Pour
+        voir les cadres que la page contient, prendre `List Page Iframes`.
 
         Exemple :
         | `Push Ui5 App Frame`

@@ -19,12 +19,17 @@ l'erreur ouverte, et `Get Modal Buttons` rendait ``[]`` pour ``wnd[1]``, qui
 porte pourtant quatre boutons, parce que la perception ne parcourait que la
 fenêtre ACTIVE. Avec un seul modal ouvert, rien ne change.
 """
+import re
 from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
 from robot.api import logger
 
+from sapfx_common.com_safety import raise_if_session_is_lost
+
 from sapfx_common.status_message import normalize_message_class, normalize_message_number
+
+from ._write_gate import check_save_gesture
 
 # Boutons de fermeture d'un modal, du plus neutre au plus spécifique :
 # barre d'outils du modal (btn[12] = Annuler/F12, btn[0] = Entrée) puis les
@@ -87,6 +92,36 @@ class WindowKeywords:
             top = index
         return top
 
+    def _open_dialog_or_none(self):
+        """Le modal le plus haut et son écran (``wnd[1], SAPMSDYP/10``), pour un
+        message d'échec ; ``None`` sans modal ou session illisible."""
+        try:
+            top = self._topmost_modal_window()
+        except AssertionError:      # l'échec en cours prime sur celui de la session
+            return None
+        if top is None:
+            return None
+        screen = self._screen_identity_or_none()
+        return "wnd[%s]%s" % (top, ", %s/%s" % screen[:2] if screen else "")
+
+    def _fail_if_a_modal_covers(self, element_id, what):
+        """Échoue si une fenêtre modale recouvre celle de ``element_id``. À appeler quand la
+        perception n'a rien trouvé : elle ne lit que la fenêtre active, et ce vide se lisait « cet
+        écran n'a pas de menu »."""
+        index = re.match(r"wnd\[(\d+)\]", str(element_id).strip())
+        top = self._topmost_modal_window()
+        if index is None or top is None or top <= int(index[1]):
+            return
+        try:
+            title = str(self.session.findById("wnd[%s]" % top).Text or "").strip()
+        except (AttributeError, com_error):
+            title = ""
+        self.take_screenshot()
+        raise AssertionError(
+            "%s de wnd[%s] ne se lit pas : une fenêtre modale la recouvre (%s%s). La refermer "
+            "d'abord avec Dismiss Modal Window ; Get Modal Buttons liste ses boutons."
+            % (what, index[1], self._open_dialog_or_none(), " « %s »" % title if title else ""))
+
     def _abandon_dialog(self, window):
         """Referme le dialogue ``wnd[window]`` et tout ce qui le recouvre, SANS
         reprendre ses changements : un message se confirme, la question
@@ -117,7 +152,8 @@ class WindowKeywords:
     def _window_open(self, window):
         try:
             return self.session.findById("wnd[%s]" % window, False) is not None
-        except (AttributeError, com_error):
+        except (AttributeError, com_error) as exc:
+            raise_if_session_is_lost(exc, "rien ne dit si la fenêtre wnd[%s] est ouverte" % window)
             return False
 
     def _is_informational_modal(self, window, excluded=()):
@@ -131,7 +167,7 @@ class WindowKeywords:
         ENGAGE quelque chose passerait pour informatif ; `Dismiss Modal Window`
         ne presse ce ``btn[0]`` qu'en dernier recours, après la touche et les
         boutons d'annulation, et jamais en mode ``confirm``. Devant un tel
-        dialogue, fermer par `Click Popup Button` sur le bouton voulu.
+        dialogue, cliquer le bouton voulu avec `Click Element`.
 
         ``excluded`` : boutons dont la pression a rendu ``00/S/255`` (fonction
         exclue du statut GUI), tenus pour absents : un Annuler masqué que
@@ -206,12 +242,19 @@ class WindowKeywords:
                " « %s »" % title if title else "", window))
 
     def get_modal_buttons(self, window=None):
-        """Les boutons de la fenêtre ``wnd[window]`` : liste de dicts
-        ``{id, text, tooltip}`` (barre d'outils et boutons de la zone
-        utilisateur), la matière d'un échec de fermeture actionnable.
-        ``window`` omis = le modal le PLUS HAUT de la pile (aucun modal :
-        ``[]``) ; un modal recouvert par un autre se lit en le nommant
-        (``window=1`` sous un ``wnd[2]``).
+        """Liste les boutons d'une fenêtre modale.
+
+        Une fenêtre modale est ouverte par-dessus la fenêtre principale, qu'elle bloque jusqu'à une
+        réponse. Quand `Dismiss Modal Window` ne suffit pas, parce qu'un choix précis compte, ce
+        keyword donne les boutons ; `Click Element` clique ensuite le bon.
+
+        Arguments :
+        - ``window`` : le numéro de la fenêtre, ``1`` pour ``wnd[1]``. Sans lui, la plus haute,
+          celle qui attend une réponse.
+
+        Rend une liste de dictionnaires, un par bouton, avec les clés ``id``, ``text`` et
+        ``tooltip`` (l'info-bulle). Le texte et l'info-bulle sont traduits, l'identifiant non. La
+        liste est vide quand aucune fenêtre modale n'est ouverte.
 
         Exemple :
         | ${buttons}=    `Get Modal Buttons`
@@ -229,22 +272,26 @@ class WindowKeywords:
         return buttons
 
     def dismiss_modal_window(self, window=None, confirm: bool = False):
-        """Referme la fenêtre modale ``wnd[window]`` (omis : le modal le PLUS
-        HAUT de la pile, celui qui a la main) et VÉRIFIE qu'elle a
-        disparu. Voies essayées dans l'ordre : la touche (F12, ou Entrée si
-        ``confirm``), puis le bouton de la barre du modal (Annuler, ou
-        Continuer), puis le bouton SPOP (Non, ou Oui). Certains dialogues SAP
-        refusent ``sendVKey`` (SPOP, « Details » d'une grille SE16) : c'est
-        pour eux que les replis existent. Aucune fenêtre ouverte = ne fait
-        rien et retourne ``False`` ; fenêtre toujours ouverte après toutes
-        les voies = échec listant ses boutons. Retourne ``True`` quand une
-        fenêtre a été refermée.
+        """Referme une fenêtre modale, en l'annulant ou en la confirmant.
 
-        Avec ``confirm``, un dialogue ``POPUP_TO_CONFIRM`` (``SAPLSPO1/600``,
-        boutons ``BUTTON_1`` à ``BUTTON_3``) est confirmé par ``BUTTON_1``, sa
-        première réponse, AVANT toute touche : Entrée y presse le bouton par
-        défaut, que l'appelant du dialogue choisit et qui vaut « No » sur
-        l'avertissement d'OBBS. Le bouton pressé est journalisé.
+        Une fenêtre modale est ouverte par-dessus la fenêtre principale, qu'elle bloque jusqu'à une
+        réponse. Par défaut, le keyword l'annule : F12, puis le bouton Annuler, puis « Non ». Une
+        fenêtre qui ne fait qu'informer est refermée par son seul bouton.
+
+        Arguments :
+        - ``window`` : le numéro de la fenêtre, ``1`` pour ``wnd[1]``. Sans lui, la plus haute,
+          celle qui attend une réponse.
+        - ``confirm`` : ``True`` confirme au lieu d'annuler, par la première réponse du dialogue (en
+          général « Oui »), sinon par Entrée ou Continuer. Attention, confirmer peut enregistrer ou
+          supprimer des données.
+
+        Rend ``True`` quand la fenêtre s'est refermée, ``False`` quand aucune n'était ouverte. Si la
+        fenêtre est nécessaire au test, la vérifier d'abord avec `Modal Window Should Be Open`.
+
+        Échoue quand elle reste ouverte, en listant ses boutons : cliquer le bon avec `Click
+        Element`. Échoue aussi quand une autre fenêtre s'ouvre par-dessus, un message d'erreur en
+        général : la lire, la refermer, puis corriger ce qu'elle signale. Pour choisir une réponse
+        précise, `Get Modal Buttons` donne les identifiants.
 
         Exemple :
         | `Open System Status`
@@ -254,6 +301,10 @@ class WindowKeywords:
         window = self._modal_window_argument(window)
         if window is None or not self._window_open(window):
             return False
+        if _as_bool(confirm):
+            # Un dialogue peut ENREGISTRER par Entrée (création d'un ordre de
+            # transport) : la politique décide une fois, avant toutes les voies.
+            check_save_gesture(self, vkey=0, window=window)
         if _as_bool(confirm) and self._press_first_answer(window):
             return True
         vkey = 0 if _as_bool(confirm) else 12
@@ -309,7 +360,7 @@ class WindowKeywords:
                               for b in self.get_modal_buttons(window)) or "aucun"
         raise AssertionError(
             "La fenêtre wnd[%s] est restée ouverte après %s. Boutons du modal : %s "
-            "(cliquer le bon par Click Element, ou Click Popup Button)."
+            "(cliquer le bon avec Click Element)."
             % (window, ", ".join(attempts), available))
 
     def _press_first_answer(self, window):
@@ -400,30 +451,22 @@ class WindowKeywords:
         return {"text": " ".join(line for line in lines if line), "icon": icon}
 
     def dismiss_information_dialogs(self, max_dialogs: int = 5) -> list[dict[str, str]]:
-        """Referme les dialogues d'INFORMATION ouverts au-dessus de l'écran (la
-        connexion en laisse) et rend ce qu'ils disaient, pour le journal : une
-        liste ``[{text, icon}]``, vide quand il n'y en avait aucun.
+        """Referme les fenêtres d'information ouvertes par-dessus l'écran, et rend leur texte.
 
-        Un dialogue d'information est le dialogue de message générique de SAP
-        (programme ``SAPMSDYP``) dont l'icône vaut ``M_INFO`` et dont la barre
-        n'offre ni Annuler ni question : il est reconnu à sa STRUCTURE et à
-        son icône, jamais à son texte, traduit. Mesuré le 2026-10-21 sur a4h :
-        « License expiration date: 04.11.2026 (in 14 days) » suit chaque
-        connexion SAP GUI et bloque `Open System Status` tant qu'il est
-        ouvert. Seconde forme reconnue : la LISTE d'information en modal
-        (programme ``SAPMSSY0``, dynpro ``120``, libellés seulement, un seul
-        bouton Continuer), le dialogue « Copyright » que la connexion affiche
-        quand sa langue change d'une connexion à l'autre (mesuré le 2026-11-17
-        sur a4h) ; avant ce correctif, il restait ouvert et `Open System
-        Status` refusait ensuite. Tout autre modal reste en place (message d'erreur ou
-        d'avertissement, question, connexion multiple, changement de mot de
-        passe) : le keyword s'arrête au premier qui n'est pas une information.
-        Un bouton de la barre ne compte que s'il y est AFFICHÉ : la fenêtre
-        « aucun IDoc » de WE02 (a4h, 2026-11-03) n'affiche que Continuer et
-        Aide mais garde un Annuler masqué ; avant ce correctif, le keyword la
-        laissait ouverte.
-        Un dialogue que son bouton ne referme pas échoue en le nommant, comme
-        plus de ``max_dialogs`` à la suite.
+        SAP en affiche surtout à la connexion : la date de fin de la licence, le copyright. Elles
+        bloquent l'écran tant qu'on n'a pas cliqué Continuer. `Log In To Sap` les referme déjà ; ce
+        keyword sert après une connexion faite à la main, ou quand une transaction en affiche une.
+
+        Arguments :
+        - ``max_dialogs`` : combien de fenêtres refermer à la suite au plus, 5 par défaut.
+
+        Rend une liste de dictionnaires, un par fenêtre refermée, avec les clés ``text`` et ``icon``
+        (l'icône du message, parfois vide). La liste est vide quand il n'y en avait aucune.
+
+        Une erreur, un avertissement ou une question reste ouverte, et le keyword s'arrête là sans
+        échouer. Pour s'assurer que l'écran est libre, appeler ensuite `Modal Window Should Not Be
+        Open`. Échoue quand une fenêtre d'information ne se referme pas, ou quand il en reste après
+        ``max_dialogs``.
 
         Exemple :
         | ${closed}=    `Dismiss Information Dialogs`

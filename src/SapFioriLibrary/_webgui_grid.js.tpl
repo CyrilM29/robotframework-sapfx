@@ -22,7 +22,7 @@
   // 2. La grille PUBLIE son contrat dans son `lsdata`, et c'est la seule chose
   //    qui distingue une lecture complète d'une lecture amputée. Mesuré : une
   //    sélection SE16 de 2000 lignes rend `totalRows:2000` alors que le DOM
-  //    n'en porte que 200, renumérotées `row[1]`..`row[200]`. Les 200 lignes
+  //    n'en porte que 200, `row[1]`..`row[200]`. Les 200 lignes
   //    sont propres et complètes : AUCUNE autre trace ne signale qu'il en
   //    manque 1800. D'où `declared_rows`, rendu systématiquement.
   //
@@ -42,6 +42,19 @@
     const t = (el.innerText !== undefined && el.innerText !== null)
       ? el.innerText : el.textContent;
     return String(t || '').replace(/\s+/g, ' ').trim();
+  };
+  // Une case ou une icône n'a pas de texte : la rendre vide dirait qu'elle est vide. La case
+  // cochée rend « X », la valeur que SAP GUI donne à la même cellule ; l'icône son infobulle,
+  // sinon le nom de son image.
+  const contenu = (td) => {
+    const lu = texte(td);
+    if (lu) return lu;
+    const box = td.querySelector('[role="checkbox"]');
+    if (box) return box.getAttribute('aria-checked') === 'true' ? 'X' : '';
+    const image = td.querySelector('[ct="IMG"], img');
+    if (!image) return '';
+    const url = image.getAttribute('src') || (/(?:https?:|\/sap)[^'"]+/.exec(image.getAttribute('lsdata') || '') || [''])[0];
+    return String(image.getAttribute('title') || '').trim() || url.split(/[\/#]/).pop().replace(/\.\w+$/, '');
   };
 
   // --- la grille visée -------------------------------------------------------
@@ -111,19 +124,30 @@
   }
 
   // --- les cellules RÉELLEMENT rendues, adressées par SID --------------------
+  // Le chemin entre la grille et ses lignes dépend de la release : `[1]/rowcol` en
+  // 754, `rowcol` en 758 (mesuré le 2026-12-27). Il est rendu, jamais supposé.
   const parLigne = new Map();
+  const montrees = new Set();
+  const cadre = grid.getBoundingClientRect();
+  let cellPrefix = '';
   const motif = new RegExp('^' + gridSid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
                            + '/.*?/row\\[(\\d+)\\]/cell\\[(\\d+)\\]$');
   for (const td of document.querySelectorAll('td[lsdata]')) {
-    const m = sidOf(td).match(motif);
+    const sid = sidOf(td);
+    const m = sid.match(motif);
     if (!m) continue;
+    if (!cellPrefix) cellPrefix = sid.slice(0, sid.lastIndexOf('/row['));
     const ligne = parseInt(m[1], 10);
     const colonne = parseInt(m[2], 10);
     if (!parLigne.has(ligne)) parLigne.set(ligne, {});
     const cible = parLigne.get(ligne);
     const nom = columns[colonne] !== undefined ? columns[colonne] : ('COL' + colonne);
-    const valeur = texte(td);
+    const valeur = contenu(td);
     if (!cible[nom]) cible[nom] = valeur;
+    if (!montrees.has(ligne) && td.offsetParent !== null) {
+      const box = td.getBoundingClientRect();
+      if (box.height > 0 && box.top >= cadre.top - 1 && box.bottom <= cadre.bottom + 1) montrees.add(ligne);
+    }
   }
   const indices = Array.from(parLigne.keys()).sort((a, b) => a - b);
   const rows = indices.map(i => {
@@ -136,8 +160,39 @@
     return ligne;
   });
 
+  // --- le choix des lignes : la cellule grise en tête de ligne, SID `.../row[N]/` ------
+  // L'état se lit sur l'élément qu'elle contient : en 754, une grille redessinée par le serveur coche la
+  // case sans le dire sur la `td`, qui ne le porte qu'après un clic (relevé le 2026-12-30).
+  const selecteurs = {}, choisies = [];
+  for (const td of document.querySelectorAll('td[lsdata]')) {
+    const sid = sidOf(td);
+    const m = cellPrefix && sid.indexOf(cellPrefix + '/row[') === 0 ? /\/row\[(\d+)\]\/?$/.exec(sid) : null;
+    if (!m || !td.id) continue;
+    selecteurs[m[1]] = td.id;
+    if ((td.querySelector('[aria-selected]') || td).getAttribute('aria-selected') === 'true') choisies.push(parseInt(m[1], 10));
+  }
+
+  // --- la barre de défilement, en pixels depuis son haut --------------------
+  const barre = document.getElementById(grid.id + '_vscroll');
+  const poignee = document.getElementById(grid.id + '_vscroll-hdl');
+  const bord = barre && poignee && barre.offsetParent !== null ? barre.getBoundingClientRect() : { width: 0, height: 0 };
+  const prise = bord.height > 0 ? poignee.getBoundingClientRect() : { top: 0, height: 0 };
+  // Une fenêtre au-dessus de celle de la grille arrête tout geste : elle porte son propre SID (`wnd[1]`),
+  // ou `wnd[1]/shell` quand un contrôle l'occupe entière (l'aide F4).
+  const rang = (sid) => Number((/^wnd\[(\d+)\]/.exec(sid) || [])[1] || 0);
+  const dessus = Array.from(document.querySelectorAll('[lsdata*="wnd["]')).find((el) => {
+    const sid = sidOf(el);
+    return /^wnd\[\d+\](\/shell)?$/.test(sid) && rang(sid) > rang(gridSid) && el.getBoundingClientRect().width > 0;
+  });
+  const vues = Array.from(montrees).sort((a, b) => a - b);
+
   return {
     found: true,
+    row_numbers: indices, selected_rows: choisies, selectors: selecteurs,
+    covered_by: dessus ? sidOf(dessus).replace('/shell', '') : '', covered_text: texte(dessus).slice(0, 200),
+    place: { first: vues.length ? vues[0] : null, last: vues.length ? vues[vues.length - 1] : null,
+             bar: bord.height > 0 ? barre.id : '', bar_width: bord.width, bar_height: bord.height,
+             handle_top: bord.height > 0 ? prise.top - bord.top : 0, handle_height: prise.height },
     sid: gridSid,
     candidates: candidats,
     container: chaine('containerName'),
@@ -146,6 +201,7 @@
     headers_found: headersFound,
     rows: rows,
     rendered_rows: rows.length,
+    cell_prefix: cellPrefix,
     declared_rows: entier('totalRows'),
     visible_rows: entier('visibleRows'),
     first_visible_row: entier('firstVisibleRow'),

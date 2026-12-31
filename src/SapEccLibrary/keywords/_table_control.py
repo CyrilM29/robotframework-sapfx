@@ -18,9 +18,13 @@ from typing import TYPE_CHECKING, Any
 
 from pythoncom import com_error
 from robot.api import logger
+from robot.api.types import Secret
 
 from sapfx_common import table_control
+from sapfx_common.com_safety import raise_if_session_is_lost
 from sapfx_common.gui_element_id import GuiElementIdInput
+from sapfx_common.robot_args import as_checked
+from sapfx_common.tab_strip import relative_id
 
 
 class TableControlKeywords:
@@ -30,38 +34,36 @@ class TableControlKeywords:
     if TYPE_CHECKING:
         # Contrat du composite (SapEccLibrary), pour mypy seulement : les
         # keywords annotés (type GuiElementId) font vérifier leurs corps.
+        session: Any
         def take_screenshot(self, *args: Any, **kwargs: Any) -> Any: ...
+        def wait_until_busy_done(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _read_status_identity(self) -> Any: ...
+        def select_from_list_by_label(self, element_id: Any, value: Any) -> Any: ...
 
     def read_table_control(self, table_id: GuiElementIdInput, max_rows=None):
-        """Lit un *GuiTableControl* (table de dynpro classique : saisie de
-        postes, listes de champs SE11…) en liste de dicts
-        ``[{titre_de_colonne: texte}]``.
+        """Lit toutes les lignes remplies d'un table control en une liste de dictionnaires.
 
-        Un table control ne matérialise que ses lignes VISIBLES : la lecture
-        fait défiler la table par fenêtres via la scrollbar verticale et
-        ré-acquiert l'objet COM après chaque défilement (un aller-retour
-        serveur), le tout transparent pour le test. Colonnes sans titre
-        nommées ``COL<n>``, titres en doublon suffixés ``(2)`` … : rien n'est
-        perdu en silence. ``max_rows`` plafonne la lecture (journalisé). La
-        position de défilement initiale est restaurée à la fin.
+        Le table control est le tableau des écrans de saisie classiques, les postes d'une commande
+        par exemple, là où une grille ALV affiche plutôt un résultat (`Read Grid`). Le keyword fait
+        défiler le tableau pour tout lire, puis le remet où il était.
 
-        Piège vérifié live (SE11) : ``RowCount`` annonce les lignes
-        *réservées* par l'écran (47), pas les lignes remplies (26) ; les
-        lignes non matérialisées lèvent côté COM. Ce keyword retourne donc
-        les lignes RÉELLEMENT remplies et s'arrête à la première ligne dont
-        aucune cellule n'existe : jamais de lignes fantômes dans le résultat.
-        Second piège, mesuré live sur RSA7 (754 et 758) : un écran peut aussi
-        MATÉRIALISER ses lignes réservées, cellules vides ; les lignes
-        entièrement vides de FIN de table sont donc retirées (une table sans
-        donnée rend ``[]``), une ligne vide suivie d'une ligne remplie est
-        gardée telle que l'écran l'affiche.
+        Arguments :
+        - ``table_id`` : l'identifiant du table control (voir `Trouver l'identifiant d'un élément`).
+        - ``max_rows`` : le nombre de lignes à lire au plus. Sans lui, toutes. Une lecture coupée
+          laisse un avertissement dans le journal.
 
-        Une colonne *GuiCheckBox* (la colonne « Key » des champs SE11) se
-        rend en drapeau ABAP : ``X`` cochée, chaîne vide sinon, la convention
-        de ``KEYFLAG`` dans DD03L, croisable telle quelle. Son ``Text`` est
-        toujours vide : sans cette lecture d'état, la colonne disparaissait
-        en silence (relevé live SE11, 2026-09-05).
-        Pour une grille *ALV*, utiliser `Read Grid` (l'erreur redirige).
+        Rend un dictionnaire par ligne. Les clés sont les titres affichés, dans la langue de
+        connexion. Une colonne sans titre prend son info-bulle, puis son nom technique, puis
+        ``COL3`` d'après sa place comptée à partir de 1. Un titre répété devient ``Titre (2)``. Une
+        case à cocher ou un bouton radio vaut ``X`` quand il est choisi, un texte vide sinon.
+
+        L'écran réserve souvent plus de lignes qu'il n'en remplit. Celles de la fin, vides, sont
+        retirées : la longueur de la liste compte les lignes remplies, au contraire de `Get Row
+        Count`. Une ligne réservée où l'écran affiche un signe fixe, un ``=`` entre deux colonnes par
+        exemple, reste dans la liste.
+
+        Échoue quand l'élément n'est pas un table control (pour une grille ALV, le message renvoie au
+        bon keyword), ou quand SAP refuse de défiler parce qu'une ligne commencée est incomplète.
 
         Exemple :
         | ${fields}=    `Read Table Control`    wnd[0]/usr/tabsTAB_STRIP/tabpDEF/ssubTS_SCREEN:SAPLSD41:2201/tblSAPLSD41TC0
@@ -80,7 +82,7 @@ class TableControlKeywords:
         original = self._table_scroll_position(table)
         rows = []
         for position, first_local, count in table_control.window_plan(total, visible):
-            table = self._scroll_table_to(table_id, position)
+            table = self._table_window(table_id, position)
             exhausted = False
             for local in range(first_local, first_local + count):
                 values = [self._cell_text(table, local, index)
@@ -96,9 +98,26 @@ class TableControlKeywords:
         return table_control.drop_trailing_blank_rows(rows)
 
     def get_table_control_cell(self, table_id: GuiElementIdInput, row, column_title):
-        """Texte de la cellule ``(ligne absolue, titre de colonne)`` d'un
-        table control : ``row`` est l'index *absolu* 0-based, le défilement
-        jusqu'à la fenêtre qui contient la ligne est automatique.
+        """Lit une cellule d'un table control, le tableau des écrans de saisie classiques.
+
+        Pour une grille ALV, prendre `Get Cell Value` ; pour une liste ABAP classique, `Read Abap
+        List Rows`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant du table control (voir `Trouver l'identifiant d'un élément`).
+        - ``row`` : la ligne, comptée à partir de 0 depuis le début du tableau, même quand il a
+          défilé. `Find Table Control Row` la trouve par son contenu.
+        - ``column_title`` : le titre affiché en tête de colonne. Il change avec la langue de
+          connexion : ``field:`` suivi du nom technique, ``field:DD03D-FIELDNAME`` par exemple, vaut
+          dans toutes les langues.
+
+        Rend le texte de la cellule. Une case à cocher ou un bouton radio rend ``X`` quand il est
+        choisi, un texte vide sinon. Le tableau défile jusqu'à la ligne et y reste.
+
+        Échoue quand la ligne n'est pas remplie, parce que l'écran en réserve plus qu'il n'en
+        remplit, ou quand SAP refuse de défiler jusqu'à elle, parce qu'une ligne commencée est
+        incomplète. Échoue aussi quand la colonne est inconnue ou désignée par un titre que
+        plusieurs portent, en listant celles du tableau.
 
         Exemple :
         | ${element}=    `Get Table Control Cell`    wnd[0]/usr/tabsTAB_STRIP/tabpDEF/ssubTS_SCREEN:SAPLSD41:2201/tblSAPLSD41TC0    2    Data element
@@ -106,26 +125,38 @@ class TableControlKeywords:
         """
         table = self._table_control(table_id)
         column = self._table_column_index(table, column_title, table_id)
-        position, local = table_control.window_for_row(
-            int(row), int(getattr(table, "RowCount", 0) or 0),
-            int(getattr(table, "VisibleRowCount", 0) or 0))
-        table = self._scroll_table_to(table_id, position)
+        table, local = self._row_in_view(table_id, row)
         text = self._cell_text(table, local, column)
         if text is None:
-            self.take_screenshot()
-            raise AssertionError(
-                "La ligne %s de '%s' n'est pas remplie : RowCount annonce %s "
-                "lignes RÉSERVÉES par l'écran, pas remplies (piège des table "
-                "controls). Read Table Control retourne les lignes réellement "
-                "remplies : compter dessus pour borner les indices."
-                % (row, table_id, getattr(table, "RowCount", "?")))
+            raise self._unfilled_row(table, table_id, row)
         return text
 
     def set_table_control_cell(self, table_id: GuiElementIdInput, row, column_title, value):
-        """Écrit ``value`` dans la cellule ``(ligne absolue, titre de
-        colonne)`` d'un table control : la saisie des transactions classiques
-        adressée comme l'ALV, par titre visible. Cellule non modifiable =
-        échec actionnable nommant la colonne. Retourne l'id de la table.
+        """Écrit dans une cellule d'un table control, le tableau des écrans de saisie, puis la relit.
+
+        C'est la correction d'un poste de commande ou d'une ligne de paramétrage. Pour ajouter une ou
+        plusieurs lignes, prendre `Fill Table Control Rows` ; pour une grille ALV modifiable, `Set Cell
+        Value`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant du table control (voir `Trouver l'identifiant d'un élément`).
+        - ``row`` : la ligne, comptée à partir de 0 depuis le début du tableau, même quand il a
+          défilé.
+        - ``column_title`` : le titre affiché en tête de colonne, ou ``field:`` suivi du nom
+          technique, ``field:RSCSEL_255-SLOW_I`` par exemple, qui ne change pas avec la langue.
+        - ``value`` : la valeur, écrite comme l'utilisateur la taperait, avec son format de date et
+          de nombre (`Get User Formats` le donne). Un texte vide efface le champ. Pour une case à
+          cocher, l'état voulu : ``True`` ou ``False``, ``X`` accepté. Pour une liste déroulante, le
+          texte de l'entrée.
+
+        Rend ``table_id``, tel qu'il a été donné. Rien n'est validé ni enregistré : envoyer Entrée
+        par `Send Vkey` pour que SAP contrôle la valeur, puis enregistrer.
+
+        Échoue quand la cellule relue porte autre chose, parce que la valeur dépasse la longueur du
+        champ par exemple. Échoue aussi quand la cellule n'est pas modifiable, quand la ligne est
+        réservée par l'écran sans être remplie, quand la colonne est inconnue, ou quand SAP refuse de
+        défiler parce qu'une ligne commencée est incomplète. Un bouton radio est refusé : `Select
+        Radio Button` le choisit par son identifiant.
 
         Exemple :
         | `Set Table Control Cell`    wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE    0    field:RSCSEL_255-SLOW_I    LH
@@ -134,33 +165,79 @@ class TableControlKeywords:
         """
         table = self._table_control(table_id)
         column = self._table_column_index(table, column_title, table_id)
-        position, local = table_control.window_for_row(
-            int(row), int(getattr(table, "RowCount", 0) or 0),
-            int(getattr(table, "VisibleRowCount", 0) or 0))
-        table = self._scroll_table_to(table_id, position)
-        cell = table.GetCell(local, column)
+        table, local = self._row_in_view(table_id, row)
+        try:
+            cell = table.GetCell(local, column)
+        except com_error:
+            raise self._unfilled_row(table, table_id, row) from None
+        self._write_table_cell(table_id, table, local, column, value, row, column_title, cell)
+        return table_id
+
+    def _write_table_cell(self, table_id, table, local, column, value, row, column_title, cell=None):
+        """Écrit ``value`` dans la cellule affichée au rang ``local``, puis la relit."""
+        if isinstance(value, Secret):
+            raise ValueError("Un secret ne s'écrit pas dans une cellule de tableau, que l'écran montre en "
+                             "clair : donner une valeur ordinaire à la colonne '%s'." % column_title)
+        cell = cell or table.GetCell(local, column)
+        kind = str(getattr(cell, "Type", "") or "")
+        if kind == "GuiRadioButton":
+            raise ValueError(
+                "La cellule (ligne %s, colonne '%s') de '%s' est un bouton radio : le choisir par "
+                "`Select Radio Button` avec son identifiant, que donne `Get Screen Signature`."
+                % (row, column_title, table_id))
         if not getattr(cell, "Changeable", True):
             self.take_screenshot()
             raise AssertionError(
                 "La cellule (ligne %s, colonne '%s') de '%s' n'est pas "
                 "modifiable (Changeable=False) : colonne d'affichage, ou "
                 "écran en mode consultation." % (row, column_title, table_id))
-        cell.Text = value
-        return table_id
+        if kind == "GuiComboBox":
+            self.select_from_list_by_label(relative_id(cell.Id), value)     # relit la liste
+            return
+        checkbox = kind == "GuiCheckBox"
+        wanted = ("X" if as_checked(value) else "") if checkbox else str(value)
+        try:
+            if checkbox:
+                cell.Selected = bool(wanted)
+            else:
+                cell.Text = wanted
+        except com_error as exc:
+            self.take_screenshot()
+            raise ValueError(
+                "SAP GUI refuse la saisie de '%s' dans la cellule (ligne %s, colonne '%s') de '%s', "
+                "de type %s (%s)." % (value, row, column_title, table_id, kind or "inconnu", exc)) from None
+        if checkbox:
+            self.wait_until_busy_done()     # une case peut porter une fonction, qui part à SAP
+        read = str(self._cell_text(self.session.findById(table_id), local, column) or "")
+        if read.strip() != wanted.strip():
+            self.take_screenshot()
+            if checkbox:
+                raise AssertionError("La case (ligne %s, colonne '%s') de '%s' est restée %s." % (
+                    row, column_title, table_id, "décochée" if wanted else "cochée"))
+            raise AssertionError(
+                "La cellule (ligne %s, colonne '%s') de '%s' porte '%s' après la saisie de '%s' : "
+                "la valeur n'a pas été écrite telle quelle, trop longue pour le champ par exemple."
+                % (row, column_title, table_id, read, value))
 
     def find_table_control_row(self, table_id: GuiElementIdInput, column_title, value,
                                ignore_case: bool = False):
-        """Index *absolu* (0-based) de la première ligne dont la colonne
-        ``column_title`` vaut ``value``, ou ``-1`` si aucune (miroir de
-        `Find Row By Column Value` côté ALV) : le défilement de recherche à
-        travers toutes les fenêtres est automatique, et la recherche s'arrête
-        à la fin des lignes réellement remplies (cf. `Read Table Control`).
+        """Cherche dans un table control la première ligne dont une colonne porte une valeur.
 
-        ``column_title`` accepte aussi la forme ``field:<NOM>`` : la colonne
-        désignée par son NOM technique (le champ de dynpro, ``field:RLTYP``
-        pour ``BUT100-RLTYP``), indépendant de la langue là où le titre est
-        traduit. Même forme pour `Get Table Control Cell` et
-        `Set Table Control Cell`.
+        Le numéro trouvé sert ensuite à `Get Table Control Cell`, `Set Table Control Cell` ou
+        `Select Table Row`. Pour une grille ALV, prendre `Find Row By Column Value`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant du table control (voir `Trouver l'identifiant d'un élément`).
+        - ``column_title`` : le titre affiché en tête de colonne, ou ``field:`` suivi du nom
+          technique, ``field:DD03D-FIELDNAME`` par exemple, qui ne change pas avec la langue.
+        - ``value`` : la valeur entière, écrite comme le tableau l'affiche. Un nombre se compare
+          comme son texte. Pour une case à cocher ou un bouton radio, ``X`` ou un texte vide.
+        - ``ignore_case`` : ``True`` ne tient pas compte des majuscules. Par défaut, elles comptent.
+
+        Rend le numéro de la ligne, compté à partir de 0 depuis le début du tableau, ou -1 quand
+        aucune ne correspond. Le keyword fait défiler le tableau pour chercher et le laisse à
+        l'endroit où il s'est arrêté : un identifiant de cellule noté avant peut désigner une autre
+        ligne ensuite. Échoue quand la colonne est inconnue ou quand plusieurs portent ce titre.
 
         Exemple :
         | ${row}=    `Find Table Control Row`    wnd[0]/usr/tabsTAB_STRIP/tabpDEF/ssubTS_SCREEN:SAPLSD41:2201/tblSAPLSD41TC0    field:DD03D-FIELDNAME    CARRNAME
@@ -170,14 +247,14 @@ class TableControlKeywords:
         column = self._table_column_index(table, column_title, table_id)
         total = int(getattr(table, "RowCount", 0) or 0)
         visible = int(getattr(table, "VisibleRowCount", 0) or 0)
-        wanted = value.lower() if ignore_case else value
+        wanted = str(value).lower() if ignore_case else str(value)
         for position, first_local, count in table_control.window_plan(total, visible):
-            table = self._scroll_table_to(table_id, position)
+            table = self._table_window(table_id, position)
             for local in range(first_local, first_local + count):
                 cell = self._cell_text(table, local, column)
                 if cell is None:
                     return -1   # fin des lignes remplies
-                if (cell.lower() if ignore_case else cell) == wanted:
+                if (str(cell).lower() if ignore_case else str(cell)) == wanted:
                     return position + local
         return -1
 
@@ -223,6 +300,16 @@ class TableControlKeywords:
                            or getattr(column, "Name", "") or "").strip())
         return titles
 
+    def _unfilled_row(self, table, table_id, row):
+        """L'échec d'une cellule que l'écran n'a pas : une ligne réservée, jamais remplie."""
+        self.take_screenshot()
+        return AssertionError(
+            "La ligne %s de '%s' n'est pas remplie : RowCount annonce %s "
+            "lignes RÉSERVÉES par l'écran, pas remplies (piège des table "
+            "controls). Read Table Control retourne les lignes réellement "
+            "remplies : compter dessus pour borner les indices."
+            % (row, table_id, getattr(table, "RowCount", "?")))
+
     @staticmethod
     def _cell_text(table, local_row, column):
         """Texte d'une cellule de table control, ou ``None`` si la cellule
@@ -234,15 +321,16 @@ class TableControlKeywords:
         « cellule vide » (valeur légitime), ce dont dépendent l'arrêt de la
         lecture et l'échec actionnable de `Get Table Control Cell`.
 
-        Une cellule *GuiCheckBox* n'a pas de texte : son état se lit sur
+        Une case ou un bouton radio n'a pas de texte à lui : son état se lit sur
         ``Selected`` et se rend en drapeau ABAP (``X``/vide), directement
         comparable à un champ drapeau du dictionnaire (KEYFLAG de DD03L)."""
         try:
             cell = table.GetCell(local_row, column)
-            if getattr(cell, "Type", "") == "GuiCheckBox":
+            if getattr(cell, "Type", "") in ("GuiCheckBox", "GuiRadioButton"):
                 return "X" if getattr(cell, "Selected", False) else ""
             return cell.Text
-        except com_error:
+        except com_error as exc:
+            raise_if_session_is_lost(exc, "la table n'a été lue qu'en partie")
             return None
 
     @staticmethod
@@ -251,6 +339,47 @@ class TableControlKeywords:
         if scrollbar is None:
             return 0
         return int(getattr(scrollbar, "Position", 0) or 0)
+
+    def _row_in_view(self, table_id, row):
+        """``(tableau, index local)`` de la ligne absolue ``row``, une fois affichée.
+
+        SAP contrôle la saisie en cours avant de défiler, et la refuse parfois : la fenêtre reste
+        alors en place (mesuré sur SEPM_SO, un poste sans article). L'index local se déduit donc de
+        la position RELUE, sans quoi il désigne une autre ligne."""
+        table = self.session.findById(table_id)
+        row = int(row)
+        visible = int(getattr(table, "VisibleRowCount", 0) or 0)
+        position, local = table_control.window_for_row(
+            row, int(getattr(table, "RowCount", 0) or 0), visible)
+        if visible <= 0:
+            return table, local
+        first = self._table_scroll_position(table)
+        if not first <= row < first + visible:
+            table = self._scroll_table_to(table_id, position)
+            first = self._table_scroll_position(table)
+            if not first <= row < first + visible:
+                self._refuse_scroll(table_id, row, first)
+        return table, row - first
+
+    def _table_window(self, table_id, position):
+        """Le tableau, affiché exactement à partir de ``position`` (une fenêtre du plan de lecture)."""
+        table = self._scroll_table_to(table_id, position)
+        first = self._table_scroll_position(table)
+        if first != position:
+            self._refuse_scroll(table_id, position, first)
+        return table
+
+    def _refuse_scroll(self, table_id, row, first):
+        self.take_screenshot()
+        try:
+            message = self._read_status_identity()["text"]
+        except (AttributeError, KeyError, com_error):
+            message = ""
+        raise AssertionError(
+            "Le tableau '%s' n'a pas défilé jusqu'à la ligne %s : il commence toujours à la ligne "
+            "%s%s. SAP contrôle la saisie en cours avant de défiler : terminer ou corriger la ligne "
+            "commencée, puis recommencer." % (
+                table_id, row, first, ", et SAP dit « %s »" % message if message else ""))
 
     def _scroll_table_to(self, table_id, position, best_effort=False):
         """Positionne la scrollbar verticale puis *ré-acquiert* l'objet
@@ -273,7 +402,8 @@ class TableControlKeywords:
         try:
             scrollbar.Position = int(position)
             self.wait_until_busy_done()
-        except com_error:
+        except com_error as exc:
+            raise_if_session_is_lost(exc, "la table n'a été lue qu'en partie")
             if not best_effort:
                 raise
             return table

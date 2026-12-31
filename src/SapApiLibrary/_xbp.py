@@ -75,13 +75,22 @@ class XbpSessionMixin(BapiKeywords):
         raise AssertionError(bapi_return.format_bapi_failure("BAPI_XMI_LOGON", failing))
 
     def open_xbp_session(self, alias: str = "default") -> dict[str, Any]:
-        """Ouvre la session *XBP* (``BAPI_XMI_LOGON``, interface 3.0) de la
-        connexion RFC ``alias`` et rend ``{"opened": bool}`` : ``False`` quand
-        elle était déjà ouverte (``XM/E/022``), sans erreur. Les keywords de
-        jobs et de spool ouvrent et referment la leur seuls ; celui-ci sert à
-        appeler soi-même un module XBP, et à éprouver une preuve de fermeture
-        (`Xbp Session Should Be Closed`) sur une session laissée ouverte. À
-        refermer par `Close Xbp Session`.
+        """Ouvre une session XBP, l'interface par laquelle un ordonnanceur externe pilote les jobs de
+        SAP.
+
+        Les keywords de job et de spool ouvrent et referment la leur eux-mêmes. Celui-ci ne sert
+        qu'à appeler soi-même une fonction XBP avec `Call Rfc`, une fonction dont le nom commence
+        par ``BAPI_XBP``.
+
+        Arguments :
+        - ``alias`` : la connexion RFC qui portera la session (voir `Donner un nom à une
+          connexion`).
+
+        Rend un dictionnaire à une clé, ``opened`` : vrai quand la session vient d'être ouverte,
+        faux quand elle l'était déjà, sans erreur.
+
+        Échoue quand SAP refuse pour une autre raison, un droit manquant par exemple. Refermer avec
+        `Close Xbp Session`.
 
         Exemple :
         | ${xbp}=    `Open Xbp Session`    alias=a4h
@@ -90,9 +99,17 @@ class XbpSessionMixin(BapiKeywords):
         return {"opened": self._xbp_logon(alias)}
 
     def close_xbp_session(self, alias: str = "default") -> dict[str, Any]:
-        """Referme la session XBP de ``alias`` (``BAPI_XMI_LOGOFF``) et rend
-        ``{"closed": bool}`` : ``False`` quand aucune n'était ouverte
-        (``XM/E/028``, mesuré), sans erreur ; tout autre refus lève.
+        """Ferme la session XBP d'une connexion RFC.
+
+        XBP est l'interface par laquelle un ordonnanceur externe pilote les jobs de SAP. Ce keyword
+        défait `Open Xbp Session` ; les keywords de job et de spool referment déjà la leur.
+
+        Arguments :
+        - ``alias`` : la connexion RFC qui porte la session (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire à une clé, ``closed`` : vrai quand la session vient d'être fermée, faux
+        quand aucune n'était ouverte. Le keyword peut donc se mettre dans un teardown sans
+        condition. Un autre refus de SAP le fait échouer.
 
         Exemple :
         | ${xbp}=    `Close Xbp Session`    alias=a4h
@@ -108,32 +125,44 @@ class XbpSessionMixin(BapiKeywords):
         raise AssertionError(bapi_return.format_bapi_failure("BAPI_XMI_LOGOFF", failing))
 
     def get_xbp_session_state(self, alias: str = "default") -> dict[str, Any]:
-        """Dit si une session XBP est OUVERTE sur la connexion RFC ``alias`` :
-        ``{"open": bool, "evidence"}``, sans rien changer à l'état constaté.
+        """Dit si une session XBP est ouverte sur une connexion RFC.
 
-        Aucun module ne lit cet état : la sonde tente un logon. Refusé par
-        ``XM/E/022``, il prouve une session déjà ouverte (et rien n'est
-        touché) ; accepté, il prouve qu'aucune ne l'était, et la session qu'il
-        vient d'ouvrir est refermée aussitôt (mesuré sur A4H le 2026-10-01 :
-        second logon ``XM/E/022``, logoff sans session ``XM/E/028``). Né de la
-        revue ISTQB de la campagne du scénario 9 : la session XBP étant
-        désormais partagée, le refus ``XM/E/022`` qui trahissait une session
-        oubliée a disparu, et une fuite ne rougissait plus nulle part.
+        XBP est l'interface par laquelle un ordonnanceur externe pilote les jobs de SAP. SAP n'a pas
+        de fonction qui donne cet état : le keyword essaie d'ouvrir une session. Si SAP répond qu'il
+        y en a déjà une, elle est ouverte ; sinon, celle qu'il vient d'ouvrir est refermée aussitôt.
+        L'état trouvé reste le même.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à examiner (voir `Donner un nom à une connexion`).
+
+        Rend un dictionnaire : ``open`` (vrai ou faux) et ``evidence``, ce qui l'a montré. Pour
+        échouer quand une session est restée ouverte, prendre `Xbp Session Should Be Closed`.
 
         Exemple :
         | ${xbp}=    `Get Xbp Session State`    alias=a4h
         | Should Not Be True    ${xbp}[open]
         """
+        # aucune fonction ne lit cet état, d'où l'essai d'ouverture : un second logon rend
+        # `XM/E/022`, un logoff sans session `XM/E/028`.
         if self._xbp_logon(alias):
             self.close_xbp_session(alias)
             return {"open": False, "evidence": "logon accepté puis refermé"}
         return {"open": True, "evidence": XM_ALREADY_LOGGED_ON}
 
     def xbp_session_should_be_closed(self, alias: str = "default") -> dict[str, Any]:
-        """Échoue si une session XBP est restée ouverte sur la connexion RFC
-        ``alias`` (voir `Get Xbp Session State`) : la moitié XBP d'une preuve
-        de fermeture, à poser AVANT de fermer la connexion RFC (une session
-        XMI ne survit pas à sa connexion).
+        """Échoue quand une session XBP est restée ouverte sur une connexion RFC.
+
+        À mettre en fin de suite, quand on appelle soi-même les fonctions XBP (l'interface par
+        laquelle un ordonnanceur externe pilote les jobs de SAP), pour s'assurer que rien n'est
+        resté ouvert.
+
+        Arguments :
+        - ``alias`` : la connexion RFC à examiner (voir `Donner un nom à une connexion`).
+
+        L'appeler avant `Close Rfc Connection` : la session disparaît avec sa connexion, et il n'y
+        aurait plus rien à vérifier. En cas d'échec, `Close Xbp Session` la referme.
+
+        Rend le même dictionnaire que `Get Xbp Session State`.
 
         Exemple :
         | `Xbp Session Should Be Closed`    alias=a4h

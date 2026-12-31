@@ -42,6 +42,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Optional
 
+from sapfx_common.bapi_return import failing_messages, iter_bapi_messages, message_identity
+
 __all__ = [
     "AUDIT_COVERAGE_VERDICTS",
     "classify_account_usability",
@@ -461,6 +463,21 @@ def count_audit_log_entries(log: Iterable[Mapping[str, Any]]) -> dict[str, int]:
         if _clean(row.get("SLGUSER")):
             user += 1
     return {"total": total, "user": user, "system": total - user}
+
+
+def audit_read_problem(answer: Mapping[str, Any]) -> str:
+    """Pourquoi une réponse de ``RSAU_API_GET_LOG_DATA`` ne vaut pas une lecture du
+    journal (table absente, erreur, nombre annoncé différent), ou un texte vide."""
+    if "ET_LOG" not in answer:
+        return "la réponse de RSAU_API_GET_LOG_DATA ne porte pas la table ET_LOG"
+    refusals = failing_messages(iter_bapi_messages(answer, "ET_RETURN"))
+    if refusals:
+        return " ; ".join("%s : %s" % (message_identity(m) or m["type"], m["message"]) for m in refusals)
+    reported, found = reported_audit_count(answer.get("ET_RETURN"))[0], len(answer["ET_LOG"] or [])
+    if reported not in (None, found):
+        return "SAP annonce %s entrées et en rend %d" % (reported, found)
+    return ""
+
 
 def reported_audit_count(returns: Any) -> tuple[Optional[int], bool]:
     """Le nombre d'entrées que ``RSAU_API_GET_LOG_DATA`` annonce (message

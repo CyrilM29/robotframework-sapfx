@@ -48,7 +48,20 @@
     return { name: name, utc: false, unsupported: false };
   }
 
-  function isoOf(value, utc) {
+  // La donnée garde parfois une date sous sa propre forme (`source` du type : un horodatage en
+  // millisecondes, `20260304`) : le type sait la lire et l'écrire. Mesuré le 2026-12-30 sur
+  // `sap.ui.table.sample.Basic` : la date était bien saisie, et relue `1772578800000`, donc refusée.
+  function sourceFormat(type) {
+    try { return (type.oFormatOptions.source && type.getModelFormat()) || null; } catch (e) { return null; }
+  }
+
+  function isoOf(value, utc, source) {
+    if (source && value != null && value !== '' && !(value instanceof Date)) {
+      try {
+        const read = source.parse(value);
+        if (read instanceof Date && !isNaN(read)) value = read;
+      } catch (e) {}
+    }
     if (value instanceof Date) {
       const pad = (n) => (n < 10 ? '0' : '') + n;
       const y = utc ? value.getUTCFullYear() : value.getFullYear();
@@ -69,7 +82,7 @@
 
   function modelIso(owner, info) {
     try {
-      if (info.binding) return isoOf(info.binding.getValue(), info.kind.utc);
+      if (info.binding) return isoOf(info.binding.getValue(), info.kind.utc, sourceFormat(info.type));
       if (owner.getDateValue) return isoOf(owner.getDateValue(), false);
     } catch (e) {}
     return '';
@@ -112,7 +125,9 @@
     if (info.type && typeof info.type.formatValue === 'function') {
       const asDate = info.kind.utc ? new Date(Date.UTC(parts.y, parts.m - 1, parts.d))
                                    : new Date(parts.y, parts.m - 1, parts.d);
+      const source = sourceFormat(info.type);
       const candidates = info.kind.utc ? [asDate] : [req.iso, asDate];
+      try { if (source) candidates.unshift(source.format(asDate)); } catch (e) {}
       for (let i = 0; i < candidates.length; i++) {
         try {
           const text = info.type.formatValue(candidates[i], 'string');

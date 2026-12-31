@@ -2,6 +2,9 @@
 
 # Fiori / web side (phase 2)
 
+> The `tests/`, `resources/`, `scripts/` and `tools/` folders cited here belong to
+> the maintainer's workbench and are not part of the public repository.
+
 The web half of the project. It automates SAP Fiori / S/4HANA (SAPUI5) apps and
 plugs into the **same** Robot Framework business vocabulary as the ECC side, so
 tests read identically across channels (see [architecture.md](architecture.md)).
@@ -52,6 +55,50 @@ addressing the **DOM** and address the **UI5 control** instead.
   `Wait For Ui5 Idle    load_state=networkidle` also waits for the requests started
   before the bundle was injected; a rest that does not come names the requests
   still in flight.
+- **Waiting for a state** needs no `Wait Until Keyword Succeeds` loop in the
+  suite:
+
+  | What the test waits for | Keyword |
+  | --- | --- |
+  | the page loaded, idle and drawn; its theme applied | `Wait For Ui5 Ready`, `Wait For Ui5 Theme` |
+  | a dialog or a popover, open then closed | `Wait For Ui5 Popup`, `Wait For Ui5 Popup To Close` |
+  | a toast, which lasts three seconds | `Wait For Ui5 Toast` |
+  | a property, a number of controls, table rows | `Ui5 Property Should Be`, `Wait For Ui5 Match Count`, `Wait For Ui5 Table Rows` |
+  | an element gone, per engine | `Ui5 Control Should Not Be Visible`, `Sid ...`, `Wc Control ...`, `Dom Element Should Not Be Visible` |
+  | an address reached | `Wait For Page Location` |
+
+  They share one rule: a page that cannot be read (still loading, without the
+  expected engine, session lost) is neither an absence nor a count of zero. The
+  wait goes on, then fails saying so.
+- **Choosing a value** goes through the key or the value, never the position:
+  `Select Ui5 Dropdown Entry By Key` for a list, `Pick Ui5 Value Help` for a
+  value help (`F4`), which searches the value when the dialog draws only part of
+  its rows and reads the field back. `Find Ui5 Table Row`, `Click Ui5 Table Row`
+  and `Select Ui5 Table Row` designate a table row by the value of a column,
+  scrolling a long table down to it, and `Select Ui5 Tab By Key` opens a tab.
+- **Filling a form** goes through the names on the screen: `Fill Ui5 Fields` takes
+  `Label=value` pairs and picks the gesture each field asks for (text, date,
+  checkbox, list, several values), `Read Ui5 Fields` returns them all and `Ui5
+  Fields Should Be` waits for them. The same name works in every other keyword,
+  with `label=`: UI5 itself says which label belongs to which field.
+- **Reading a whole list**: a page has loaded only its first rows, thirty out of
+  4,133 for instance. `Read Full Ui5 Table` goes down, waits for each page of rows,
+  reads it twice alike and checks the final count against the announced total. A
+  `sap.ui.table` recycles its rows: each one is filed at its own place, never in the
+  order it is seen.
+- **Typing in a table** goes through the headers of the columns: `Add Ui5 Table
+  Rows` clicks the button that adds a row, recognizes the new row by its data,
+  wherever the application puts it, and fills it; `Fill Ui5 Table Row` corrects an
+  existing row. A table redraws and recycles its rows: the row is looked for again
+  before each cell.
+- **Setting a state** says what the screen must show, not how many clicks:
+  `Set Ui5 Checked State` checks or unchecks a checkbox, a switch, a radio
+  button or a toggle button, does nothing when it is already so, and waits for
+  the screen to show it.
+- **The answer of the application to a gesture**: `Wait For Ui5 Message` waits
+  for the message that was not there before, by type, field or code. An SAP
+  Fiori elements page keeps its messages back while its error dialog is open:
+  close it first.
 
 ```robotframework
 Click Ui5 Control    controlType=Button    properties={'text': 'Create'}
@@ -78,6 +125,23 @@ GUI scripting (``wnd[0]/usr/ctxtVBAK-VBELN``). `Resolve Sid` matches it with a
 OpenUI5 Demo Kit has no WebGUI, so this engine is proven live on an ABAP system; the
 SID-XPath builder and the capture logic are also unit-tested.
 
+**Moving and judging**: `Run Webgui Transaction` changes the transaction inside the
+open session (the `~transaction=` address opens a new one on the server each time) and
+judges the transaction really active. `Get Webgui Status Message` and
+`Webgui Status Message Should Be` read the message type, the same in every language.
+`Dismiss Webgui Windows` closes the windows above the screen without accepting anything,
+and `Log Off Webgui Session` ends the session. After a gesture, the previous screen stays displayed
+until SAP answers: these keywords, and `Sid Should Not Be Visible`, wait for that answer
+before judging.
+
+**Filling a screen by its labels**: `Fill Webgui Fields`, `Read Webgui Fields` and `Webgui
+Fields Should Be` name each field as `Fill Screen Fields` does on SAP GUI, with the same
+names: the page publishes the SAP GUI type of every element and the label SAP attaches to
+it, so one resolver serves both channels. `Send Webgui Vkey` sends a key and fails when the
+page does not pass it on to SAP, which is how the browser stays silent about a function that
+is not active. `Pick Webgui F4 Value` picks a value in the input help of a field: the help shows
+ten or twenty rows and the page receives the others on the way down, so it is read to its end first.
+
 The channel also **reads tables**: `Read Webgui Grid` / `Get Webgui Grid Info` turn
 an ALV rendered as HTML into rows keyed by the TECHNICAL column ids, and
 `Get Webgui Session Identity` reads the system behind the session (the WebGUI mirror
@@ -89,10 +153,13 @@ frozen-column grid into two HTML tables (`<id>-mrss-cont-left-content` and
 indexing the grid's own ``ColumnIDs``), so the reader addresses by SID and never by
 DOM structure. And the grid PUBLISHES its contract in its ``lsdata``: column ids,
 ``totalRows``, ``visibleRows``, ``scrolling``, ``clientCellThreshold``. That last
-point matters more than it looks: the server sends only one PAGE of rows (200
-measured against 2000 declared) and RENUMBERS them from 1, so a grid reading is
-often partial and nothing in the rows shows it. `declared_rows` is returned for
-exactly that, and `Table Extract Should Be Complete` (`sapfx_common.table_extract`)
+point matters more than it looks: the server sends only the FIRST rows (43 to 200
+measured against 2000 declared), so a grid reading is often partial and nothing in
+the rows shows it. `Read Full Webgui Grid` goes down by the scroll bar and files each
+row under its number, which is absolute: the page drops the oldest rows on the way.
+`Find Webgui Grid Row`, `Double Click Webgui Grid Row` and `Select Webgui Grid Row` take
+one row by the value of a column, and go down to it when it is not on screen.
+`declared_rows` is returned for the partial case, and `Table Extract Should Be Complete` (`sapfx_common.table_extract`)
 is the refusal rule the three channels share.
 
 ### UI5 Web Components: the `wc` engine
@@ -110,7 +177,11 @@ of other components (6 hosts in light DOM, 16 in depth, three `ui5-button`
 among them that the engine could not see):
 
 - `tag=Button` (short type) matches `ui5-button` **and scoped tags**
-  `ui5-button-<suffix>` (UI5 WC scoping); a full tag (`tag=ui5-button`) works too;
+  `ui5-button-<suffix>` (UI5 WC scoping); a full tag (`tag=ui5-button`) works too.
+  It designates that component alone, never a sibling of its family
+  (`ui5-button-badge`): each UI5 Web Component carries its pure name as an
+  attribute, and the engine compares that name. A host without the attribute is
+  compared by its tag, a scoping suffix allowed;
 - `properties=` matches host attributes/properties with the *same* matcher as
   the role engine (case-insensitive substring, bounded `/regex/`: shared
   `valueMatches` implementation); `text=` matches the trimmed `textContent`;
@@ -119,10 +190,11 @@ among them that the engine could not see):
   convention `accessible-name` (attribute) / `accessibleName` (non-reflected
   JS property), then label/visible text. The user-intent locator for an
   icon-only `ui5-button` or an unlabelled `ui5-input`;
-- WC hosts often have no id, so matches come back as **CSS light-DOM paths**
-  anchored at the closest ancestor with an id; the open shadow roots are pierced
-  by Playwright's CSS for the actual click/fill (`Click Wc Control`,
-  `Fill Wc Input` targets the internal `<input>`).
+- WC hosts often have no id, so matches come back as **CSS paths** anchored at
+  the closest ancestor with an id; a shadow root boundary becomes a DESCENDANT
+  combinator (a space), the only form Playwright's CSS can pierce for the actual
+  click and fill (`Click Wc Control`, `Fill Wc Input` targets the internal
+  `<input>`).
 
 The web recorder captures/records WC hosts on registry-less pages too
 (`Click Wc Control`, Alt+click assertions). Proven live
@@ -219,11 +291,15 @@ matcher, interactable-element drilling, and the Spy's priority property allowlis
 are derived from **playwright-sap** (Apache-2.0; see the project NOTICE),
 re-implemented as a single injected bundle (no Playwright fork) for Robot Framework.
 
-> **Why not `RecordReplay.findDOMElementByControlSelector`?** An earlier design used
-> SAP's `sap.ui.test.RecordReplay`. In validation against OpenUI5 1.149 that API
-> threw internally (`reading 'ancestor'`) outside the full OPA5 pipeline, even with
-> a hardcoded valid selector. The registry/tree approach is more robust and
-> dependency-light.
+> **Why not `RecordReplay.findDOMElementByControlSelector`?** SAP's
+> `sap.ui.test.RecordReplay` works, and wdi5 is built on it. This page used to say
+> that it threw internally (`reading 'ancestor'`) outside the OPA5 pipeline: that
+> was our mistake. Our first design passed the selector bare, where the API expects
+> it wrapped, `{selector: {...}}`. Measured on 2026-12-27 on UI5 1.71, 1.149 and
+> 1.154: wrapped, it resolves; bare, the same error comes back. We keep our own
+> engines because they also count matches, resolve XPath and DOM containment, and
+> load no test module into the application (`findAllDOMElementsByControlSelector`,
+> for one, does not exist in 1.71).
 >
 > **Composite inputs.** `sap.m.Input` / `SearchField` render an inner
 > `<input>`/`<textarea>` inside the control root `<div>`; you cannot type into the

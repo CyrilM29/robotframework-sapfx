@@ -2,6 +2,9 @@
 
 # Architecture
 
+> Les dossiers `tests/`, `resources/`, `scripts/` et `tools/` cités ici
+> appartiennent à l'atelier du mainteneur et ne font pas partie du dépôt public.
+
 ## Deux paradigmes SAP, un seul vocabulaire de test
 
 SAP expose deux univers d'automatisation qui ne partagent presque rien au niveau technique :
@@ -87,9 +90,10 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     `sapfx_common.healing`) pour qu'un agent (ou un humain) puisse auto-corriger un
     identifiant presque juste.
   - `_grid` : ergonomie ALV (par *titre* de colonne, `Read Grid` → liste de dicts,
-    adressage de ligne par **contenu** avec `Get Cell Value By Row Content`), plus
-    `Read Abap List` pour les sorties liste classiques (aucun objet grille
-    scriptable : lignes reconstruites géométriquement depuis les labels positionnés).
+    adressage de ligne par **contenu** avec `Get Cell Value By Row Content`).
+  - `_abap_list` : `Read Abap List` lit une sortie liste classique jusqu'à sa
+    dernière ligne (aucun objet grille scriptable : lignes reconstruites
+    géométriquement depuis les labels positionnés).
   - `_perception` : `Get Screen Signature` (vue texte en lecture seule de l'écran actif ;
     `mode=diff` ne retourne que ce qui a changé depuis la perception précédente ;
     `pair_renames=True` le transforme en **diff intelligent** : les lignes disparues/apparues
@@ -121,6 +125,13 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     n'est jamais une position de grille) ; la lecture préfère les champs
     modifiables puis replie sur la lecture seule (dynpros d'affichage). Les
     ids restent le chemin nominal dans `resources/`.
+  - `_screen_fields` : **plusieurs champs en un appel**, `Fill Screen Fields`,
+    `Read Screen Fields`, `Screen Fields Should Be`, sur les mêmes noms. Le
+    contrat (valeurs nommées, dates, états, `Nom @ 2`, secrets masqués) vit dans
+    `sapfx_common.named_fields` et sert aussi à `Fill Ui5 Fields` et `Fill Webgui Fields`.
+  - `_table_control_rows` : **des lignes ajoutées dans un tableau de saisie**,
+    `Fill Table Control Rows` : la ligne libre, les valeurs par titre de
+    colonne, Entrée, et le verdict de SAP sur chaque ligne.
   - `_embedded_browser` : le **pont contrôle-navigateur-embarqué** (WebView2/CDP,
     workflow documenté par RoboSAPiens ; voir `NOTICE`) : `Enable Embedded
     Browser Debugging` avant le démarrage du client SAP, puis `Switch To
@@ -136,7 +147,8 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     exécute un clic win32 matériel à une position **relative à l'élément**
     (survit aux déplacements de fenêtre ; journalisé, jamais silencieux).
     Les ids et libellés restent le chemin nominal.
-  - `_trees`, `_combobox`, `_menus`, `_grid_actions`, `_windows` (2026-09-07,
+  - `_trees`, `_tree_items`, `_combobox`, `_menus`, `_grid_actions`,
+    `_grid_cell_actions`, `_windows` (2026-09-07,
     le lot qui a fermé le registre de capacités SAP GUI) : **arbres**
     (`Read Tree Nodes`, `Select Tree Node By Text`/`By Path`, clés opaques
     conservées telles quelles, arbres à colonnes lus par leur colonne
@@ -146,10 +158,18 @@ SapEccLibrary(ConnectionKeywords, WaitKeywords, GridKeywords,
     convertissent une entrée ISO/technique en ce que le dynpro accepte), la
     **barre de menus par chemin** (`Select Menu Item`), les **actions de
     grille** au-delà de la lecture (`Double Click Grid Cell`, menu contextuel
-    par code fonction, inventaire de la barre, `Sort Grid By Column`) et les
+    par code fonction, inventaire de la barre, `Sort Grid By Column` ; le lien
+    ou le bouton d'une cellule, une case et un choix de lignes, relus tous
+    deux : `Click Grid Cell`, `Set Grid Checkbox State`, `Select Grid Rows` ;
+    les mêmes gestes sur un arbre à colonnes : `Click Tree Item`, `Set Tree
+    Checkbox State`) et les
     **fenêtres modales** (`Dismiss Modal Window` : plusieurs dialogues SAP
     refusent `sendVKey`, les replis pressent le bon bouton et la disparition
-    est vérifiée). La perception elle-même affiche `GuiShell/<SubType>`,
+    est vérifiée). `_screen_checks` dit où la session se trouve après un
+    geste, par des noms techniques (`Current Screen Should Be`,
+    `Modal Window Should Be Open`, `Modal Window Should Not Be Open`) : chacun
+    attend, et son échec donne l'écran réel, la fenêtre qui le couvre et le
+    message de la barre de statut. La perception elle-même affiche `GuiShell/<SubType>`,
     refuse de servir un ProgID en guise de valeur, et ÉCHOUE en nommant la
     cause quand la session est illisible au lieu de rendre une vue vide ; le
     rail STA ré-attache la session par thread. Logique pure dans
@@ -242,6 +262,11 @@ d'ECC/S4) et **v4** (CAP, S/4 moderne) derrière un seul jeu de keywords
 `Post Odata` avec le protocole de token **CSRF** SAP), plus le RFC optionnel
 via `pyrfc` quand il est installé. Les échecs HTTP sont auto-corrigibles
 (statut, URL effective, extrait du corps).
+
+Ce que SAP écrit après avoir rendu la main (mise à jour asynchrone, job, tRFC)
+s'attend avec `Wait For Rfc Table Rows` et `Wait For Odata Entities` : ils rendent
+les lignes une fois arrivées, et une lecture refusée (champ inconnu, droit manquant)
+échoue tout de suite avec sa cause, au lieu d'être rejouée jusqu'au délai.
 
 Le patron canonique est la **suite flagship cross-paradigme**
 (`tests/robot/flagship_cross_paradigm.robot`) : le même fait métier vérifié par

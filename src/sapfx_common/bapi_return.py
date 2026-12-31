@@ -45,6 +45,19 @@ def iter_bapi_messages(result: Mapping[str, Any],
     return messages
 
 
+def missing_return_table(function_name: str, return_key: str,
+                         result: Mapping[str, Any]) -> str:
+    """Ce qu'il faut dire quand la BAPI ne rend pas la table de messages
+    ``return_key`` ; vide quand elle la rend, même sans message. Une table
+    absente n'est pas une BAPI sans erreur : personne n'a rien jugé."""
+    if return_key in result:
+        return ""
+    return ("La BAPI %s ne rend pas de table de messages %s : rien n'a été jugé, un refus passerait "
+            "inaperçu. Paramètres rendus : %s. Remède : nommer la bonne table par return_key, ou "
+            "appeler le module par Call Rfc s'il n'en a aucune."
+            % (function_name, return_key, ", ".join(sorted(map(str, result))) or "aucun"))
+
+
 def failing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filtre les messages dont le TYPE est bloquant (``E``/``A``/``X``)."""
     return [m for m in messages if m.get("type") in FAILING_TYPES]

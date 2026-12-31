@@ -50,7 +50,7 @@ effet de bord.
 | `Connect To Existing Connection` ne regarde que la première connexion | regarde toutes les connexions ouvertes, et les liste quand aucune ne correspond |
 | `Open Connection` rend la main dès que l'objet connexion existe | attend sa session (jusqu'à `default_timeout`) |
 | `Set Explicit Wait` lit son propre format de durée | accepte toute durée Robot Framework (`1.5`, `500 ms`, `2 min`) et rend l'ancienne valeur |
-| `Run Transaction` vérifie le texte localisé de la barre d'état | compare la transaction active (`session.Info.Transaction`) au code demandé, quelle que soit la langue ; gère les tcodes à namespace (`/BEV1/RCA01`) |
+| `Run Transaction` vérifie le texte localisé de la barre d'état | compare la transaction active (`session.Info.Transaction`) au code demandé, quelle que soit la langue ; gère les tcodes à namespace (`/BEV1/RCA01`) ; refuse `/o...`, qui ouvre une autre fenêtre (`Create Gui Session` le fait) |
 | `Select From List By Label` affecte l'entrée et lui fait confiance | refuse une combo en affichage ou un libellé inconnu (entrées listées), et relit la sélection sur l'élément ré-acquis par son id : une combo à code fonction reconstruit l'écran pendant la sélection |
 | `Doubleclick Element` et `Select Context Menu Item` appellent l'API des arbres sur une grille ALV | visent la cellule de la grille, puis ouvrent son détail ou son menu contextuel |
 

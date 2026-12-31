@@ -30,9 +30,11 @@ from sapfx_common.robot_args import as_name_list
 #: reliquat du système BW) : jamais modifiés ni retirés.
 PROTECTED_MESSAGE_TYPES = ("RSRQST", "RSINFO", "RSSEND")
 
-#: Modes de sortie d'un profil sortant (``EDP13-OUTMOD``) : 1 = collecter,
-#: 2 = transférer immédiatement, 4 = collecter puis transférer.
-OUTPUT_MODES = ("1", "2", "4")
+#: Modes de sortie d'un profil sortant (``EDP13-OUTMOD``, domaine ``EDI_OUTMOD``) :
+#: 1 = transférer immédiatement et lancer le sous-système externe, 2 = transférer
+#: immédiatement, 3 = collecter, transférer et lancer le sous-système,
+#: 4 = collecter puis transférer.
+OUTPUT_MODES = ("1", "2", "3", "4")
 
 #: Modes de traitement d'un profil entrant (``EDP21-INMOD``) : 1 = tout de
 #: suite, 3 = par programme d'arrière-plan. ``2`` est obsolète et ``4`` refusé
@@ -44,6 +46,12 @@ OUTBOUND_READ_FIELDS = ("RCVPRN", "RCVPRT", "RCVPFC", "MESTYP", "MESCOD",
                         "PCKSIZ")
 INBOUND_READ_FIELDS = ("SNDPRN", "SNDPRT", "SNDPFC", "MESTYP", "MESCOD",
                        "MESFCT", "TEST", "EVCODE", "INMOD")
+
+
+def technical_name(value: Any) -> str:
+    """Un nom technique d'IDoc (partenaire, port, type) comme SAP l'enregistre :
+    en majuscules, seule forme que ses lectures retrouvent."""
+    return str(value).strip().upper()
 
 
 def require_in_list(message_type: Any, allowed: Any) -> str:
@@ -90,27 +98,34 @@ def validate_mode(value: Any, allowed: Sequence[str], argument: str) -> str:
 def outbound_key(client: str, partner: str, partner_type: str,
                  message_type: str) -> dict[str, str]:
     """La clé d'un profil sortant (``EDK13``)."""
-    return {"MANDT": str(client).strip(), "RCVPRN": str(partner).strip(),
-            "RCVPRT": str(partner_type).strip(), "RCVPFC": "",
-            "MESTYP": str(message_type).strip(), "MESCOD": "", "MESFCT": "",
+    return {"MANDT": str(client).strip(), "RCVPRN": technical_name(partner),
+            "RCVPRT": technical_name(partner_type), "RCVPFC": "",
+            "MESTYP": technical_name(message_type), "MESCOD": "", "MESFCT": "",
             "TEST": ""}
 
 
 def inbound_key(client: str, partner: str, partner_type: str,
                 message_type: str) -> dict[str, str]:
     """La clé d'un profil entrant (``EDK21``)."""
-    return {"MANDT": str(client).strip(), "SNDPRN": str(partner).strip(),
-            "SNDPRT": str(partner_type).strip(), "SNDPFC": "",
-            "MESTYP": str(message_type).strip(), "MESCOD": "", "MESFCT": "",
+    return {"MANDT": str(client).strip(), "SNDPRN": technical_name(partner),
+            "SNDPRT": technical_name(partner_type), "SNDPFC": "",
+            "MESTYP": technical_name(message_type), "MESCOD": "", "MESFCT": "",
             "TEST": ""}
 
 
+def profile_label(partner: Any, partner_type: Any, message_type: str) -> dict[str, str]:
+    """La clé d'un profil telle qu'on la rend à l'appelant."""
+    return {"partner": technical_name(partner), "partner_type": technical_name(partner_type),
+            "message_type": message_type}
+
+
 def package_size_value(value: Any) -> str:
-    """La taille de paquet sur quatre chiffres (``NUMC``)."""
+    """La taille de paquet sur quatre chiffres (``NUMC``) ; une valeur que le
+    champ ne tient pas est refusée, jamais coupée."""
     text = str(value).strip()
-    if not text.isdigit() or int(text) < 1:
-        raise ValueError("package_size doit être un entier d'au moins 1, reçu %r." % (value,))
-    return text.zfill(4)[-4:]
+    if not text.isdigit() or not 1 <= int(text) <= 9999:
+        raise ValueError("package_size : un entier de 1 à 9999 est attendu, reçu %r." % (value,))
+    return "%04d" % int(text)
 
 
 def outbound_record(key: Mapping[str, str], idoc_type: str, port: str,
@@ -121,7 +136,7 @@ def outbound_record(key: Mapping[str, str], idoc_type: str, port: str,
         raise ValueError("idoc_type et port sont obligatoires pour un profil sortant.")
     record = dict(key)
     record.update({
-        "IDOCTYP": str(idoc_type).strip().upper(), "RCVPOR": str(port).strip(),
+        "IDOCTYP": technical_name(idoc_type), "RCVPOR": technical_name(port),
         "OUTMOD": validate_mode(output_mode, OUTPUT_MODES, "output_mode"),
         "PCKSIZ": package_size_value(package_size), "SYNCHK": "X",
         "USRTYP": "US", "USRKEY": str(user).strip(),

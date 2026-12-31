@@ -90,12 +90,16 @@ def split_path(path: str, separator: str = PATH_SEPARATOR) -> list[str]:
             if part.strip()]
 
 
-def format_candidates(nodes: Sequence[TreeNode], limit: int = 15) -> str:
-    """Liste lisible ``clé -> texte`` pour un message d'échec actionnable."""
+def format_candidates(nodes: Sequence[TreeNode], limit: int = 15,
+                      total: Optional[int] = None) -> str:
+    """Liste lisible ``clé -> texte`` pour un message d'échec actionnable.
+    ``total`` : le nombre de nœuds de l'arbre quand ``nodes`` n'en porte que
+    les premiers."""
     lines = ["  - %r -> %s" % (node.key, node.text or "(sans texte)")
              for node in list(nodes)[:limit]]
-    if len(nodes) > limit:
-        lines.append("  ... (%d nœuds en tout)" % len(nodes))
+    total = len(nodes) if total is None else total
+    if total > len(lines):
+        lines.append("  ... (%d nœuds en tout)" % total)
     return "\n".join(lines)
 
 

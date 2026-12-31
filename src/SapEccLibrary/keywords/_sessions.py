@@ -43,7 +43,12 @@ from robot.utils import timestr_to_secs
 
 from sapfx_common.com_safety import is_dead_server_error, is_wrong_thread_error
 from sapfx_common.polling import poll_until
-from sapfx_common.secrets import reveal_secret
+
+from ._multiple_logon_dialog import OtherLogons
+
+
+# Le temps que met une session fermée à dire qu'elle n'existe plus.
+_CLOSED_SECONDS = 3
 
 
 class SessionKeywords:
@@ -63,46 +68,40 @@ class SessionKeywords:
         def _set_active_alias(self, alias: str) -> None: ...
         def open_connection_by_string(self, connection_string: str) -> None: ...
         def open_connection(self, connection_name: str) -> None: ...
-        def send_vkey(self, vkey_id: Any, window: int = 0) -> None: ...
-        def wait_until_busy_done(self, timeout: Any = None) -> None: ...
-        def take_screenshot(self, screenshot_name: str = "sap-screenshot") -> None: ...
-        def dismiss_information_dialogs(self, max_dialogs: int = 5) -> list: ...
+        def log_in_to_sap(self, *args: Any, **kwargs: Any) -> None: ...
 
     def open_sap_session(self, alias, connection_string=None, connection_name=None,
                          user=None, password: "str | Secret | None" = None,
-                         client=None, language=None):
-        """Ouvre une *nouvelle connexion SAP* enregistrée sous ``alias`` et
-        l'active. Le moteur de scripting doit déjà être joignable (`Connect To
-        Session` / `Open Sap Logon` une fois par process : le Logon Pad est
-        PARTAGÉ par toutes les sessions).
+                         client=None, language=None, other_logons: OtherLogons = "keep"):
+        """Ouvre une nouvelle connexion à un système SAP, lui donne un nom et en fait la session
+        active.
 
-        Exactement une des deux formes : ``connection_string=/H/hôte/S/32NN``
-        (système sans entrée Logon préenregistrée : image Docker, serveur
-        local) ou ``connection_name=`` (description d'une entrée SAP Logon).
+        À prendre quand un test travaille dans plusieurs sessions : deux systèmes, ou deux
+        utilisateurs. Le nom sert ensuite à passer de l'une à l'autre avec `Switch Sap Session`.
+        Pour une seule connexion, `Open Connection` et `Log In To Sap` suffisent. Pour une deuxième
+        fenêtre du même utilisateur, `Create Gui Session` évite une nouvelle connexion.
 
-        Un ``alias`` dont la session vit encore est refusé ; un alias dont la
-        session n'existe plus (fermée, ou SAP Logon arrêté) est repris.
+        Arguments :
+        - ``alias`` : le nom à donner à la session, libre, ``acheteur`` par exemple. Refusé s'il
+          désigne déjà une session ouverte.
+        - ``connection_string`` : l'adresse du serveur, comme dans `Open Connection By String`.
+        - ``connection_name`` : le nom de l'entrée dans SAP Logon, comme dans `Open Connection`.
+          Donner l'un des deux, jamais les deux.
+        - ``user``, ``password``, ``client``, ``language`` : de quoi se connecter, comme dans `Log
+          In To Sap`. Sans ``user``, l'écran de logon reste affiché.
+        - ``other_logons`` : si l'utilisateur est déjà connecté ailleurs, ``keep``, par défaut,
+          garde ses autres connexions ; ``end`` les termine, et leurs saisies non enregistrées sont
+          perdues.
 
-        ``user=`` (avec ``password=``, ``client=``, ``language=`` optionnels)
-        déroule aussi l'écran de connexion SAP standard (champs ``RSYST-*``).
-        ``password`` accepte le type ``Secret`` de Robot Framework 7.4 ;
-        créez la variable typée dès la ligne de commande
-        (``-v "SAP_PASSWORD: Secret:<motdepasse>"``) : la valeur est alors
-        masquée partout, même en TRACE ; ce keyword ne la journalise jamais,
-        y compris pour une chaîne ordinaire. Un login qui ne se
-        termine pas (mauvais identifiants, popup multi-logon ``wnd[1]``, mot
-        de passe expiré) échoue en le nommant, écran capturé, et la connexion
-        ouverte par ce keyword est refermée. Les dialogues d'INFORMATION qui
-        suivent la connexion (`Dismiss Information Dialogs` : l'avis
-        d'expiration de licence d'a4h, par exemple) sont refermés et leur
-        texte journalisé ; tout autre dialogue reste ouvert. Pour une 2e
-        session du MÊME utilisateur, préférer `Create Gui Session` : aucun
-        re-login, donc aucun popup multi-logon.
+        Rend le nom de la session. SAP Logon doit être lancé et la bibliothèque attachée (`Open Sap
+        Logon` ou `Connect To Session`, une fois par suite). Échoue comme `Open Connection`, `Open
+        Connection By String` et `Log In To Sap` : la connexion ouverte est alors refermée, et la
+        session d'avant redevient active.
 
         Exemple :
         | `Open Sap Logon`
         | `Open Sap Session`    erp    connection_string=/H/vhcala4hci/S/3200
-        | ...    user=DEVELOPER    password=${SAP_PASSWORD}    client=001
+        | ...    user=DEVELOPER    password=${SAP_PASSWORD}    client=001    other_logons=keep
         | ${transaction}=    `Get Current Transaction`
         | Should Be Equal    ${transaction}    SESSION_MANAGER
         """
@@ -121,7 +120,7 @@ class SessionKeywords:
             else:
                 self.open_connection(connection_name)
             if user is not None:
-                self._log_in_on_active_session(user, password, client, language)
+                self.log_in_to_sap(user, password, client, language, other_logons)
         except Exception:
             # rollback : jamais d'alias fantôme, de bascule silencieuse, ni de
             # fenêtre orpheline que plus aucun alias n'atteint.
@@ -132,16 +131,27 @@ class SessionKeywords:
         return alias
 
     def create_gui_session(self, alias, timeout=None):
-        """Ouvre une *2e fenêtre/session* sur la connexion ACTIVE (même
-        système, même utilisateur, l'équivalent scripté de ``/o``) et
-        l'enregistre sous ``alias``, qui devient la session active.
+        """Ouvre une deuxième fenêtre SAP sur la connexion active, sans se reconnecter.
 
-        AUCUN nouveau login : pas de popup multi-logon, c'est la voie
-        recommandée pour le scénario « poser une donnée dans une session,
-        la vérifier dans l'autre ». La création étant asynchrone, on attend
-        (jusqu'à ``timeout``, défaut ``default_timeout``) que la nouvelle
-        session apparaisse sur la connexion. Un refus dans les délais nomme
-        la limite serveur probable (``rdisp/max_alt_modes``, 6 max).
+        Même système, même utilisateur, une autre transaction : de quoi enregistrer une donnée dans
+        une fenêtre et la vérifier dans l'autre. Un utilisateur fait de même en tapant ``/oSE16``
+        dans le champ de commande. La nouvelle fenêtre devient la session active ; `Switch Sap
+        Session` revient à la première. Pour un autre utilisateur ou un autre système, prendre `Open
+        Sap Session`.
+
+        Arguments :
+        - ``alias`` : le nom à donner à la nouvelle session, libre. Refusé s'il désigne déjà une
+          session ouverte.
+        - ``timeout`` : combien de temps attendre la fenêtre au plus ; sans lui, le délai par défaut
+          (voir `Attendre SAP`).
+
+        Rend le nom de la session. La session de départ garde le sien ; ouverte sans nom, elle
+        s'appelle ``default``.
+
+        Échoue quand aucune session n'est ouverte. Échoue aussi quand la fenêtre n'apparaît pas à
+        temps : SAP limite le nombre de fenêtres par connexion (paramètre serveur
+        ``rdisp/max_alt_modes``, six au plus). Fermer celles qui ne servent plus avec `Close Sap
+        Session`.
 
         Exemple :
         | `Create Gui Session`    second
@@ -191,11 +201,17 @@ class SessionKeywords:
         return alias
 
     def switch_sap_session(self, alias):
-        """Bascule la *session active* vers ``alias`` : tous les keywords
-        suivants (saisie, transaction, perception…) s'exécutent dessus. Le
-        multi-session est un multiplexage : une session active à la fois,
-        bascule explicite ; jamais deux threads sur deux sessions. Un alias
-        inconnu échoue en listant les alias connectés.
+        """Passe d'une session SAP à une autre : les keywords suivants agissent dans celle qu'on nomme.
+
+        Une seule session est active à la fois. Tant qu'on n'en change pas, chaque saisie, chaque
+        clic et chaque lecture vont dans la même fenêtre. `List Sap Sessions` montre les sessions
+        ouvertes et où en est chacune, `Get Active Sap Session` dit laquelle est active.
+
+        Arguments :
+        - ``alias`` : le nom donné par `Open Sap Session` ou `Create Gui Session`. Une session
+          ouverte sans nom, par `Open Connection` par exemple, s'appelle ``default``.
+
+        Rend ce même nom. Échoue quand il ne désigne aucune session, en donnant ceux qui existent.
 
         Exemple :
         | `Switch Sap Session`    erp
@@ -217,30 +233,42 @@ class SessionKeywords:
         return alias
 
     def get_active_sap_session(self):
-        """Retourne l'*alias* de la session active (``default`` pour la
-        session historique hors registre). JSON-safe.
+        """Donne le nom de la session SAP dans laquelle les keywords agissent en ce moment.
+
+        Utile avant un changement de session, pour y revenir ensuite avec `Switch Sap Session`, ou
+        pour vérifier au début d'un keyword partagé qu'on est au bon endroit. Pour connaître aussi
+        l'utilisateur et la transaction de chaque session, prendre `List Sap Sessions`.
+
+        Rend un texte : le nom donné par `Open Sap Session` ou `Create Gui Session`, ``default``
+        pour une session ouverte sans nom, et un texte vide quand aucune session n'est ouverte.
+
+        Un nom ne prouve pas que la session répond encore : `Get System Identity` lit le système et
+        l'utilisateur à l'écran.
 
         Exemple :
         | ${alias}=    `Get Active Sap Session`
         | Should Be Equal    ${alias}    erp
         """
-        return self._active_alias()
+        alias = self._active_alias()
+        return alias if self._slot_bound(self._session_registry().get(alias)) else ""
 
     def list_sap_sessions(self):
-        """Retourne la liste des sessions du registre, une entrée par alias :
-        ``alias``, ``active``, ``connected`` et, best-effort, ``system`` /
-        ``client`` / ``user`` / ``transaction`` (depuis ``session.Info``).
+        """Liste les sessions SAP ouvertes par la suite, avec l'utilisateur et la transaction de
+        chacune.
 
-        Uniquement des chaînes/booléens, jamais d'objet COM (contrainte
-        rf-mcp : un objet COM ne doit JAMAIS traverser la frontière MCP).
+        À prendre pour comprendre où en est un test à plusieurs sessions, ou vérifier qu'une session
+        répond encore. Seules les sessions de la suite y figurent ; pour toutes celles du poste,
+        prendre `Get Open Sap Gui Connections`.
 
-        ``connected`` est faux pour un alias sans session, et aussi pour une
-        session dont le serveur COM a DISPARU (une des pannes de
-        ``com_safety.DEAD_SERVER_HRESULTS``). Mesuré le 2026-11-03 sur a4h :
-        après `Close SAP` (``/nex`` puis arrêt de SAP Logon), l'alias restait
-        annoncé connecté alors que sa lecture levait
-        ``RPC_S_SERVER_UNAVAILABLE``. Toute autre panne (session occupée,
-        mauvais thread) laisse ``connected`` vrai, sans les champs lus.
+        Rend une liste de dictionnaires, triée par nom :
+        - ``alias`` : le nom de la session ;
+        - ``active`` : vrai pour celle où les keywords agissent ;
+        - ``connected`` : faux quand la session n'existe plus ;
+        - ``system``, ``client``, ``user``, ``transaction`` : où elle se trouve. Ces quatre clés
+          manquent quand la session n'est pas connectée ou ne se laisse pas lire à cet instant.
+
+        Une session ouverte sans nom s'appelle ``default``. La liste est vide quand aucune session
+        n'est ouverte ; le keyword n'échoue pas.
 
         Exemple :
         | ${sessions}=    `List Sap Sessions`
@@ -248,36 +276,45 @@ class SessionKeywords:
         | Should Be Equal    ${sessions}[-1][user]    DEVELOPER
         """
         entries = []
-        for alias in sorted(self._session_registry()):
-            slot = self._session_registry()[alias]
-            entry = {"alias": alias,
-                     "active": alias == self._active_alias(),
-                     "connected": self._slot_bound(slot)}
-            if entry["connected"]:
-                try:
-                    info = slot["session"].Info
-                    entry["system"] = str(info.SystemName)
-                    entry["client"] = str(info.Client)
-                    entry["user"] = str(info.User)
-                    entry["transaction"] = str(info.Transaction)
-                except Exception as exc:
-                    # Serveur disparu : la session n'est plus connectée (relu : la
-                    # première panne après l'arrêt ne le dit pas encore). Toute
-                    # autre panne (Info partiel, occupé) : best-effort.
-                    if is_dead_server_error(exc) or self._session_is_lost(slot):
-                        entry["connected"] = False
-                        for key in ("system", "client", "user", "transaction"):
-                            entry.pop(key, None)
+        for alias, slot in sorted(self._session_registry().items()):
+            if not self._slot_bound(slot):      # la place de ``default``, sans session
+                continue
+            entry = {"alias": alias, "active": alias == self._active_alias(), "connected": True}
+            try:
+                info = slot["session"].Info
+                entry["system"] = str(info.SystemName)
+                entry["client"] = str(info.Client)
+                entry["user"] = str(info.User)
+                entry["transaction"] = str(info.Transaction)
+            except Exception as exc:
+                # Serveur disparu : la session n'est plus connectée (relu : la
+                # première panne après l'arrêt ne le dit pas encore). Toute
+                # autre panne (Info partiel, occupé) : best-effort.
+                if is_dead_server_error(exc) or self._session_is_lost(slot):
+                    entry["connected"] = False
+                    for key in ("system", "client", "user", "transaction"):
+                        entry.pop(key, None)
             entries.append(entry)
         return entries
 
     def close_sap_session(self, alias=None):
-        """Ferme la session ``alias`` (défaut : l'active), et SEULEMENT
-        elle : teardown isolé, les autres alias et le Logon Pad restent
-        debout. La connexion sous-jacente n'est fermée que si plus aucun
-        alias ne la référence. La fermeture COM est best-effort (une session
-        déjà morte ne fait pas échouer le teardown) ; l'alias actif bascule
-        sur un alias restant. Retourne ``True`` si la fermeture COM a abouti.
+        """Ferme une session SAP et garde les autres ouvertes.
+
+        Pour finir avec une fenêtre ouverte par `Create Gui Session` ou `Open Sap Session` pendant
+        que le test continue ailleurs. En fin de suite, `Close All Sap Sessions` les ferme toutes
+        d'un coup. Pour fermer une connexion avec toutes ses fenêtres et prouver qu'elle a disparu,
+        prendre `Close Sap Gui Connection`.
+
+        Arguments :
+        - ``alias`` : le nom de la session à fermer ; sans lui, la session active.
+
+        Rend vrai quand la fenêtre est fermée, faux quand SAP GUI a refusé. Un faux ne fait pas
+        échouer le test : un avertissement du journal en donne la raison, et la session garde son
+        nom, pour qu'on puisse y revenir et recommencer.
+
+        Quand la session fermée était l'active, une autre prend sa place, la première par ordre
+        alphabétique : nommer la suivante avec `Switch Sap Session` évite les surprises. Échoue
+        quand le nom ne désigne aucune session ouverte.
 
         Exemple :
         | `Close Sap Session`    second
@@ -291,34 +328,25 @@ class SessionKeywords:
             raise ValueError(
                 "Unknown or unbound SAP session alias '%s'. Connected aliases: "
                 "%s." % (alias, ", ".join(known) or "<none>"))
-        slot = registry.pop(alias)
-        session, connection = slot.get("session"), slot.get("connection")
-        closed = False
-        try:
-            connection.CloseSession(session.Id)
-            closed = True
-        except Exception as err:
-            shared = any(s.get("connection") is connection for s in registry.values())
-            if shared:
-                # ne JAMAIS fermer une connexion encore utilisée par un autre alias.
-                logger.warn("Could not close SAP session '%s' cleanly: %s" % (alias, err))
-            else:
-                try:
-                    connection.CloseConnection()
-                    closed = True
-                except Exception as err2:
-                    logger.warn("Could not close SAP session '%s' cleanly: %s / %s"
-                                % (alias, err, err2))
+        if not self._close_window(registry[alias], alias):
+            return False
+        del registry[alias]
         if alias == self._active_alias():
-            remaining = sorted(a for a in registry if self._slot_bound(registry[a]))
-            self._set_active_alias(remaining[0] if remaining else self._DEFAULT_ALIAS)
-        return closed
+            self._activate_a_remaining_session()
+        return True
 
     def close_all_sap_sessions(self):
-        """Ferme toutes les sessions du registre (best-effort, chacune
-        isolément : une session morte n'empêche pas de fermer les autres) et
-        revient sur l'alias ``default``. Le keyword de Suite Teardown du
-        multi-session. Retourne la liste des alias effectivement fermés.
+        """Ferme toutes les sessions SAP ouvertes par la suite, y compris celle ouverte sans nom.
+
+        Fait pour le teardown d'une suite à plusieurs sessions. Chaque session est fermée à part :
+        une qui ne répond plus n'empêche pas de fermer les autres. SAP Logon reste ouvert, `Close
+        Sap Logon` le ferme. Les connexions ouvertes à la main ou par un autre programme ne sont pas
+        touchées.
+
+        Rend la liste des noms réellement fermés. Le keyword n'échoue pas : une session qu'il n'a
+        pas pu fermer manque dans la liste et garde son nom, et un avertissement du journal en donne
+        la raison. `Sap Gui Should Have No Open Connection`, appelé juste après, prouve que rien
+        n'est resté ouvert.
 
         Exemple :
         | ${closed}=    `Close All Sap Sessions`
@@ -327,20 +355,46 @@ class SessionKeywords:
         """
         registry = self._session_registry()
         closed = []
-        for alias in sorted(list(registry)):
-            if not self._slot_bound(registry.get(alias)):
-                registry.pop(alias, None)
-                continue
-            try:
-                if self.close_sap_session(alias):
-                    closed.append(alias)
-            except Exception as err:
-                logger.warn("Close All Sap Sessions: '%s' -> %s" % (alias, err))
-                registry.pop(alias, None)
-        self._set_active_alias(self._DEFAULT_ALIAS)
+        for alias in sorted(registry):
+            if not self._slot_bound(registry[alias]):
+                del registry[alias]
+            elif self._close_window(registry[alias], alias, all_closing=True):
+                del registry[alias]
+                closed.append(alias)
+        self._activate_a_remaining_session()
         return closed
 
     # -- helpers (méthodes internes) ------------------------------------------
+
+    def _activate_a_remaining_session(self):
+        registry = self._session_registry()
+        remaining = sorted(a for a in registry if self._slot_bound(registry[a]))
+        self._set_active_alias(remaining[0] if remaining else self._DEFAULT_ALIAS)
+
+    def _close_window(self, slot, alias, all_closing=False):
+        """Ferme la fenêtre de ``slot`` et dit si elle n'existe plus. À défaut de la
+        fenêtre, la connexion est fermée, sauf quand un autre alias s'en sert encore
+        et doit survivre (``all_closing`` : tous partent). Un échec avertit."""
+        session, connection = slot.get("session"), slot.get("connection")
+        try:
+            connection.CloseSession(session.Id)
+            return True
+        except Exception as err:    # noqa: BLE001 (jugée ci-dessous)
+            cause = str(err)
+        shared = any(other is not slot and other.get("connection") is connection
+                     for other in self._session_registry().values())
+        if all_closing or not shared:
+            try:
+                connection.CloseConnection()
+                return True
+            except Exception as err:    # noqa: BLE001 (jugée ci-dessous)
+                cause += " / %s" % err
+        # Une session à peine fermée rend d'abord une panne quelconque, puis seulement la preuve.
+        if poll_until(lambda: self._session_is_lost(slot), _CLOSED_SECONDS, self.poll_interval):
+            return True
+        logger.warn("Could not close SAP session '%s', its window is still open and keeps its "
+                    "name: %s" % (alias, cause))
+        return False
 
     @staticmethod
     def _validate_session_alias(alias):
@@ -441,37 +495,3 @@ class SessionKeywords:
             remaining = sorted(a for a in registry if self._slot_bound(registry[a]))
             self._set_active_alias(remaining[0] if remaining else self._DEFAULT_ALIAS)
         return dead
-
-    def _log_in_on_active_session(self, user, password, client, language):
-        """Déroule l'écran de login SAP standard (champs ``RSYST-*``) sur la
-        session active. Le mot de passe (``Secret`` accepté) n'est jamais
-        journalisé. Vérifie best-effort que le login a abouti
-        (``Info.User`` non vide) ; un échec nomme les causes probables."""
-        session = self.session
-        if client:
-            session.findById("wnd[0]/usr/txtRSYST-MANDT").text = str(client)
-        session.findById("wnd[0]/usr/txtRSYST-BNAME").text = str(user)
-        if password is not None:
-            session.findById("wnd[0]/usr/pwdRSYST-BCODE").text = reveal_secret(password)
-        if language:
-            session.findById("wnd[0]/usr/txtRSYST-LANGU").text = str(language)
-        self.send_vkey(0)
-        self.wait_until_busy_done()
-        try:
-            logged_user = str(self.session.Info.User)
-        except Exception:
-            return    # session simulée / Info partiel : la vérification reste best-effort
-        if not logged_user:
-            self.take_screenshot()
-            raise AssertionError(
-                "Login as '%s' did not complete (Info.User still empty): wrong "
-                "credentials, a pending dialog (multiple-logon popup wnd[1], "
-                "expired password), or a locked user. For a second session of "
-                "the SAME user, use Create Gui Session instead (no re-login, "
-                "no multi-logon popup)." % user)
-        # Un dialogue d'INFORMATION peut suivre la connexion (expiration de la
-        # licence sur a4h, 2026-10-21) : refermé, son texte journalisé.
-        closed = self.dismiss_information_dialogs()
-        if closed:
-            logger.info("Information dialog(s) closed after login: %s"
-                        % "; ".join(dialog["text"] for dialog in closed))

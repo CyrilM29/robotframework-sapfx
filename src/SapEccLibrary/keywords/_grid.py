@@ -17,19 +17,16 @@ from robot.api import logger
 
 from sapfx_common.gui_element_id import GuiElementIdInput
 from sapfx_common._tabular import blank_rows
-from sapfx_common.abap_list import reconstruct_rows
 from sapfx_common.com_safety import shell_subtype
 from sapfx_common.object_tree import LEAF_SHELL_SUBTYPES
 from sapfx_common.robot_args import OptionalNameListInput, as_name_list, as_optional_int
 from sapfx_common.table_control import unique_titles
 
+from ._grid_rows import GridNotLoadedError, load_rows, on_screen
+
 # Le remède joint à l'erreur de conversion de `max_rows` : l'incident vécu est
 # une liste de colonnes passée en POSITION (donc dans le trou de max_rows).
 _COLUMNS_HINT = "Une liste de colonnes se passe par columns=."
-
-
-class GridNotLoadedError(RuntimeError):
-    """Un relevé de grille porte des lignes que l'ALV n'avait pas chargées."""
 
 
 class GridKeywords:
@@ -46,7 +43,19 @@ class GridKeywords:
         def set_cell_value(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def get_grid_column_ids(self, table_id: GuiElementIdInput):
-        """Retourne la liste des identifiants techniques des colonnes d'une grille ALV, dans l'ordre d'affichage.
+        """Donne les identifiants techniques des colonnes d'une grille ALV, dans l'ordre d'affichage.
+
+        Beaucoup de keywords de grille demandent une colonne par son identifiant technique,
+        ``CARRID`` par exemple, que l'écran ne montre pas : il affiche un titre, traduit dans la
+        langue de connexion. Voir `Lire une grille ou un arbre`. Pour avoir les deux côte à côte,
+        prendre `Get Grid Column Titles`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+
+        Rend une liste de textes. Échoue quand l'élément n'est pas une grille ALV, en disant ce
+        qu'il est. Un table control n'a pas d'identifiants de ce genre : `Read Table Control` le lit
+        par ses titres.
 
         Exemple :
         | ${ids}=    `Get Grid Column Ids`    wnd[0]/usr/cntlGRID1/shellcont/shell
@@ -56,28 +65,22 @@ class GridKeywords:
         return [col for col in grid.ColumnOrder]
 
     def count_blank_grid_rows(self, rows, columns: OptionalNameListInput = None):
-        """Combien de lignes d'un relevé de grille sont *entièrement vides*.
+        """Compte les lignes entièrement vides d'un relevé de grille ALV.
 
-        La garde que le nombre de lignes ne donne PAS. Une ALV ne matérialise
-        ses lignes qu'au fil du défilement et rend les lignes non chargées en
-        cellules VIDES : le relevé porte alors le bon nombre de lignes, se
-        relit fidèlement, se compare à lui-même sans écart, et ne contient
-        rien. `Read Grid` refuse ce cas depuis le 2026-10-22 ; ce keyword
-        reste la vérification d'un relevé venu d'ailleurs ou de `Read Full
-        Grid`.
+        SAP GUI ne charge les lignes d'une longue grille qu'au fil du défilement, et une ligne pas
+        encore chargée se lit vide, sans erreur. Le nombre de lignes d'un relevé ne prouve donc pas
+        qu'il est complet. À appeler après `Read Full Grid`, avant de comparer le relevé ou de
+        l'écrire dans un fichier : 0 est le résultat attendu.
 
-        Mesuré le 2026-09-15 sur le rapport RSPARAM : la MÊME lecture rendait
-        1635 lignes pleines sur un système du banc et 1639 lignes dont 137
-        seulement remplies sur l'autre. Ce qui est ÉTABLI est l'écart entre
-        les deux mesures, pas sa cause : la matérialisation dépend de la
-        fenêtre visible, donc de la géométrie de capture et du poste autant
-        que du système, et une seule observation par cible ne permet pas de
-        trancher. Ce qui compte en pratique tient quand même : aucun contrôle
-        de complétude fondé sur le compte de lignes ne peut attraper le cas.
+        Arguments :
+        - ``rows`` : la liste rendue par `Read Full Grid` ou `Read Grid`. Le keyword travaille sur
+          cette liste et ne relit pas l'écran.
+        - ``columns`` : les colonnes à regarder, sous le nom qu'elles portent dans le relevé. Par
+          défaut, toutes. Utile quand une colonne est toujours remplie, un numéro de ligne par
+          exemple, et cacherait une ligne vide.
 
-        Employer `Read Full Grid` (qui fait défiler) pour une lecture
-        exhaustive, PUIS ce keyword pour vérifier que le défilement a suffi :
-        les deux sont complémentaires, le premier agit, le second constate.
+        Rend un nombre. Échoue quand une colonne demandée n'existe dans aucune ligne, ou quand
+        ``rows`` n'est pas une liste de lignes.
 
         Exemple :
         | @{columns}=    Create List    CARRID    CARRNAME
@@ -88,27 +91,20 @@ class GridKeywords:
         return blank_rows(rows, as_name_list(columns, "columns") or None)
 
     def get_grid_column_titles(self, table_id: GuiElementIdInput):
-        """Retourne la carte ``{id technique: titre AFFICHÉ}`` des colonnes d'une
-        grille ALV, dans l'ordre d'affichage.
+        """Donne le titre affiché de chaque colonne d'une grille ALV, avec son identifiant technique.
 
-        Le complément de `Get Grid Column Ids`, et ce qui manquait pour
-        EXTRAIRE un tableau plutôt que l'asserter. Les deux lectures n'ont pas
-        le même usage, et les confondre produit deux défauts opposés : un
-        fichier livré avec des ids techniques en en-tête ne ressemble pas à
-        l'écran dont il vient et son lecteur ne s'y retrouve pas ; un test qui
-        asserte sur des titres affichés dépend de la langue de session
-        (convention 3). D'où la carte : les clés restent techniques, les titres
-        ne servent qu'à ce qui est LU par un humain.
+        Sert à passer de ce qu'on lit à l'écran à ce qu'attendent les keywords de grille, ou à
+        comprendre pourquoi une colonne reste introuvable.
 
-        Un titre peut être vide (colonne sans en-tête) ou répété (deux colonnes
-        au même libellé) : la carte les rend TELS QUELS, sans rien inventer ni
-        dédoublonner. C'est à la couche de rendu de décider, et elle ne peut
-        décider que si elle voit le cas. `Read Grid` sans ``columns``, lui,
-        rend des clés uniques (``Capacity (2)``, ``COL<n>``).
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
 
-        Sur RSPARAM (ABAP Platform 2023) : ``NAME`` -> ``Parameter Name``,
-        ``USER_VALUE`` -> ``User-Defined Value``,
-        ``DEFAULT_VALUE`` -> ``System Default Value``.
+        Rend un dictionnaire ``{identifiant technique: titre}``, dans l'ordre d'affichage. Les
+        titres sont ceux de la langue de connexion. Un titre peut être vide, et plusieurs colonnes
+        peuvent porter le même : c'est l'identifiant technique qui les départage.
+
+        Échoue quand l'élément n'est pas une grille ALV. Pour chercher une seule colonne, `Get
+        Column Id By Title`.
 
         Exemple :
         | ${titles}=    `Get Grid Column Titles`    wnd[0]/usr/cntlBCALV_GRID_DEMO_0100_CONT1/shellcont/shell
@@ -120,18 +116,22 @@ class GridKeywords:
                 for cid in grid.ColumnOrder}
 
     def get_column_id_by_title(self, table_id: GuiElementIdInput, title):
-        """Résout un ``title`` de colonne visible en son identifiant technique.
+        """Trouve l'identifiant technique d'une colonne de grille ALV à partir du titre affiché.
 
-        La correspondance est insensible à la casse et ignore les espaces en bordure.
-        Lève une exception si aucune colonne ne correspond : l'erreur liste les
-        titres disponibles pour faciliter le débogage des localisateurs.
+        Beaucoup de keywords de grille, `Get Cell Value` ou `Set Grid Filter` par exemple, demandent
+        l'identifiant technique, que l'écran ne montre pas. Le titre change avec la langue de
+        connexion : dans un test joué en plusieurs langues, écrire directement l'identifiant.
 
-        Un titre porté par PLUSIEURS colonnes est ambigu : échec qui nomme
-        leurs ids techniques, jamais la première prise en silence (mesuré sur
-        la grille du programme de démonstration ``BCALV_GRID_DEMO`` : trois
-        colonnes s'intitulent « Capacity »). La forme dédoublonnée que rend
-        `Read Grid` (``Capacity (2)``, ``COL<n>`` pour un titre vide) désigne
-        une colonne précise et reste acceptée.
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``title`` : le titre lu en tête de colonne. Les majuscules et les espaces du début et de
+          la fin ne comptent pas.
+
+        Rend l'identifiant technique, ``CARRID`` par exemple.
+
+        Échoue quand aucune colonne ne porte ce titre, en listant ceux de la grille. Échoue aussi
+        quand plusieurs colonnes le portent : le message donne leurs identifiants, à passer tels
+        quels aux autres keywords.
 
         Exemple :
         | ${column}=    `Get Column Id By Title`    wnd[0]/usr/cntlBCALV_GRID_DEMO_0100_CONT1/shellcont/shell    Airfare
@@ -139,6 +139,8 @@ class GridKeywords:
         | ${column}=    `Get Column Id By Title`    wnd[0]/usr/cntlBCALV_GRID_DEMO_0100_CONT1/shellcont/shell    Capacity (2)
         | Should Be Equal    ${column}    SEATSMAX_B
         """
+        # la grille de ``BCALV_GRID_DEMO`` porte trois colonnes « Capacity » ; prendre la première
+        # en silence lirait la mauvaise.
         grid = self._grid(table_id)
         col_ids = list(grid.ColumnOrder)
         raw = [grid.GetDisplayedColumnTitle(col_id) for col_id in col_ids]
@@ -166,7 +168,22 @@ class GridKeywords:
         )
 
     def get_cell_value_by_column_title(self, table_id: GuiElementIdInput, row_num: int, title):
-        """Comme `Get Cell Value` mais adresse la colonne par son titre visible.
+        """Lit une cellule de grille ALV en désignant la colonne par son titre affiché.
+
+        La même lecture que `Get Cell Value`, qui demande l'identifiant technique de la colonne.
+        Pour retrouver aussi la ligne par son contenu, prendre `Get Cell Value By Row Content`. Dans
+        un table control, `Get Table Control Cell` ; dans une liste ABAP classique, `Read Abap List
+        Rows`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``row_num`` : la ligne, comptée à partir de 0.
+        - ``title`` : le titre lu en tête de colonne, dans la langue de connexion. Les majuscules ne
+          comptent pas.
+
+        Rend le texte affiché dans la cellule. Échoue quand la ligne n'existe pas, ou quand le titre
+        est absent de la grille ou porté par plusieurs colonnes. Pour lire toute une longue grille,
+        `Read Full Grid` est plus rapide que cellule par cellule.
 
         Exemple :
         | ${fare}=    `Get Cell Value By Column Title`    wnd[0]/usr/cntlBCALV_GRID_DEMO_0100_CONT1/shellcont/shell    0    Airfare
@@ -177,10 +194,23 @@ class GridKeywords:
         return self.get_cell_value(table_id, row_num, col_id)
 
     def set_cell_value_by_column_title(self, table_id: GuiElementIdInput, row_num: int, title, text):
-        """Comme `Set Cell Value` mais adresse la colonne par son titre visible.
+        """Écrit dans une cellule de grille ALV en désignant la colonne par son titre affiché.
 
-        Le pendant en écriture de `Get Cell Value By Column Title` : évite d'avoir à
-        connaître l'identifiant technique de colonne dans le test.
+        La même écriture que `Set Cell Value`, qui demande l'identifiant technique de la colonne. La
+        grille doit être en mode modification. Pour un table control, le tableau des écrans de
+        saisie classiques, prendre `Set Table Control Cell`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``row_num`` : la ligne, comptée à partir de 0.
+        - ``title`` : le titre lu en tête de colonne, dans la langue de connexion. Les majuscules ne
+          comptent pas.
+        - ``text`` : la valeur, écrite comme l'utilisateur la taperait, avec son format de date et
+          de nombre (`Get User Formats` le donne).
+
+        La cellule est relue. Rien n'est validé ni enregistré : envoyer Entrée par `Send Vkey`, puis
+        enregistrer. Échoue quand la cellule est protégée, ou quand le titre est absent ou porté par
+        plusieurs colonnes.
 
         Exemple :
         | `Set Cell Value By Column Title`    wnd[1]/usr/cntlBCALV_GRID_DEMO_0100_CONT1/shellcont/shell    0    Airfare    999.00
@@ -191,14 +221,27 @@ class GridKeywords:
         self.set_cell_value(table_id, row_num, col_id, text)
 
     def find_row_by_column_value(self, table_id: GuiElementIdInput, title, value, ignore_case: bool = False):
-        """Retourne l'index (base 0) de la *première* ligne dont la cellule de la
-        colonne ``title`` vaut ``value``, ou ``-1`` si aucune.
+        """Cherche dans une grille ALV la première ligne dont une colonne porte une valeur.
 
-        Ne lit que les lignes actuellement chargées (cf. `Read Grid`) ; pour une
-        grande table, appeler `Read Full Grid` au préalable ou paginer. La
-        comparaison est exacte par défaut ; ``ignore_case`` la rend insensible à la
-        casse. Retourne ``-1`` plutôt que de lever, pour permettre un test
-        d'existence : voir `Select Row By Column Value` pour la variante qui agit.
+        Un numéro de ligne change dès qu'on trie, qu'on filtre ou que les données bougent ; la
+        chercher par son contenu est plus sûr. Pour lire une cellule de cette ligne, `Get Cell Value
+        By Row Content` fait les deux d'un coup ; pour la sélectionner, `Select Row By Column
+        Value`. Dans un table control, `Find Table Control Row`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``title`` : le titre affiché en tête de colonne. SE16 peut être réglée pour afficher le
+          nom des champs : le titre est alors ce nom, ``CARRID`` par exemple.
+        - ``value`` : la valeur entière, écrite comme la grille l'affiche. Un nombre se compare comme
+          son texte.
+        - ``ignore_case`` : ``True`` ne tient pas compte des majuscules. Par défaut, elles comptent.
+
+        Rend le numéro de la ligne, compté à partir de 0, ou -1 quand aucune ne correspond. Contrôler
+        ce -1 avant de réutiliser le numéro : les keywords de cellule le refusent.
+
+        SAP GUI ne charge les lignes d'une longue grille qu'en défilant. La recherche les fait
+        charger avant de conclure, puis remet la grille où elle était. Elle échoue quand la grille
+        refuse de défiler, au lieu de rendre une absence non prouvée.
 
         Exemple :
         | ${row}=    `Find Row By Column Value`    wnd[0]/usr/cntlGRID1/shellcont/shell    CARRID    LH
@@ -208,18 +251,42 @@ class GridKeywords:
         """
         grid = self._grid(table_id)
         col_id = self.get_column_id_by_title(table_id, title)
-        wanted = value.lower() if ignore_case else value
-        for row in range(grid.RowCount):
-            cell = grid.GetCellValue(row, col_id)
-            if (cell.lower() if ignore_case else cell) == wanted:
-                return row
-        return -1
+
+        def cell(row: int) -> str:
+            text = str(grid.GetCellValue(row, col_id) or "")
+            return text.lower() if ignore_case else text
+
+        wanted = str(value).lower() if ignore_case else str(value)
+        found, blank = -1, []
+        for row in range(int(grid.RowCount)):
+            text = cell(row)
+            if not text.strip() and not on_screen(grid, row):
+                blank.append(row)
+            elif text == wanted:
+                found = row
+                break
+        if not blank:
+            return found
+        # Vide hors de l'écran : peut-être pas chargée, donc relue une fois affichée.
+        load_rows(grid, table_id, blank[0], blank[-1])
+        return next((row for row in blank if cell(row) == wanted), found)
 
     def select_row_by_column_value(self, table_id: GuiElementIdInput, title, value, ignore_case: bool = False):
-        """Sélectionne la première ligne dont la colonne ``title`` vaut ``value``.
+        """Sélectionne dans une grille ALV la première ligne dont une colonne porte une valeur.
 
-        Lève si aucune ligne ne correspond (l'erreur nomme la colonne et la valeur).
-        Retourne l'index de la ligne sélectionnée pour permettre l'enchaînement.
+        Réunit `Find Row By Column Value` et `Select Table Row`. C'est souvent le geste à faire
+        avant un bouton qui agit sur la ligne choisie, « Supprimer » ou « Détail » par exemple. Pour
+        sélectionner plusieurs lignes, prendre `Select Grid Rows`.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``title`` : le titre affiché en tête de colonne, dans la langue de connexion.
+        - ``value`` : la valeur entière, écrite comme la grille l'affiche.
+        - ``ignore_case`` : ``True`` ne tient pas compte des majuscules. Par défaut, elles comptent.
+
+        Rend le numéro de la ligne, compté à partir de 0. Échoue quand aucune ligne ne porte la
+        valeur, y compris parmi celles que l'écran ne montre pas, ou quand la grille n'accepte pas
+        la sélection.
 
         Exemple :
         | ${row}=    `Select Row By Column Value`    wnd[0]/usr/cntlGRID1/shellcont/shell    CARRID    LH
@@ -237,13 +304,26 @@ class GridKeywords:
 
     def get_cell_value_by_row_content(self, table_id: GuiElementIdInput, anchor_title, anchor_value,
                                       target_title, ignore_case: bool = False):
-        """Lit la cellule ``target_title`` de la ligne repérée par son *contenu* :
-        « la ligne dont ``anchor_title`` vaut ``anchor_value`` », l'adressage
-        ``contenu @ colonne`` (à la RoboSAPiens) appliqué à l'ALV. Aucun index de
-        ligne dans le test : l'adressage survit au tri, au filtre et aux insertions.
+        """Lit une cellule de grille ALV sur la ligne reconnue par la valeur d'une autre colonne.
 
-        Lève si aucune ligne ne porte cette valeur (mêmes limites de chargement
-        différé que `Find Row By Column Value`).
+        Par exemple, la devise de la compagnie ``LH`` : on dit quelle colonne reconnaît la ligne,
+        avec quelle valeur, et quelle colonne lire. La lecture reste juste après un tri ou un
+        filtre, là où un numéro de ligne changerait.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``anchor_title`` : le titre de la colonne qui reconnaît la ligne.
+        - ``anchor_value`` : la valeur cherchée dans cette colonne, écrite comme la grille
+          l'affiche.
+        - ``target_title`` : le titre de la colonne à lire.
+        - ``ignore_case`` : ``True`` ne tient pas compte des majuscules dans la valeur cherchée. Par
+          défaut, elles comptent.
+
+        Rend le texte affiché dans la cellule. Quand plusieurs lignes portent la valeur, la première
+        est lue : choisir une colonne qui ne se répète pas.
+
+        Échoue quand aucune ligne ne porte la valeur, y compris parmi celles que l'écran ne montre
+        pas, ou quand un titre est absent ou porté par plusieurs colonnes.
 
         Exemple :
         | ${name}=    `Get Cell Value By Row Content`    wnd[0]/usr/cntlGRID1/shellcont/shell    CARRID    LH    CARRNAME
@@ -261,15 +341,25 @@ class GridKeywords:
 
     def read_full_grid(self, table_id: GuiElementIdInput, page_step=None, max_rows=None,
                        columns: OptionalNameListInput = None):
-        """Comme `Read Grid` mais *fait défiler* la grille pour forcer le chargement
-        différé de toutes les lignes avant de lire.
+        """Lit une grille ALV en entier, en la faisant défiler pour charger toutes ses lignes.
 
-        SAP ne matérialise les lignes d'une ALV GridView qu'au fur et à mesure du
-        défilement. On parcourt donc la grille par fenêtres de ``VisibleRowCount``
-        (ou ``page_step`` si fourni) en repositionnant ``FirstVisibleRow``, puis on
-        lit l'ensemble. ``max_rows`` plafonne le total lu (journalisé) ;
-        ``columns`` restreint la lecture à des colonnes TECHNIQUES (voir
-        `Read Grid`). Restaure la position de défilement initiale à la fin.
+        SAP GUI ne charge les lignes d'une longue grille qu'au moment de les afficher ; lues trop
+        tôt, elles sont vides. À prendre dès que la grille dépasse l'écran, alors que `Read Grid`
+        convient à une grille courte. `Count Blank Grid Rows` vérifie ensuite que rien n'est resté
+        vide. Pour un table control, `Read Table Control`, qui défile de lui-même.
+
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``page_step`` : le nombre de lignes par défilement. Par défaut, la hauteur visible de la
+          grille. Une valeur plus grande peut laisser des lignes vides.
+        - ``max_rows`` : le nombre de lignes à lire au plus. Sans lui, toutes. Une lecture coupée
+          laisse un avertissement dans le journal.
+        - ``columns`` : les colonnes voulues, par leur identifiant technique : une liste, ou
+          ``CARRID,CARRNAME``. Sans lui, toutes.
+
+        Rend une liste de dictionnaires, un par ligne, comme `Read Grid`. La grille revient ensuite
+        à la ligne où elle était. Échoue quand l'élément n'est pas une grille ALV, ou quand une
+        colonne demandée n'existe pas.
 
         Exemple :
         | ${rows}=    `Read Full Grid`    wnd[0]/usr/cntlGRID1/shellcont/shell    columns=CARRID,CARRNAME
@@ -282,51 +372,32 @@ class GridKeywords:
         if max_rows is not None:
             total = min(total, max_rows)
         page_step = as_optional_int(page_step, "page_step")
-        step = page_step if page_step else int(getattr(grid, "VisibleRowCount", 0) or 0)
-        if step <= 0:
-            step = total or 1
-        original = getattr(grid, "FirstVisibleRow", 0)
-        first = 0
-        while first < total:
-            grid.FirstVisibleRow = first      # déclenche le chargement de la fenêtre
-            first += step
-        try:
-            grid.FirstVisibleRow = original
-        except com_error:
-            pass
+        load_rows(grid, table_id, 0, total - 1, page_step)
         return self.read_grid(table_id, max_rows=max_rows, columns=columns)
 
     def read_grid(self, table_id: GuiElementIdInput, max_rows=None, columns: OptionalNameListInput = None):
-        """Lit une grille ALV dans une liste de dicts ``[{column_title: value, ...}]``.
+        """Lit les lignes d'une grille ALV en une liste de dictionnaires, un par ligne.
 
-        Seules les lignes actuellement chargées sont lues ; SAP charge les grilles
-        en différé, donc pour les grandes tables employez `Read Full Grid` (qui
-        fait défiler) ou passez un plafond ``max_rows``. Le plafond est journalisé
-        pour qu'une lecture tronquée ne soit jamais confondue avec une lecture complète.
+        Convient à une grille qui tient à l'écran. Au-delà, prendre `Read Full Grid`, qui charge les
+        lignes en défilant. Une grille ALV n'est ni un table control (`Read Table Control`), ni une
+        liste ABAP classique (`Read Abap List Rows`).
 
-        Un relevé creux ÉCHOUE au lieu de passer (depuis le 2026-10-22) : une
-        ALV rend une ligne non chargée en cellules vides, donc quand le relevé
-        porte des lignes entièrement vides, la première est amenée dans la
-        fenêtre et relue ; si elle se remplit, l'échec nomme `Read Full Grid`.
-        Une ligne restée vide après ce défilement est une vraie ligne vide, et
-        le relevé passe. La position de défilement est restaurée.
+        Arguments :
+        - ``table_id`` : l'identifiant de la grille (voir `Trouver l'identifiant d'un élément`).
+        - ``max_rows`` : le nombre de lignes à lire au plus. Sans lui, toutes. Une lecture coupée
+          laisse un avertissement dans le journal.
+        - ``columns`` : les colonnes voulues, par leur identifiant technique : une liste, ou
+          ``CARRID,CARRNAME``. L'écrire toujours avec son nom, ``columns=``, parce que la deuxième
+          place est celle de ``max_rows``. Sans lui, toutes.
 
-        ``columns`` (liste d'ids TECHNIQUES, ``CARRID`` … ; une valeur seule,
-        une chaîne à virgules ``CARRID,CONNID`` ou une liste-littérale
-        ``"['CARRID', 'CONNID']"`` sont acceptées : via rf-mcp tout argument
-        arrive en chaîne, et un id technique ne contient pas de virgule)
-        restreint la lecture à ces colonnes et fait des ids techniques
-        les clés des dicts : indépendant de la locale ET du profil d'affichage
-        ALV de l'utilisateur (les titres affichés n'égalent les ids techniques
-        que quand le profil montre les noms de champs), et beaucoup moins
-        d'appels COM quand la grille est large. Colonne inconnue = échec
-        listant les colonnes disponibles. Sans ``columns``, les clés restent
-        les titres affichés (comportement historique), rendus uniques : un
-        titre vide devient ``COL<n>`` et un titre répété est suffixé
-        (``Capacity (2)``), la forme qu'accepte `Get Column Id By Title`.
-        Une colonne n'est jamais perdue en silence : mesuré sur la grille de
-        ``BCALV_GRID_DEMO``, trois colonnes « Capacity » se fondaient en une
-        seule clé, et le relevé rendait 11 colonnes pour 13 affichées.
+        Rend une liste de dictionnaires. Les clés sont les identifiants techniques quand ``columns``
+        est donné, sinon les titres affichés, qui changent avec la langue et la variante d'affichage
+        de l'utilisateur. Un titre répété prend un numéro, ``Capacity (2)``, et une colonne sans
+        titre devient ``COL3``, d'après sa place comptée à partir de 1.
+
+        Échoue quand des lignes se lisent vides puis se remplissent une fois affichées : la grille
+        n'était pas chargée, et le message renvoie à `Read Full Grid`. Échoue aussi quand une
+        colonne demandée n'existe pas, en listant celles de la grille.
 
         Exemple :
         | `Reach Se16 Selection Screen`    SCARR
@@ -335,6 +406,8 @@ class GridKeywords:
         | Length Should Be    ${rows}    3
         | Should Be Equal    ${rows}[0][CARRID]    AA
         """
+        # sans titres rendus uniques, les trois colonnes « Capacity » de ``BCALV_GRID_DEMO`` se
+        # fondaient en une clé, et le relevé rendait 11 colonnes pour 13 affichées.
         grid = self._grid(table_id)
         row_count = grid.RowCount
         max_rows = as_optional_int(max_rows, "max_rows", hint=_COLUMNS_HINT)
@@ -408,50 +481,6 @@ class GridKeywords:
         logger.info("Grid '%s': %s entirely blank row(s), still blank once scrolled "
                     "into view (empty rows, not unloaded ones)." % (table_id, len(blank)))
 
-    def read_abap_list(self):
-        """Lit la *liste ABAP classique* affichée (sortie SE38, SE16 sans ALV,
-        protocoles…) : lignes de cellules texte ``[[cellule, ...], ...]``, de
-        haut en bas, cellules de gauche à droite.
-
-        Ces écrans n'ont AUCUN objet grille scriptable : l'écran n'est qu'une
-        nuée de ``GuiLabel`` : la structure est reconstruite par géométrie
-        (``sapfx_common.abap_list``, via le même parcours structuré que la
-        perception). Complémentaire de `Read Grid` (ALV) : plus besoin de
-        forcer `Use ALV Grid In Data Browser` pour une simple assertion de
-        contenu.
-
-        *Ce qui est mesuré (A4H, SAP GUI 8.00, 2026-09-07)* : la liste SE16
-        STANDARD (`Use Standard List In Data Browser`, dynpro ``SAPMSSY0/120``)
-        est rendue en ``GuiLabel`` et se lit ici SANS le mode accessibilité
-        SAP GUI. Une sortie rendue dans un shell de sous-type connu (la
-        ``GridView`` de RSPARAM, prise un temps pour une liste opaque) se lit
-        par le keyword de son sous-type (`Read Grid`), et le cas « shell opaque
-        sans aucun label », celui que le mode accessibilité (Options →
-        Interaction Design → Accessibility) corrigerait, n'a pas été observé
-        sur le poste de laboratoire. L'échec le signale explicitement (même
-        diagnostic que `Get List Rendering Status` / `Abap List Should Be
-        Readable`, à appeler en préflight pour échouer plus tôt). Lecture seule.
-
-        Exemple :
-        | `Use Standard List In Data Browser`
-        | `Reach Se16 Selection Screen`    SCARR
-        | `Send Vkey`    8
-        | ${lines}=    `Read Abap List`
-        | Should Be Equal    ${lines}[2][1]    CARRID
-        | Should Be Equal    ${lines}[3][1]    AA
-        | `Use ALV Grid In Data Browser`
-        """
-        rows = reconstruct_rows(self._screen_elements())
-        if not rows:
-            # Même diagnostic (et même message) que le préflight : une seule
-            # source de vérité pour « pourquoi cette liste est illisible ».
-            self.abap_list_should_be_readable()
-            self.take_screenshot()
-            raise AssertionError(
-                "Aucune liste ABAP détectée sur l'écran actif : des labels sont "
-                "présents mais aucun n'est positionné (géométrie indisponible).")
-        return rows
-
     # -- helpers (méthodes internes) ------------------------------------------
 
     # Profondeur maximale explorée sous un conteneur avant d'abandonner.
@@ -508,20 +537,7 @@ class GridKeywords:
         # la mise en page de l'écran.
         found, found_id = self._grid_below(grid, table_id)
         if found is not None:
-            # Jamais silencieux : la même règle que l'auto-réparation de
-            # localisateurs. Un test qui passe grâce à une descente doit le
-            # dire, sinon le localisateur périmé survit indéfiniment. Une fois
-            # par grille : répété à chaque keyword (273 fois en 16 tests), il
-            # noyait les autres avertissements.
-            announced = self.__dict__.setdefault("_announced_grids", set())
-            announce = logger.info if (table_id, found_id) in announced else logger.warn
-            announced.add((table_id, found_id))
-            announce(
-                "Grid '%s' n'est pas la grille elle-même mais un conteneur : "
-                "grille trouvée à '%s' et utilisée. Les releases récentes "
-                "enveloppent l'ALV dans des GuiSplitterShell, à une profondeur "
-                "qui varie selon la transaction. Mettre le localisateur à jour "
-                "si ce système devient la cible principale." % (table_id, found_id))
+            self._announce_wrapped_grid(table_id, found_id)
             return found
         self.take_screenshot()
         raise ValueError(
@@ -530,6 +546,24 @@ class GridKeywords:
             "(%d niveaux explorés). Vérifier le localisateur avec Get Screen "
             "Signature : l'écran rend-il bien une grille ?"
             % (table_id, self._MAX_CONTAINER_DEPTH))
+
+    def _announce_wrapped_grid(self, table_id, found_id):
+        """Dit UNE fois par grille qu'elle a été trouvée sous un conteneur.
+
+        Jamais silencieux : la même règle que l'auto-réparation de
+        localisateurs. Un test qui passe grâce à une descente doit le dire,
+        sinon le localisateur périmé survit indéfiniment. Répété à chaque
+        keyword (273 fois en 16 tests), il noyait les autres avertissements.
+        """
+        announced = self.__dict__.setdefault("_announced_grids", set())
+        announce = logger.info if (table_id, found_id) in announced else logger.warn
+        announced.add((table_id, found_id))
+        announce(
+            "Grid '%s' n'est pas la grille elle-même mais un conteneur : "
+            "grille trouvée à '%s' et utilisée. Les releases récentes "
+            "enveloppent l'ALV dans des GuiSplitterShell, à une profondeur "
+            "qui varie selon la transaction. Mettre le localisateur à jour "
+            "si ce système devient la cible principale." % (table_id, found_id))
 
     def _resolved_grid_id(self, table_id):
         """Identifiant de la grille RÉELLE derrière ``table_id``.
@@ -549,9 +583,7 @@ class GridKeywords:
         found, found_id = self._grid_below(element, table_id)
         if found is None or not found_id or found_id == table_id:
             return table_id
-        logger.warn(
-            "Grid '%s' porte un conteneur : grille réelle '%s' utilisée."
-            % (table_id, found_id))
+        self._announce_wrapped_grid(table_id, found_id)
         return found_id
 
     @staticmethod

@@ -27,23 +27,26 @@ class FlpSpacesKeywords:
     ``self._evaluate`` et ``self._flp_result`` disponibles par composition."""
 
     def get_flp_menu_state(self):
-        """État EFFECTIF du mode Espaces et Pages, lu au service *Menu* du
-        conteneur ushell : dict JSON-safe ``{available, menu_enabled,
-        entries, spaces, default_space, my_home_space, show_my_home,
-        errors}``. ``spaces`` est la hiérarchie des espaces affectés à
-        l'utilisateur (``[{id, title, pages: [{id, title}]}]``), ``entries``
-        le nombre d'entrées du menu des espaces.
+        """Lit les espaces et les pages que le launchpad propose à l'utilisateur connecté.
 
-        C'est ce que le shell a DÉCIDÉ avant de rendre, là où la
-        configuration (`Get Ushell Config`) dit ce qui est DÉCLARÉ : mesuré
-        sur ABAP Platform 2023, la configuration porte
-        ``ushell.spaces.myHome.enabled = true`` et ce service répond
-        ``menu_enabled = False``, zéro entrée, ``spaces = []``. Une méthode
-        absente ou qui lève est nommée dans ``errors`` et sa valeur reste
-        ``None``, jamais remplacée par une valeur plausible. Conteneur ou
-        service absent = échec actionnable. Lecture pure. Limite dite : sur
-        un système actif, ``menu_enabled`` vrai est une hypothèse SAP
-        générale, jamais observée sur le banc (le mode n'y est pas actif).
+        Dans un launchpad récent, l'accueil peut s'organiser en espaces, des onglets en haut de
+        l'écran, chacun contenant des pages de tuiles. Le keyword rend ce que le launchpad a retenu
+        pour cet utilisateur. Pour savoir si ce mode est actif, `Get Flp Spaces Mode` donne un
+        verdict.
+
+        Rend un dictionnaire :
+        - ``menu_enabled`` : le menu des espaces est-il actif ; ``entries`` : combien d'entrées il
+          porte.
+        - ``spaces`` : la liste des espaces, chacun avec ``id``, ``title`` et ``pages`` ; une page a
+          un ``id`` et un ``title``.
+        - ``default_space`` et ``my_home_space`` : l'espace ouvert au départ et l'espace personnel,
+          chacun avec ``id`` et ``title``, ou ``None``.
+        - ``show_my_home`` : l'espace personnel est-il montré.
+        - ``available`` et ``errors`` : le service a-t-il répondu, et ce qui n'a pas pu se lire. Une
+          valeur illisible vaut ``None``.
+
+        Les titres sont traduits : vérifier plutôt les ``id``. Échoue quand la page n'est pas un
+        launchpad, ou quand ce launchpad n'a pas le service ``Menu``.
 
         Exemple :
         | ${menu}=    `Get Flp Menu State`
@@ -54,19 +57,24 @@ class FlpSpacesKeywords:
                                 service="Menu")
 
     def get_ui5_control_types(self, namespace=None, container_id=None):
-        """Histogramme des *types PLEINS* des contrôles UI5 RENDUS (nœud DOM
-        présent) : dict ``{type: nombre}``, trié par type. ``namespace``
-        restreint aux types qui commencent par ce préfixe
-        (``sap.ushell.``) ; ``container_id`` aux contrôles rendus DANS le
-        nœud DOM de cet identifiant (descendants stricts).
+        """Compte les contrôles SAPUI5 dessinés dans la page, type par type.
 
-        C'est l'inventaire d'un écran par classe : là où ``Get Ui5 Match
-        Count    controlType=…`` répond pour UN type nommé, ce keyword rend
-        tous les types rendus en un appel, sans rien supposer de leurs noms.
-        Un contrôle dont la lecture lève fait échouer le keyword en le
-        comptant, jamais un histogramme amputé en silence. Pas de runtime
-        UI5 ou conteneur absent = échec qui le dit. Lecture pure, sans
-        bundle.
+        La réponse montre de quoi un écran est fait : tant de boutons, tant de lignes, tant de
+        tuiles. Elle sert à découvrir le type d'un contrôle, ou à vérifier la structure d'une page
+        sans dépendre des textes. Quand on connaît déjà le type, `Get Ui5 Match Count` le compte ;
+        pour les identifiants et les textes, prendre `Get Ui5 Page Tree`.
+
+        Arguments :
+        - ``namespace`` : le début du type, pour ne garder qu'une famille : ``sap.ushell.`` pour les
+          contrôles du launchpad, ``sap.m.`` pour les plus courants.
+        - ``container_id`` : l'identifiant d'un élément de la page ; seuls les contrôles dessinés à
+          l'intérieur sont comptés.
+
+        Rend un dictionnaire, le type entier et le nombre de contrôles : ``{'sap.m.Button': 12,
+        'sap.m.Title': 3}``. Un type absent de la page n'y figure pas.
+
+        La lecture n'attend pas : sur une page qui se dessine encore, les nombres sont provisoires.
+        Échoue sur une page sans SAPUI5, ou quand l'élément donné n'existe pas.
 
         Exemple :
         | ${types}=    `Get Ui5 Control Types`    namespace=sap.ushell.
@@ -95,36 +103,36 @@ class FlpSpacesKeywords:
         return {k: int(types[k]) for k in sorted(types)}
 
     def get_flp_spaces_mode(self, ignored_keys: OptionalNameListInput = None):
-        """Le mode *Espaces et Pages* du launchpad, établi par TROIS lectures
-        de natures différentes : la configuration déclarée
-        (``ushell.spaces``), l'état effectif du service *Menu* et les types
-        pleins de l'accueil rendu. Rend un verdict JSON-safe ``{state,
-        declared, effective, rendered, reasons}`` où ``state`` vaut
-        ``active``, ``inactive``, ``unreadable`` (une lecture impossible,
-        jamais « inactif » faute d'avoir pu lire) ou ``inconsistent`` (deux
-        lectures lisibles qui divergent). Ne fait jamais échouer : c'est
-        `Flp Spaces Mode Should Be` qui juge.
+        """Dit si le launchpad affiche ses tuiles en espaces et pages, ou en groupes comme avant.
 
-        Le piège qui justifie trois lectures, mesuré sur ABAP Platform
-        2023 : ``ushell.spaces.myHome.enabled`` vaut vrai alors que le mode
-        est inactif. Seule ``enabled`` décide côté configuration ; toute
-        autre clé sous ``ushell.spaces`` rend la lecture illisible en la
-        nommant, sauf celles de l'argument ``ignored_keys`` (défaut
-        ``myHome``, liste ou chaîne à virgules), mesurées sans effet.
-        L'accueil se lit après la construction du shell, et SUR l'accueil :
-        appelé trop tôt, ou depuis l'App Finder ou une application (fragment
-        autre que l'intent racine de la configuration, ``Shell-home`` à
-        défaut), ``rendered`` est illisible et le verdict aussi, jamais
-        « inactif ». Une rubrique ``ushell.spaces`` absente vaut « inactif »
-        côté déclaré : ce n'est concluant qu'avec les deux autres lectures.
+        L'accueil d'un launchpad servi par un système ABAP existe en deux formes : des groupes de
+        tuiles sur une seule page, ou des espaces qui contiennent des pages. Un test écrit pour
+        l'une ne marche pas sur l'autre. Le keyword croise trois lectures : le réglage, le menu et
+        ce que l'accueil a dessiné. Pour faire échouer le test, prendre `Flp Spaces Mode Should Be`.
+
+        Arguments :
+        - ``ignored_keys`` : les réglages du mode qui ne comptent pas dans le verdict, en liste ou
+          en texte séparé par des virgules ; ``myHome`` par défaut, aucun si la liste est vide. À
+          compléter quand ``reasons`` nomme un réglage inconnu.
+
+        Rend un dictionnaire :
+        - ``state`` : ``active``, ``inactive``, ``unreadable`` (une lecture a manqué) ou
+          ``inconsistent`` (les lectures se contredisent).
+        - ``declared``, ``effective`` et ``rendered`` : le réglage, le menu, l'écran, chacun avec
+          son propre ``state``.
+        - ``reasons`` : l'explication de chacun.
+
+        Se placer sur l'accueil et le laisser se dessiner, avec `Wait For Ui5 Ready`. Dans une
+        application, ou trop tôt, la réponse est ``unreadable`` : elle ne veut pas dire que le mode
+        est inactif.
 
         Exemple :
         | ${mode}=    `Get Flp Spaces Mode`
         | Should Be Equal    ${mode}[state]    inactive
         | Should Be Equal    ${mode}[declared][state]    inactive
         """
-        ignored = (as_name_list(ignored_keys, argument="ignored_keys")
-                   if ignored_keys else list(flp_spaces.DEFAULT_IGNORED_KEYS))
+        ignored = (list(flp_spaces.DEFAULT_IGNORED_KEYS) if ignored_keys is None
+                   else as_name_list(ignored_keys, argument="ignored_keys"))
         declared = self._read_declared_spaces(ignored)
         try:
             menu = self.get_flp_menu_state()
@@ -140,11 +148,24 @@ class FlpSpacesKeywords:
             flp_spaces.classify_rendered(types, on_home=on_home, location=location))
 
     def flp_spaces_mode_should_be(self, expected, ignored_keys: OptionalNameListInput = None):
-        """Assertion : le mode *Espaces et Pages* établi par `Get Flp Spaces
-        Mode` vaut ``expected`` (``active`` ou ``inactive``), les trois
-        lectures concordant. Une lecture illisible ou une divergence échoue
-        en nommant les trois lectures, jamais un succès vide. Rend le
-        verdict.
+        """Vérifie que le launchpad affiche ses tuiles en espaces et pages, ou au contraire en groupes.
+
+        À placer au début d'une suite écrite pour l'une des deux formes d'accueil : le test s'arrête
+        avec la bonne raison, au lieu de chercher des tuiles qui n'existent pas. Trois lectures
+        doivent être d'accord : le réglage, le menu et ce que l'accueil a dessiné. Pour lire la
+        réponse sans faire échouer le test, prendre `Get Flp Spaces Mode`.
+
+        Arguments :
+        - ``expected`` : ``active`` pour les espaces et pages, ``inactive`` pour les groupes de
+          tuiles.
+        - ``ignored_keys`` : les réglages du mode qui ne comptent pas dans le verdict, en liste ou
+          en texte séparé par des virgules ; ``myHome`` par défaut, aucun si la liste est vide.
+
+        Rend le même dictionnaire que `Get Flp Spaces Mode`.
+
+        L'échec donne les trois lectures. Il survient aussi quand l'une d'elles n'a pas pu se faire
+        : la page n'est pas l'accueil, ou elle n'est pas encore dessinée. Le keyword n'attend pas :
+        placer `Wait For Ui5 Ready` avant.
 
         Exemple :
         | ${mode}=    `Flp Spaces Mode Should Be`    inactive

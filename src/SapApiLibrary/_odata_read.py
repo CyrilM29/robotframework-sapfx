@@ -24,7 +24,7 @@ from sapfx_common.cross_channel import odata_error_code
 from sapfx_common.odata_batch import build_batch, parse_batch_response
 
 from ._core import _ApiCore
-from ._http import _BODY_EXCERPT, _as_bool, _header
+from ._http import _BODY_EXCERPT, _as_bool, _header, _local_reference
 
 
 class OdataReadKeywords(_ApiCore):
@@ -32,10 +32,28 @@ class OdataReadKeywords(_ApiCore):
 
     def get_odata(self, path: ODataPathInput, alias: str = "default",
                   **query: str) -> Any:
-        """GET OData → JSON décodé tel quel (enveloppe v2/v4 comprise). Les
-        arguments nommés deviennent des paramètres de requête (``top=5`` →
-        ``$top=5`` : le préfixe ``$`` des options système OData est ajouté aux
-        noms connus : top/skip/filter/select/orderby/format/expand/count).
+        """Lit une adresse OData et rend la réponse JSON du service telle quelle.
+
+        C'est le keyword pour un seul enregistrement, désigné par sa clé. Pour une liste, `Get Odata
+        Entities` rend directement les lignes ; pour un nombre, prendre `Get Odata Count` ; pour
+        lire une erreur sans faire échouer le test, `Get Http Response`.
+
+        Arguments :
+        - ``path`` : le chemin à lire, clé comprise :
+          ``/sap/opu/odata/sap/SEPMRA_SHOP/Products('HT-1000')``. Une adresse complète est acceptée
+          sur le serveur de la session, refusée ailleurs.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``query`` : les options OData, en arguments nommés et sans leur ``$`` :
+          ``select=Id,Name``, ``expand=Supplier``, ``filter=Price gt 100``, ``orderby``, ``top``,
+          ``skip``, ``search``, ``count``, ``inlinecount``, ``format``. Un autre nom part tel quel
+          dans l'adresse.
+
+        Rend un dictionnaire. En version 2, les champs sont sous la clé ``d``
+        (``${product}[d][Name]``) ; en version 4, ils sont à la racine (``${travel}[Description]``).
+
+        Échoue quand le service répond par une erreur, avec le statut HTTP (404 pour une clé
+        inconnue) et le début de la réponse. Échoue aussi quand la réponse n'est pas du JSON : c'est
+        souvent une page de connexion.
 
         Exemple :
         | ${product}=    `Get Odata`    /sap/opu/odata/sap/SEPMRA_SHOP/Products('AR-FB-1000')    alias=a4h
@@ -47,14 +65,31 @@ class OdataReadKeywords(_ApiCore):
     def get_odata_entities(self, path: ODataPathInput, alias: str = "default",
                            follow_next: bool = False, max_pages: int = 100,
                            **query: str) -> list:
-        """GET OData → la *liste d'entités*, quelle que soit la version :
-        ``d.results`` (v2), ``value`` (v4), ou l'entité seule dans une liste.
+        """Lit une liste OData et rend ses enregistrements, un dictionnaire par ligne.
 
-        ``follow_next=True`` suit la pagination server-driven (``__next`` v2,
-        ``@odata.nextLink`` v4) jusqu'à épuisement : sans lui, un serveur qui
-        pagine (S/4 plafonne souvent à 100) renverrait une page PARTIELLE,
-        le faux positif silencieux type. ``max_pages`` borne le suivi ; toute
-        troncature est annoncée en WARNING (jamais silencieuse).
+        La forme est la même en version 2 et en version 4. Pour attendre une donnée qui tarde à
+        paraître, prendre `Wait For Odata Entities` ; pour un nombre, `Get Odata Count`.
+
+        Arguments :
+        - ``path`` : le chemin de l'entity set (la liste),
+          ``/sap/opu/odata/sap/SEPMRA_SHOP/Products`` par exemple.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``follow_next`` : ``True`` lit aussi les pages suivantes, quand le service découpe sa
+          réponse.
+        - ``max_pages`` : avec ``follow_next``, combien de pages lire au plus (100 par défaut). S'il
+          en reste, un avertissement le dit.
+        - ``query`` : les options OData, en arguments nommés et sans leur ``$`` : ``top=5``,
+          ``select=Id,Name``, ``filter=Price gt 100``.
+
+        Rend une liste, vide quand rien ne correspond. Un chemin qui porte une clé rend une liste
+        d'un seul élément.
+
+        Le piège est la liste incomplète. Un service peut n'envoyer que ses premiers
+        enregistrements : sans ``follow_next=True``, un avertissement le dit quand il annonce une
+        suite. Un service qui coupe sans l'annoncer se démasque avec `Get Odata Count`.
+
+        Échoue quand le service répond par une erreur, avec le statut HTTP et le début de la
+        réponse.
 
         Exemple :
         | ${products}=    `Get Odata Entities`    /sap/opu/odata/sap/SEPMRA_SHOP/Products    alias=a4h
@@ -63,29 +98,41 @@ class OdataReadKeywords(_ApiCore):
         | ${all}=    `Get Odata Entities`    /sap/opu/odata/sap/SEPMRA_SHOP/Products    alias=a4h
         | ...    select=Id    follow_next=True    max_pages=5
         """
-        payload = self.get_odata(path, alias=alias, **query)
-        entities = self._extract_entities(payload, path)
+        entities, next_link = self._read_first_page(path, alias, query)
+        if not next_link:
+            return entities
         if not _as_bool(follow_next):
+            logger.warn(
+                "Get Odata Entities : liste incomplète sur '%s', %d "
+                "enregistrement(s) lu(s) et le service annonce une page "
+                "suivante. follow_next=True lit la suite, Get Odata Count "
+                "donne le nombre total." % (path, len(entities)))
             return entities
         session = self._session(alias)
         base_for_join = self._build_url(session, path, None)
         pages = 1
-        next_link = self._next_link(payload)
         while next_link:
             if pages >= int(max_pages):
                 logger.warn(
-                    "Get Odata Entities : pagination tronquée à %d page(s) "
-                    "(%d entités lues), un lien de page suivante reste non "
-                    "suivi : augmenter max_pages pour tout lire."
-                    % (pages, len(entities)))
+                    "Lecture de '%s' tronquée à %d page(s) (%d entités lues), "
+                    "un lien de page suivante reste non suivi : augmenter "
+                    "max_pages pour tout lire." % (path, pages, len(entities)))
                 break
-            target = urllib.parse.urljoin(base_for_join, next_link)
+            target = urllib.parse.urljoin(
+                base_for_join, _local_reference(next_link, session.base_url))
             status, _, body = self._request(alias, "GET", target, None)
             payload = self._decode_json(body, status, target)
             entities.extend(self._extract_entities(payload, target))
             next_link = self._next_link(payload)
             pages += 1
         return entities
+
+    def _read_first_page(self, path: str, alias: str,
+                         query: dict[str, str]) -> tuple[list, Optional[str]]:
+        """Les enregistrements de la première page, et le lien de la suivante quand le
+        service en annonce une."""
+        payload = self.get_odata(path, alias=alias, **query)
+        return self._extract_entities(payload, path), self._next_link(payload)
 
     @staticmethod
     def _extract_entities(payload: Any, path: str) -> list:
@@ -117,9 +164,24 @@ class OdataReadKeywords(_ApiCore):
 
     def get_odata_count(self, entity_path: ODataPathInput, alias: str = "default",
                         **query: str) -> int:
-        """``GET <entity_path>/$count`` → entier (v2 et v4). Le chemin est
-        celui de l'entity set (``.../Products``) ; les filtres passent en
-        arguments nommés (``filter=Price gt 100``).
+        """Compte les enregistrements d'une liste OData, sans les lire.
+
+        Le service compte lui-même : le résultat porte sur toute la liste, même quand `Get Odata
+        Entities` n'en rend qu'une page.
+
+        Arguments :
+        - ``entity_path`` : le chemin de l'entity set (la liste),
+          ``/sap/opu/odata/sap/SEPMRA_SHOP/Products`` par exemple. Le keyword ajoute ``/$count`` au
+          bout : un filtre écrit dans le chemin ne marcherait pas.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``query`` : les options OData, en arguments nommés et sans leur ``$``, le filtre surtout :
+          ``filter=Price gt 100``.
+
+        Rend un nombre entier, 0 compris.
+
+        Échoue quand le service répond par une erreur, et quand sa réponse n'est pas un nombre. Dans
+        ce second cas, le message montre le début du texte reçu : une page de connexion, le plus
+        souvent. Sur un service à brouillons, le compte ne porte que sur les enregistrements actifs.
 
         Exemple :
         | ${count}=    `Get Odata Count`    /sap/opu/odata/sap/SEPMRA_SHOP/Products    alias=a4h
@@ -147,31 +209,32 @@ class OdataReadKeywords(_ApiCore):
                             csrf_fetch_path: Optional[str] = None,
                             if_match: Optional[str] = None,
                             **query: str) -> Any:
-        """Appelle un *function import* (v2) ou une *action/fonction*
-        (v4) : beaucoup de logique métier SAP n'est accessible que par là.
-        ``method=GET`` pour les fonctions de lecture (paramètres en arguments
-        nommés, littéraux OData à la charge de l'appelant : ``code='FR'``) ;
-        ``method=POST`` pour les actions (``payload`` dict ou chaîne, CSRF
-        appliqué). Retourne le JSON décodé (``{}`` si 204).
+        """Appelle une fonction ou une action publiée par un service OData, pour réceptionner une
+        commande par exemple.
 
-        ``csrf_fetch_path`` : chemin utilisé pour obtenir le jeton CSRF quand
-        la session n'en a pas encore un, si différent de ``path``. Sans lui,
-        le jeton est sondé par un GET nu sur ``path`` lui-même : pour une
-        fonction NON LIÉE dont les paramètres sont OBLIGATOIRES (mesuré live
-        sur ``SEPMRA_C_PO_PurOrdGoodsreceipt``), ce GET nu échoue côté serveur
-        (« Invalid Function Import Parameter »), et l'action n'est jamais
-        tentée. Donner la racine du service (``csrf_fetch_path='/mon/service/'``)
-        évite ce piège, comme `Post Odata Batch` le fait déjà en interne pour
-        ``$batch`` (un GET sur ``$batch`` n'existe pas non plus).
+        Certaines opérations SAP ne sont ni la lecture ni l'écriture d'une liste. Le service les
+        publie sous le nom de *function import* en version 2, de fonction (qui lit) ou d'action (qui
+        modifie SAP) en version 4. `Get Odata Metadata` donne leurs noms.
 
-        ``if_match`` : en-tête ``If-Match`` de l'action (défaut : absent, le
-        comportement historique). Une action LIÉE sur une entité protégée par
-        ETag l'exige : mesuré live sur un service RAP brouillon (ABAP Platform
-        2023, ``/DMO/UI_TRAVEL_D_D``), ``Discard`` sans lui répond HTTP 428
-        (« try using the If-Match header ») et un brouillon orphelin ne se
-        nettoie alors par AUCUNE voie de l'API, son ``DELETE`` étant refusé en
-        422. ``*`` suffit (mêmes règles que `Patch Odata`), l'ETag exact pour
-        du verrouillage optimiste réel. Sans effet en ``GET``.
+        Arguments :
+        - ``path`` : le chemin du service, suivi du nom de l'opération.
+        - ``method`` : ``GET`` pour lire (par défaut), ``POST`` pour modifier.
+        - ``payload`` : ce que l'opération attend dans le corps de la requête, en JSON ou dans un
+          dictionnaire. Ignoré avec ``GET``.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``csrf_fetch_path`` : avant le premier ``POST`` d'une session, où demander le jeton de
+          sécurité. Sans lui, à ``path``, sans aucun paramètre, puis à la racine du service si cette
+          lecture est refusée.
+        - ``if_match`` : l'ETag de l'enregistrement visé, le repère de sa version. À donner quand
+          SAP répond par un statut 428 ; ``*`` convient.
+        - ``query`` : les paramètres de l'opération, en arguments nommés. Un texte se donne entre
+          apostrophes : ``PurchaseOrder='300000001'``.
+
+        Rend la réponse JSON du service, un dictionnaire vide quand il ne renvoie rien.
+
+        Échoue quand SAP refuse, avec le statut HTTP et le début de la réponse. Une action modifie
+        SAP, et la session ne retient pas ce qu'elle crée : `Register Created Entity` l'ajoute au
+        nettoyage.
 
         Exemple :
         | ${response}=    `Call Odata Function`    /sap/opu/odata/sap/SEPMRA_PO_MAN/SEPMRA_C_PO_PurOrdGoodsreceipt
@@ -180,6 +243,11 @@ class OdataReadKeywords(_ApiCore):
         | ...    IsActiveEntity=true
         | Log    ${response}[d][PurchaseOrderOverallStatus]
         """
+        # `csrf_fetch_path` désigne une adresse sûre pour le GET nu qui demande le jeton : envoyé sur
+        # une fonction non liée à paramètres obligatoires, il échoue (« Invalid Function Import
+        # Parameter ») et coûte une requête de plus à la racine du service.
+        # `if_match` existe parce qu'une action RAP liée comme `Discard` répond 428 sans `If-Match`,
+        # alors que `DELETE` sur le brouillon est refusé en 422.
         verb = str(method).upper().strip()
         if verb == "GET":
             return self.get_odata(path, alias=alias, **query)
@@ -197,18 +265,34 @@ class OdataReadKeywords(_ApiCore):
     def post_odata_batch(self, service_path: ODataServicePathInput, operations: Any,
                          alias: str = "default", atomic: bool = True,
                          fail_on_error: bool = True) -> list[dict[str, Any]]:
-        """Envoie un ``$batch`` OData (multipart, v2 ET v4) : N opérations en
-        UN aller-retour. ``operations`` : liste de dicts ``{"method",
-        "path", "payload"?, "headers"?}`` (chemins relatifs à la racine du
-        service) ou la même liste en chaîne JSON (pratique via rf-mcp).
+        """Envoie plusieurs opérations OData en une seule requête, avec des écritures qui passent
+        toutes ou aucune.
 
-        ``atomic=True`` (défaut) : toutes les écritures dans UN changeset,
-        l'unité atomique SAP (tout passe ou tout est annulé) : le bon réglage
-        pour préparer un jeu de données. ``atomic=False`` : une écriture par
-        changeset (échecs indépendants). Retourne la liste ordonnée des
-        réponses ``{"status", "reason", "headers", "body", "json"}`` ;
-        ``fail_on_error=True`` échoue si une réponse est >= 400 (les échecs
-        partiels silencieux sont l'ennemi d'un jeu de données).
+        Cet envoi groupé s'appelle un batch, et le groupe d'écritures liées un changeset. Il sert à
+        poser un jeu de données complet. Pour une seule création, prendre `Post Odata`.
+
+        Arguments :
+        - ``service_path`` : le chemin du service, ``/sap/opu/odata/sap/SEPMRA_SHOP`` par exemple.
+        - ``operations`` : une liste de dictionnaires, ou la même liste en JSON. Chacun porte
+          ``method`` (``GET``, ``POST``, ``PATCH``, ``PUT``, ``MERGE``, ``DELETE``) et ``path``, à
+          partir du service (``Products('HT-1000')``) ; au besoin ``payload`` et ``headers``.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``atomic`` : par défaut, une écriture refusée annule toutes les autres. ``False`` les rend
+          indépendantes.
+        - ``fail_on_error`` : par défaut, une seule opération refusée fait échouer le keyword.
+          ``False`` rend les réponses, à vérifier dans le test.
+
+        Rend la liste des réponses, des dictionnaires ``status``, ``reason``, ``headers``, ``body``
+        et ``json``.
+
+        Les réponses suivent l'ordre des opérations. Placer les lectures avant ou après toutes les
+        écritures : un changeset n'en contient pas, et une lecture entre deux écritures est refusée
+        avant tout envoi, sauf avec ``atomic=False``. Un changeset que SAP refuse ne rend qu'une
+        réponse pour toutes ses écritures.
+
+        Avec ``atomic=False``, les écritures acceptées restent dans SAP même quand le keyword
+        échoue. La session ne retient aucune création d'un batch : passer par `Register Created
+        Entity` pour le nettoyage.
 
         Exemple :
         | ${responses}=    `Post Odata Batch`    /sap/opu/odata/sap/SEPMRA_SHOP
@@ -245,35 +329,29 @@ class OdataReadKeywords(_ApiCore):
     def probe_odata_entity_sets(self, service_path: ODataServicePathInput, entity_sets: NameListInput,
                                 alias: str = "default",
                                 max_entity_sets: int = 50) -> dict[str, Any]:
-        """*Sonde tolérante* d'existence : compte chaque entity set en UN
-        aller-retour ``$batch`` et ENREGISTRE les refus au lieu d'échouer.
+        """Compte plusieurs listes d'un service OData en une requête, en notant celles qui refusent de
+        répondre.
 
-        C'est le mode qui manquait au canal. `Post Odata Batch` échoue en bloc
-        au premier refus, et c'est le bon comportement pour préparer un jeu de
-        données (un échec partiel silencieux corromprait la préparation) ;
-        c'est le mauvais pour une sonde, qui doit consigner et poursuivre.
-        Le comportement tout ou rien reste donc intact, et ce keyword vit à
-        côté.
+        Pour faire le tour d'un service, ou voir ce qu'un utilisateur a le droit d'y lire. Une liste
+        refusée ne fait pas échouer le test, à la différence de `Get Odata Count`. Rien n'est
+        modifié dans SAP.
 
-        Retourne ``{"service_path", "probed": [...], "truncated"}`` ; chaque
-        entrée porte ``{"entity_set", "status", "reason", "count",
-        "error_code"}``. Le diagnostic est le *statut HTTP* et le *code
-        technique* OData (``error.code``), jamais le message, dépendant de la
-        langue de la session (convention 3) : c'est ce couple qui distingue un
-        refus d'autorisation d'un entity set inexistant. ``count`` vaut
-        l'entier lu quand la lecture a abouti, ``None`` sinon : un compte nul
-        n'est jamais confondu avec un accès refusé.
+        Arguments :
+        - ``service_path`` : le chemin du service, ``/sap/opu/odata/sap/SEPMRA_SHOP`` par exemple.
+        - ``entity_sets`` : les listes à compter, séparées par des virgules (``Products,Suppliers``)
+          ou dans une liste Robot. `Get Odata Metadata` donne leurs noms.
+        - ``alias`` : la session à utiliser (voir `Donner un nom à une connexion`).
+        - ``max_entity_sets`` : combien de listes compter au plus (50 par défaut).
 
-        ``max_entity_sets`` borne le lot ; une borne atteinte est rapportée
-        (``truncated``), jamais un succès silencieux. Lecture seule, malgré le
-        POST que le protocole ``$batch`` impose (et le jeton CSRF qui va avec).
+        Rend un dictionnaire : ``service_path``, ``probed`` et ``truncated``. ``probed`` porte un
+        dictionnaire par liste, dans l'ordre donné : ``entity_set``, ``status`` (le statut HTTP),
+        ``reason``, ``count`` et ``error_code`` (le code d'erreur du service, vide sinon).
 
-        ``entity_sets`` : une liste, ou une chaîne à virgules
-        (``Products,Suppliers``), la forme qu'un argument prend depuis une
-        ligne Robot ou à travers rf-mcp. Jusqu'au 2026-10-06, une chaîne était
-        sondée comme UN seul entity set : ``Products,Suppliers`` revenait en
-        refus 404 d'un nom qui n'existe pas, sans rien signaler (relevé en
-        rejouant l'exemple de ce keyword).
+        Un ``count`` à ``None`` dit que la lecture a été refusée, un ``0`` que la liste est vide.
+        ``truncated`` vaut ``True`` quand ``max_entity_sets`` a laissé des listes de côté.
+
+        Échoue quand le service entier ne répond pas, ou quand il ne donne pas une réponse par
+        liste.
 
         Exemple :
         | ${probe}=    `Probe Odata Entity Sets`    /sap/opu/odata/sap/SEPMRA_SHOP    Products,Suppliers    alias=a4h

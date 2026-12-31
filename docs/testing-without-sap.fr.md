@@ -2,6 +2,10 @@
 
 # Tester sans système SAP
 
+> Les dossiers `tests/`, `resources/`, `scripts/` et `tools/` et le fichier
+> `requirements.txt` cités ici appartiennent à l'atelier du mainteneur et ne font
+> pas partie du dépôt public.
+
 Vous pouvez progresser concrètement sur ce projet avec **zéro accès SAP**. Trois niveaux,
 du « fonctionne immédiatement » à la « haute fidélité complète ».
 
@@ -30,9 +34,9 @@ pilote un système authentique. **Procédure détaillée pas-à-pas : [ecc-valid
   `sapse/abap-cloud-developer-trial` ne figure pas parmi les 23 dépôts publics
   du namespace `sapse` et l'API Docker Hub répond 404 ; SAP a fait dépublier un
   miroir communautaire en mai 2026 (l'image est sous licence d'usage personnel,
-  non redistribuable) ; et les anciennes AS ABAP developer editions sont
-  **retirées de Docker Hub ET de SAP CAL le 30 septembre 2026**, donc le repli
-  CAL que cette page recommandait disparaît aussi. Si vous détenez déjà une
+  non redistribuable) ; et SAP a annoncé le retrait des anciennes AS ABAP
+  developer editions **de Docker Hub ET de SAP CAL pour le 30 septembre 2026** :
+  vérifiez le catalogue CAL avant de compter sur ce repli. Si vous détenez déjà une
   image, gardez-la : un `docker save` vers un disque externe est la seule
   continuité garantie. Ce qui reste librement accessible avec un simple compte
   SAP : le **trial SAP BTP** (90 jours, environnement ABAP avec RAP et Fiori
@@ -44,9 +48,9 @@ pilote un système authentique. **Procédure détaillée pas-à-pas : [ecc-valid
 - **Figez l'adresse MAC à la création** (`docker run --mac-address …`). La clé
   matérielle SAP en dérive, et depuis Docker 29 un conteneur non épinglé en tire
   une nouvelle à **chaque démarrage** : la licence demandée hier est caduque ce
-  matin. Mesuré sur un second système : clé `Y1778494144` sans épinglage,
-  `H0425704182` une fois épinglée, puis stable sur un cycle arrêt/démarrage
-  complet.
+  matin. Mesuré sur un second système : la clé change tant que l'adresse n'est
+  pas épinglée, puis reste la même sur un cycle arrêt/démarrage complet une fois
+  qu'elle l'est.
 - Activez le scripting une fois le système démarré :
   - Serveur : écrivez les paramètres dans le **profil d'instance**
     (`/sapmnt/<SID>/profile/<SID>_D00_<hôte>`), et non par `RZ11`. Un réglage
@@ -64,6 +68,14 @@ pilote un système authentique. **Procédure détaillée pas-à-pas : [ecc-valid
   client : cela se présente en `unreachable` ou `TimeoutError` et oriente vers
   la connectivité, où il n'y a rien à trouver. Mesuré : 2,2 s au premier appel
   du catalogue, 0,1 s au deuxième. Rejouez avant de diagnostiquer.
+- **Réchauffer le serveur avant une campagne web.** Juste après un démarrage, une
+  page qui charge ses fichiers SAPUI5 un par un (une Overview Page : 226 fichiers)
+  a ouvert une centaine de contextes ABAP de 8 Mo et rempli les 1,4 Go de mémoire
+  étendue d'un conteneur d'essai : 18 à 20 fichiers sont revenus en HTTP 500 et la
+  page n'a jamais fini de se dessiner. La même page s'ouvre en 3,7 s une fois ses
+  fichiers dans le cache du serveur. Ouvrir une fois les pages lourdes, attendre
+  une minute, recharger, puis lancer les suites ; et jouer une seule suite à la
+  fois sur un tel conteneur.
 - **Installer SAP GUI provisionne aussi le runtime RFC** (constaté le
   2026-08-27, SAP GUI 8.00). Son composant « SAP NWRFC x64 Shared » dépose
   `sapnwrfc.dll` et les bibliothèques `icu*50` dans `C:\Windows\System32` : la
@@ -102,7 +114,7 @@ et testées entièrement sur des pages de démonstration publiques.
 |--------|----------|------|
 | Valider la logique ajoutée maintenant | `pytest tests/unit` (faux COM) | gratuit, instantané |
 | Navigation ECC GUI réelle | ABAP Platform Trial Docker (**arrêté par SAP, voir plus haut**) | gratuit + votre matériel |
-| Scénarios S/4HANA complets | SAP CAL (30 jours ; les anciennes éditions ABAP quittent CAL le 2026-09-30) | hébergement cloud uniquement |
+| Scénarios S/4HANA complets | SAP CAL (30 jours ; retrait des anciennes éditions ABAP annoncé pour le 2026-09-30) | hébergement cloud uniquement |
 | Launchpad Fiori réel, login IAS réel | Trial SAP BTP (90 jours, **pas de SAP GUI**) | gratuit, compte requis |
 | OData v2 et v4 S/4HANA Cloud réels | Bac à sable api.sap.com (clé d'API en en-tête) | gratuit, compte requis |
 | Localisateurs Fiori / web | OpenUI5 Demo Kit | gratuit |

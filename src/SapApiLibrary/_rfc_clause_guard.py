@@ -1,8 +1,8 @@
-"""Mixin interne : la garde des clauses ``OPTIONS`` avant un ``RFC_READ_TABLE``.
+"""Mixin interne : ce qui entoure un ``RFC_READ_TABLE``, la garde de ses clauses
+``OPTIONS`` avant la lecture et le champ inconnu nommé après un refus.
 
-Aucun keyword : `Read Rfc Table` et `Wait For Background Job` l'appellent avant
-de lire. La logique (lire la clause, juger une longueur) vit dans
-``sapfx_common.rfc_clause_lengths``.
+Aucun keyword : `Read Rfc Table` s'en sert. La logique vit dans
+``sapfx_common.rfc_clause_lengths`` et ``sapfx_common.rfc_tables``.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from robot.api import logger
 
+from sapfx_common import rfc_channel, rfc_tables
 from sapfx_common import rfc_clause_lengths as lengths
 from sapfx_common.session_policy import SessionPolicyError
 
@@ -56,3 +57,23 @@ class RfcClauseGuard(_ApiCore):
                          "pas contrôlés." % (table, "/".join(fields), error))
             return {}
         return lengths.declared_widths(described.get("FIELDS", []))
+
+    def _name_unknown_fields(self, table: Any, fields: Sequence[str], alias: str,
+                             error: Exception) -> None:
+        """Ajoute à un refus de lecture les champs demandés que la table n'a pas :
+        SAP accuse la table, jamais le champ. Le refus reste celui de SAP, et son
+        message reste seul quand le dictionnaire ne prouve rien."""
+        name = str(table).strip().upper()
+        if rfc_channel.rfc_error_code(error).upper() not in rfc_tables._UNKNOWN_FIELD_CODES:
+            return
+        try:
+            declared = rfc_tables.parse_read_table(self.call_rfc(
+                "RFC_READ_TABLE", alias=alias, **rfc_tables.read_table_params(
+                    "DD03L", ["FIELDNAME"], ["TABNAME EQ %s" % rfc_tables.abap_quote(name),
+                                             "AND AS4LOCAL EQ 'A'"])))
+        except Exception as refused:   # noqa: BLE001 : le refus d'origine prime
+            logger.debug("Champs de %s non lus (%s) : le refus de SAP reste seul." % (name, refused))
+            return
+        known = [str(row.get("FIELDNAME", "")).strip() for row in declared]
+        rfc_channel.append_to_message(
+            error, rfc_tables._format_unknown_fields(name, fields, known))

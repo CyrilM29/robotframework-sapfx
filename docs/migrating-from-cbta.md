@@ -49,9 +49,8 @@ keywords, the waits and the assertions.
 Test *management* (plans, approvals, requirement traceability) lived in
 Solution Manager itself: that role moves to SAP Cloud ALM or your ALM of
 choice, and Robot Framework results (`output.xml`) integrate with most of them.
-CBTA licenses bundled with Enterprise Support also cover Tricentis tooling;
-this project is the open-source, code-first alternative for the test code
-itself; the two can coexist during the transition.
+This project is the open-source, code-first alternative for the test code
+itself; it can coexist with commercial tooling during the transition.
 
 ## Trademarks
 

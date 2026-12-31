@@ -49,7 +49,7 @@ effect.
 | `Connect To Existing Connection` looks at the first connection only | looks at every open connection, and lists them when none matches |
 | `Open Connection` returns as soon as the connection object exists | waits for its session (up to `default_timeout`) |
 | `Set Explicit Wait` parses its own time format | accepts any Robot Framework time string (`1.5`, `500 ms`, `2 min`), returns the previous value |
-| `Run Transaction` checks localized status-bar text | compares the active transaction (`session.Info.Transaction`) with the requested code, whatever the language; handles namespaced tcodes (`/BEV1/RCA01`) |
+| `Run Transaction` checks localized status-bar text | compares the active transaction (`session.Info.Transaction`) with the requested code, whatever the language; handles namespaced tcodes (`/BEV1/RCA01`); refuses `/o...`, which opens another window (`Create Gui Session` does it) |
 | `Select From List By Label` assigns the entry and trusts it | refuses a combo in display mode or an unknown label (entries listed), and reads the selection back on the element re-acquired by its id: a combo with a function code rebuilds the screen while selecting |
 | `Doubleclick Element` and `Select Context Menu Item` call the tree API on an ALV grid | address the grid cell, then open its detail or its context menu |
 

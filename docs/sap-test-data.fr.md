@@ -99,6 +99,11 @@ git clone https://github.com/SAP-samples/cap-sflight && cd cap-sflight
 npm ci && cds watch          # → http://localhost:4004/
 ```
 
+Pour un run de test, préférer `npx cds serve all --with-mocks --in-memory` :
+`cds watch` redémarre le serveur dès qu'il voit un événement de fichier, et la
+première page ouverte après un démarrage peut échouer pendant la compilation à la
+volée des sources UI5 (l'ouvrir une fois d'abord).
+
 Le service OData **v4** du même process (`/processor/Travel`, `$count`
 disponible) se recoupe avec l'UI pour des vérifications croisées Fiori↔API
 (le volet `capsflight` de la suite flagship). **Blocage connu (constaté le

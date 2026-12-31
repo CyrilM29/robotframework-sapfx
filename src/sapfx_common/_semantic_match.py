@@ -92,9 +92,13 @@ def scaled(value: int, scale: float) -> int:
 # même convention que le séparateur `` @ `` de l'intersection).
 _SCOPE_SEPARATOR = " >> "
 
-# Un « libellé » d'écran SAP : un GuiLabel, ou un champ texte non modifiable
-# (les dynpros affichent souvent les libellés comme champs en lecture seule).
-_LABEL_FIELD_TYPES = ("GuiTextField", "GuiCTextField")
+# Le texte propre de ces contrôles est leur VALEUR (ce qu'on y a tapé, l'entrée
+# choisie), jamais un libellé : elle ne se désigne que par ``= contenu``. Un
+# ``GuiTextField`` non modifiable peut faire exception (:func:`is_label`) : un
+# dynpro y écrit ses textes statiques.
+_VALUE_TYPES = frozenset({
+    "GuiTextField", "GuiCTextField", "GuiPasswordField", "GuiOkCodeField", "GuiComboBox",
+})
 
 # Types purement structurels : jamais la cible d'un localisateur humain.
 _STRUCTURAL_TYPES = frozenset({
@@ -108,7 +112,7 @@ _STRUCTURAL_TYPES = frozenset({
 class SemanticMatch:
     """Un match du résolveur : l'élément, la voie qui l'a trouvé
     (``right-of-label`` / ``below-label`` / ``right-of-label-grid`` /
-    ``below-label-grid`` / ``intersection`` / ``text`` / ``tooltip`` /
+    ``below-label-grid`` / ``intersection`` / ``sap-label`` / ``text`` / ``tooltip`` /
     ``content``), l'ancre éventuelle et la distance en pixels."""
     element: ScreenElement
     via: str
@@ -130,11 +134,15 @@ def text_matches(actual: Optional[str], wanted: Optional[str],
 
 
 def is_label(element: ScreenElement) -> bool:
-    """Vrai si l'élément peut servir de libellé-ancre (GuiLabel, ou champ texte
-    non modifiable : la façon dont les dynpros affichent du texte statique)."""
+    """Vrai si l'élément PEUT être un libellé : un GuiLabel, ou un champ texte non
+    modifiable, la façon dont les dynpros affichent du texte statique. Un tel
+    champ montre aussi bien une valeur en affichage : SAP dit lequel la plupart du
+    temps (``names_a_field``), sinon sa place sur l'écran tranche
+    (``_semantic_labels.label_ids``)."""
     if element.type == "GuiLabel":
         return True
-    return element.type in _LABEL_FIELD_TYPES and not element.changeable
+    return (element.type == "GuiTextField" and not element.changeable
+            and element.names_a_field is not False)
 
 
 def _is_default_target(element: ScreenElement) -> bool:
@@ -240,13 +248,23 @@ def _dedupe_sorted(matches: Iterable[SemanticMatch]) -> list[SemanticMatch]:
     return sorted(best.values(), key=lambda m: (m.distance, m.element.id))
 
 
-def _anchored(elements: Sequence[ScreenElement], label: str, direction: str,
+def _labels_named(elements: Iterable[ScreenElement], labels: frozenset[str],
+                  text: str, exact: bool) -> list[ScreenElement]:
+    """Les libellés de ce texte ; ``labels`` : les identifiants des libellés de
+    l'écran."""
+    return [el for el in elements if el.id in labels and text_matches(el.text, text, exact)]
+
+
+def _anchored(elements: Sequence[ScreenElement], labels: frozenset[str], label: str,
+              direction: str,
               types: Optional[Sequence[str]], exact: bool,
               align_tolerance: int, max_gap: int,
               changeable_only: bool = False,
               row_gap: int = 0) -> list[SemanticMatch]:
-    anchors = [el for el in elements if is_label(el) and text_matches(el.text, label, exact)]
-    targets = _target_filter(elements, types, changeable_only)
+    anchors = _labels_named(elements, labels, label, exact)
+    # Un texte que SAP dit statique n'est la valeur d'aucun libellé (« Valid | From | 01.01.2026 »).
+    targets = [el for el in _target_filter(elements, types, changeable_only)
+               if el.names_a_field is not True]
     gap_of = _right_of_gap if direction == "right-of-label" else _below_gap
     matches = []
     for anchor in anchors:
@@ -282,15 +300,15 @@ def _as_position(text: str) -> Optional[int]:
     return None
 
 
-def _grid_column(elements: Sequence[ScreenElement], label: str, position: int,
-                 types: Optional[Sequence[str]], exact: bool,
+def _grid_column(elements: Sequence[ScreenElement], labels: frozenset[str],
+                 label: str, position: int, types: Optional[Sequence[str]], exact: bool,
                  align_tolerance: int,
                  changeable_only: bool = False) -> list[SemanticMatch]:
     """``N @ libellé`` : le N-ième champ (1-based) de la grille **verticale**
     alignée sous ``libellé``, du plus proche au plus lointain. Sans plafond de
     distance (au-delà de l'alignement) : une grille peut s'étendre sur plusieurs
     lignes, contrairement au voisin unique de ``@ libellé``."""
-    anchors = [el for el in elements if is_label(el) and text_matches(el.text, label, exact)]
+    anchors = _labels_named(elements, labels, label, exact)
     targets = _target_filter(elements, types, changeable_only)
     matches = []
     for anchor in anchors:
@@ -320,13 +338,13 @@ def _grid_column(elements: Sequence[ScreenElement], label: str, position: int,
     return _dedupe_sorted(matches)
 
 
-def _grid_row(elements: Sequence[ScreenElement], label: str, position: int,
-             types: Optional[Sequence[str]], exact: bool,
-             align_tolerance: int,
-             changeable_only: bool = False) -> list[SemanticMatch]:
+def _grid_row(elements: Sequence[ScreenElement], labels: frozenset[str],
+              label: str, position: int, types: Optional[Sequence[str]], exact: bool,
+              align_tolerance: int,
+              changeable_only: bool = False) -> list[SemanticMatch]:
     """``libellé @ N`` : le N-ième champ (1-based) de la grille **horizontale**
     alignée à droite de ``libellé``, du plus proche au plus lointain."""
-    anchors = [el for el in elements if is_label(el) and text_matches(el.text, label, exact)]
+    anchors = _labels_named(elements, labels, label, exact)
     targets = _target_filter(elements, types, changeable_only)
     matches = []
     for anchor in anchors:
@@ -350,20 +368,13 @@ def _grid_row(elements: Sequence[ScreenElement], label: str, position: int,
     return _dedupe_sorted(matches)
 
 
-def _scope_to_anchor(elements: Sequence[ScreenElement], anchor_text: str,
-                     exact: bool, radius: int = SCOPE_RADIUS
-                     ) -> Optional[list[ScreenElement]]:
-    """Réduit ``elements`` au voisinage (bounding box étendue de ``radius`` px
-    dans les 4 directions) du libellé nommé ``anchor_text`` : la portée de
-    l'opérateur ``>>``. ``None`` si ``anchor_text`` ne désigne pas EXACTEMENT un
-    libellé (absent ou ambigu) : un ``>>`` sur une ancre douteuse ne devine
-    jamais, il ne produit aucun match (cohérent avec la politique du module)."""
-    anchors = [el for el in elements if is_label(el) and text_matches(el.text, anchor_text, exact)]
-    if len(anchors) != 1:
-        return None
-    anchor = anchors[0]
+def _neighborhood_of(elements: Sequence[ScreenElement], anchor: ScreenElement,
+                     radius: int) -> list[ScreenElement]:
+    """Réduit ``elements`` au voisinage de ``anchor`` (sa bounding box étendue de
+    ``radius`` px dans les 4 directions) : la portée de l'opérateur ``>>``. Vide
+    pour une ancre sans géométrie."""
     if anchor.left is None or anchor.top is None:
-        return None
+        return []
     zone_left = anchor.left - radius
     zone_right = (anchor.right if anchor.right is not None else anchor.left) + radius
     zone_top = anchor.top - radius
@@ -382,13 +393,15 @@ def _scope_to_anchor(elements: Sequence[ScreenElement], anchor_text: str,
     return neighborhood
 
 
-def _by_own_text(elements: Sequence[ScreenElement], wanted: str, attr: str,
+def _by_own_text(elements: Sequence[ScreenElement], labels: frozenset[str], wanted: str,
+                 attr: str,
                  types: Optional[Sequence[str]], exact: bool,
                  changeable_only: bool = False) -> list[SemanticMatch]:
     via = "text" if attr == "text" else "tooltip"
     return _dedupe_sorted(
         SemanticMatch(el, via)
         for el in _target_filter(elements, types, changeable_only)
-        if text_matches(getattr(el, attr), wanted, exact))
+        if not (attr == "text" and el.type in _VALUE_TYPES and el.id not in labels)
+        and text_matches(getattr(el, attr), wanted, exact))
 
 

@@ -84,36 +84,35 @@ class Se16Keywords:
 
     @keyword(tags=["touches:transaction:SE16"])
     def reach_se16_selection_screen(self, table: TableNameInput, timeout=None):
-        """SE16 jusqu'à l'écran de sélection de ``table``, verdict structuré.
+        """Ouvre la transaction SE16 sur une table et s'arrête à son écran de sélection, prêt à être
+        rempli.
 
-        Ouvre SE16, saisit le nom, valide (Entrée) et absorbe les modales de
-        génération : popup « choix des champs de sélection » des tables larges
-        (> 40 champs, première case cochée : le choix persiste par
-        utilisateur) et DIALOGUE de message modal (programme ``SAPMSDYP``,
-        lignes ``txtMESSTXT<n>``, texte relevé pour le journal puis Entrée).
-        La détection des dialogues est STRUCTURELLE, jamais un texte localisé.
+        SE16 est la transaction qui affiche le contenu d'une table SAP. À prendre quand le test
+        porte sur l'écran ou sur le droit de voir la table. Quand seules les données comptent,
+        ``Read Rfc Table`` de SapApiLibrary les lit sans écran. Ensuite, `Get Se16 Selection
+        Criteria` donne les champs à remplir, et `Send Vkey` avec ``8`` (la touche F8) lance
+        l'affichage.
 
-        Retourne un dict JSON-safe : ``reached`` (booléen), ``verdict``
-        (``reached`` | ``rejected`` | ``dialog`` | ``modal``),
-        ``message_type`` (type du message de statut, ``E`` …),
-        ``message_identity`` (classe/type/numéro lus juste après le type, sans
-        geste entre les deux lectures, ``MO/E/419`` pour un refus
-        d'autorisation ; vide sans message, ``None`` quand la barre de statut
-        est illisible ; la forme de `Get Status Message Identity`), ``status_text`` et
-        ``dialog_text`` (textes localisés, pour le journal et les messages
-        d'échec seulement, jamais une assertion).
+        Arguments :
+        - ``table`` : le nom de la table, ``SCARR`` par exemple.
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre SAP`).
 
-        - ``rejected`` : message de statut de type ``E`` (structure, include
-          ou table inconnue) ;
-        - ``dialog`` : dialogue de message refermé mais écran de sélection
-          jamais atteint (sondé brièvement : pas d'attente pleine durée) ;
-        - ``modal`` : modale inconnue laissée EN PLACE (ni ``MESSTXT`` ni
-          case à cocher), à percevoir avec `Get Screen Signature`.
+        Rend un dictionnaire :
+        - ``reached`` : vrai quand l'écran de sélection est affiché ;
+        - ``verdict`` : ``reached`` ; ``rejected`` quand SAP refuse la table ; ``dialog`` quand un
+          message s'est affiché et que l'écran n'est pas venu ; ``modal`` quand une fenêtre inconnue
+          reste ouverte, à lire par `Get Screen Signature` ;
+        - ``message_type`` et ``message_identity`` : le message de la barre de statut, ``MO/E/419``
+          par exemple quand le droit manque ;
+        - ``status_text`` et ``dialog_text`` : les textes affichés, traduits, donc à ne pas
+          comparer.
 
-        Sans modale, l'attente de l'écran utilise ``timeout`` (défaut : le
-        timeout de la bibliothèque) : l'écran de sélection d'une table est
-        GÉNÉRÉ au premier accès et la fin du « busy » ne garantit pas qu'il
-        est là (vécu SAPLANE, 2026-08-17).
+        Une table inconnue ou interdite ne fait pas échouer le keyword : vérifier ``reached``. Il
+        échoue si l'écran n'apparaît pas dans le délai.
+
+        Pour une table de nombreux champs, SAP demande d'abord lesquels proposer. Le keyword coche
+        le premier et valide, et SAP garde ce choix pour l'utilisateur.
 
         Exemple :
         | ${verdict}=    `Reach Se16 Selection Screen`    SCARR
@@ -123,6 +122,8 @@ class Se16Keywords:
         | ${refused}=    `Reach Se16 Selection Screen`    T000
         | Should Be Equal    ${refused}[message_identity]    MO/E/419
         """
+        # l'écran de sélection est généré au premier accès à la table, la fin du « busy » ne
+        # garantit donc pas qu'il soit là : d'où l'attente de l'élément.
         self.run_transaction("SE16")
         self.wait_until_busy_done()
         self.input_text(_SE16_TABLE_FIELD, str(table).strip().upper())
@@ -186,24 +187,19 @@ class Se16Keywords:
     # ne casserait, mais la documentation publiée doit citer le sigle juste.
     @keyword("Use ALV Grid In Data Browser", tags=["touches:transaction:SE16"])
     def use_alv_grid_in_data_browser(self):
-        """Bascule la sortie du Data Browser (SE16) de l'utilisateur courant en
-        *grille ALV* (Settings → User Parameters → ALV Grid Display).
+        """Règle SE16 pour qu'elle affiche les tables dans une grille ALV, que la bibliothèque sait
+        lire.
 
-        Le REMÈDE que trois messages d'échec de cette bibliothèque nomment
-        déjà (`Read Grid`, la classification DDIC, le lecteur SE16) : sans ce
-        réglage, la sortie par défaut est la « Standard SE16 list », une liste
-        ABAP classique SANS objet grille scriptable, donc aucune lecture de
-        grille n'est possible. Il vivait dans la couche resources du dépôt,
-        hors de portée d'un utilisateur PyPI à qui l'erreur le prescrivait
-        pourtant : promu ici au titre de la convention #12.
+        SE16, le Data Browser de SAP, affiche ses résultats dans une grille ou dans une simple
+        liste, selon un réglage de chaque utilisateur. Sans la grille, `Read Grid` et `Read Full
+        Grid` ne trouvent rien à lire. À poser une fois, en tête de suite.
 
-        *Persistant par utilisateur* (le réglage survit à la session) et
-        idempotent : à appeler UNE fois en Suite Setup. Repart de l'écran
-        initial SE16, donc utilisable à tout moment. Lecture seule au sens
-        métier : ne modifie aucune donnée, seulement une préférence
-        d'affichage du compte de service. Son inverse : `Use Standard List
-        In Data Browser` ; le réglage courant se lit par `Get Data Browser
-        Output`.
+        Le réglage est enregistré pour l'utilisateur et reste après le test ; aucune donnée n'est
+        modifiée. Pour le remettre ensuite, lire l'ancien par `Get Data Browser Output` et le
+        reposer par `Set Data Browser Output`. L'inverse est `Use Standard List In Data Browser`.
+
+        Le keyword quitte l'écran en cours et revient au début de SE16 : l'appeler avant `Reach Se16
+        Selection Screen`.
 
         Exemple :
         | `Use ALV Grid In Data Browser`
@@ -215,18 +211,16 @@ class Se16Keywords:
 
     @keyword(tags=["touches:transaction:SE16"])
     def use_standard_list_in_data_browser(self):
-        """Bascule la sortie du Data Browser (SE16) de l'utilisateur courant en
-        *liste SE16 standard* (Settings → User Parameters → Standard SE16
-        list), l'inverse de `Use ALV Grid In Data Browser`.
+        """Règle SE16 pour qu'elle affiche les tables dans une liste simple, sans grille.
 
-        Cette sortie est une liste ABAP CLASSIQUE (dynpro ``SAPMSSY0/120``)
-        rendue en ``GuiLabel`` : aucun objet grille, mais `Read Abap List` la
-        reconstruit (mesuré live le 2026-09-07 sur A4H / SAP GUI 8.00 : 42
-        labels sur T000, ``accessibility_mode_needed`` faux, aucun réglage de
-        poste requis). C'est la cible du registre de capacités pour la lecture
-        des listes classiques, et la voie de secours d'un compte qui ne peut
-        pas activer la grille ALV. Persistant par utilisateur : restaurer la
-        grille ALV en teardown quand une campagne l'a basculé.
+        SE16, le Data Browser de SAP, affiche ses résultats dans une grille ALV ou dans une liste,
+        selon un réglage de chaque utilisateur. À prendre pour tester la liste elle-même, que `Read
+        Abap List` sait lire. Dans les autres cas, la grille se lit mieux : `Use ALV Grid In Data
+        Browser`.
+
+        Le réglage est enregistré pour l'utilisateur et reste après le test. Remettre la grille dans
+        le teardown, sinon les tests suivants qui lisent une grille échouent. Le keyword quitte
+        l'écran en cours et revient au début de SE16.
 
         Exemple :
         | `Use Standard List In Data Browser`
@@ -240,11 +234,21 @@ class Se16Keywords:
 
     @keyword(tags=["touches:transaction:SE16"])
     def set_data_browser_output(self, mode: Literal["alv_grid", "alv_list", "standard_list"]):
-        """Pose la sortie du Data Browser : ``alv_grid``, ``alv_list`` ou
-        ``standard_list`` (les trois radios du dialogue « User-Specific
-        Settings »). Mode inconnu = refus listant les trois. Persistant par
-        utilisateur, idempotent, validé par Entrée sur le dialogue. Retourne
-        le mode posé.
+        """Choisit comment SE16 affiche ses résultats : une grille ALV, une liste ALV ou une liste
+        simple.
+
+        À prendre surtout pour remettre le réglage lu par `Get Data Browser Output`. Pour un choix
+        fixe, `Use ALV Grid In Data Browser` et `Use Standard List In Data Browser` se lisent mieux.
+
+        Arguments :
+        - ``mode`` : ``alv_grid`` pour la grille, que lisent `Read Grid` et `Read Full Grid` ;
+          ``alv_list`` pour la liste ALV ; ``standard_list`` pour la liste simple, que lit `Read
+          Abap List`.
+
+        Rend le mode posé.
+
+        Le réglage est enregistré pour l'utilisateur et reste après le test. Le keyword quitte
+        l'écran en cours et revient au début de SE16. Un autre mode est refusé.
 
         Exemple :
         | ${previous}=    `Get Data Browser Output`
@@ -271,12 +275,17 @@ class Se16Keywords:
 
     @keyword(tags=["touches:transaction:SE16"])
     def get_data_browser_output(self):
-        """Lit la sortie COURANTE du Data Browser de l'utilisateur
-        (``alv_grid`` / ``alv_list`` / ``standard_list``) dans le dialogue
-        « User-Specific Settings », refermé SANS rien changer (`Dismiss Modal
-        Window`). C'est la valeur à mémoriser en Suite Setup pour la restaurer
-        en teardown. Aucun radio coché, ou plusieurs = échec (le dialogue n'a
-        pas la forme attendue), jamais un mode deviné.
+        """Dit comment SE16 affiche ses résultats pour l'utilisateur connecté : grille ou liste.
+
+        À lire en tête de suite avant de changer ce réglage, pour le remettre à la fin par `Set Data
+        Browser Output`. Le keyword ouvre la fenêtre des réglages de SE16, lit le choix coché et la
+        referme sans rien changer. Il quitte l'écran en cours et revient au début de SE16.
+
+        Rend ``alv_grid`` pour la grille ALV, ``alv_list`` pour la liste ALV ou ``standard_list``
+        pour la liste simple.
+
+        Échoue si la fenêtre des réglages ne montre pas un choix et un seul. L'échec donne les
+        textes qu'elle affichait, et une capture d'écran la montre.
 
         Exemple :
         | ${mode}=    `Get Data Browser Output`
@@ -289,13 +298,16 @@ class Se16Keywords:
         self.wait_until_element_present(_SE16_ALV_GRID_RADIO)
         selected = [mode for mode, radio in _SE16_OUTPUT_RADIOS.items()
                     if self._radio_selected(radio)]
+        texts = []
+        if len(selected) != 1:      # à montrer avant de refermer : après, il n'y a plus rien à lire
+            texts = [el.text.strip() for el in self._screen_elements() if el.text.strip()]
+            self.take_screenshot()
         self.dismiss_modal_window(1)
         if len(selected) != 1:
-            self.take_screenshot()
             raise AssertionError(
-                "Le dialogue des paramètres SE16 porte %d sortie(s) cochée(s) (%s) : "
-                "forme inattendue, lire le dialogue par Get Screen Signature."
-                % (len(selected), ", ".join(selected) or "aucune"))
+                "Le dialogue des paramètres SE16 porte %d sortie(s) cochée(s) (%s) : forme "
+                "inattendue. Il affichait : %s."
+                % (len(selected), ", ".join(selected) or "aucune", " | ".join(texts[:20]) or "rien"))
         return selected[0]
 
     def _radio_selected(self, radio_id):
@@ -306,19 +318,22 @@ class Se16Keywords:
         return bool(getattr(radio, "Selected", False)) if radio is not None else False
 
     def count_entries_on_current_selection_screen(self):
-        """Compte les entrées répondant à l'écran de sélection SE16 COURANT,
-        via « Number of Entries », puis referme le popup (F12).
+        """Compte les lignes de la table qui répondent aux critères saisis, sans les afficher.
 
-        La primitive d'écran du comptage SE16, à distinguer d'une exécution
-        F8 : elle compte *toutes* les entrées qui répondent aux critères
-        saisis, indépendamment de « Maximum No. of Hits », et reste fiable sur
-        une table VIDE (retourne 0), là où F8 resterait sur l'écran de
-        sélection sans grille. L'écran de sélection est intact après l'appel :
-        on peut enchaîner une exécution ou un autre critère.
+        Le keyword appuie sur le bouton « Number of Entries » de l'écran de sélection de SE16, que
+        `Reach Se16 Selection Screen` ouvre. Remplir d'abord les critères voulus ; sans critère,
+        toute la table est comptée.
 
-        Retourne un entier. Le compteur affiché porte les séparateurs de
-        milliers du profil utilisateur : la normalisation est locale-safe
-        (``sapfx_common.robot_args.displayed_count``, chiffres seuls).
+        Le compte ne tient pas compte du nombre maximal de lignes demandé à l'écran : il peut donc
+        dépasser ce que la grille affichera. Sans écran, ``Count Rfc Table Rows`` de SapApiLibrary
+        rend le même service.
+
+        Rend un nombre entier, 0 quand rien ne répond.
+
+        L'écran de sélection reste ouvert avec ses critères : on peut en changer un et recompter, ou
+        lancer l'affichage par `Send Vkey` avec ``8``. Échoue si l'écran affiché n'est pas un écran
+        de sélection de SE16, et si SAP n'affiche pas de nombre : un compte illisible n'est jamais
+        rendu comme 0.
 
         Exemple :
         | `Reach Se16 Selection Screen`    SCARR
@@ -333,21 +348,29 @@ class Se16Keywords:
         raw = self.get_value(_SE16_COUNT_RESULT)
         self.send_vkey(12, window=1)
         self.wait_until_busy_done()
+        if not any(char.isdigit() for char in str(raw or "")):
+            raise AssertionError(
+                "Le compteur de SE16 ne porte aucun chiffre (%s affiche %r) : le nombre de lignes "
+                "est inconnu, ce n'est pas zéro. Recommencer le comptage, ou afficher le résultat "
+                "avec Send Vkey 8." % (_SE16_COUNT_RESULT, raw))
         return displayed_count(raw)
 
     def get_se16_selection_criteria(self):
-        """Carte ``{CHAMP: localisateur}`` de l'écran de sélection SE16 COURANT.
+        """Donne les champs de l'écran de sélection de SE16, avec l'identifiant à utiliser pour les
+        remplir.
 
-        Les critères d'un écran de sélection SE16 sont POSITIONNELS
-        (``I1-LOW``, ``I2-LOW`` …) et leur ordre dépend du choix des champs de
-        sélection, qui persiste par utilisateur : un dictionnaire écrit à la
-        main dérive en silence. Ce keyword le DÉRIVE de la perception
-        sémantique de l'écran, où chaque critère porte son nom technique de
-        champ (donc indépendant de la langue, convention 3).
+        SE16 numérote ses champs (``I1``, ``I2``...) dans un ordre qui dépend de l'utilisateur : un
+        identifiant noté un jour peut désigner un autre champ le lendemain. Ce keyword relit l'écran
+        et rattache chaque identifiant au nom du champ de la table. L'écran doit être ouvert, par
+        `Reach Se16 Selection Screen`.
 
-        Retourne un dict JSON-safe, vide jamais : un écran sans aucun critère
-        reconnaissable est un échec actionnable (l'écran de sélection n'est
-        probablement pas ouvert). Lecture seule, aucune saisie.
+        Rend un dictionnaire : le nom du champ, ``CARRID`` par exemple, et l'identifiant à passer à
+        `Input Text`. Pour un intervalle, c'est la case de gauche, la valeur de début.
+
+        Seuls les champs proposés à l'écran y sont. Pour une table qui en a beaucoup, un champ peut
+        manquer : l'ajouter dans SE16, menu « Settings », puis recommencer.
+
+        Échoue si l'écran ne porte aucun de ces champs.
 
         Exemple :
         | `Reach Se16 Selection Screen`    SCARR

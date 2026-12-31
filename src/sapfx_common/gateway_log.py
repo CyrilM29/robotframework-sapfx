@@ -5,8 +5,10 @@ Né du scénario 11 (2026-10-07, a4h, release 754), qui demandait de compter les
 OData invalide. Trois faits mesurés rendent ce compte trompeur, et ce module
 existe pour qu'aucun test n'ait à les redécouvrir :
 
-- *le journal REGROUPE les erreurs identiques* : le même appel rejoué ne crée
-  pas d'entrée, il fait monter ``ERROR_COUNT`` de l'entrée existante (son
+- *le journal REGROUPE les erreurs identiques*, pour un temps seulement : le
+  même appel rejoué aussitôt ne crée pas d'entrée, plus tard il en ouvre une
+  autre (17 adresses sur 122 en avaient plusieurs, a4h, 2026-12-29) ; regroupé,
+  il fait monter ``ERROR_COUNT`` de l'entrée existante (son
   premier horodatage reste, le dernier avance), et l'identifiant d'opération
   (``OPID``) de l'entrée CHANGE à chaque regroupement. Ni le nombre d'entrées
   ni l'``OPID`` ne sont donc des ancres ; l'URI de la requête l'est ;
@@ -35,6 +37,7 @@ Typed.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from sapfx_common import __version__ as _package_version
@@ -91,9 +94,10 @@ def sap_timestamp_to_iso(value: Any) -> str:
 
 
 def iso_to_sap_timestamp(value: Any) -> str:
-    """``2026-10-07T13:21:05`` (ou ``…T13:21:05.118090``) en
-    ``20261007132105`` : la borne d'une clause ``TIMESTAMP GE`` côté serveur.
-    Un ISO illisible est refusé en le nommant.
+    """``2026-10-07T13:21:05`` (ou ``…T13:21:05.118090``, ou déjà
+    ``20261007132105``) en ``20261007132105`` : la borne d'une clause
+    ``TIMESTAMP GE`` côté serveur. Un moment qui n'existe pas au calendrier
+    (``05-10-2026``) est refusé en le nommant.
 
     Exemple :
     | ${stamp}=    `Iso To Sap Timestamp`    2026-10-07T15:34:12
@@ -103,8 +107,13 @@ def iso_to_sap_timestamp(value: Any) -> str:
     whole = raw.split(".", 1)[0]
     if len(whole) == 8:
         whole += "000000"
-    if len(whole) != 14 or not whole.isdigit():
-        raise ValueError("Horodatage ISO illisible : %r (attendu AAAA-MM-JJ[Thh:mm:ss])." % _text(value))
+    try:
+        if len(whole) != 14 or not whole.isdigit():
+            raise ValueError
+        datetime.strptime(whole, "%Y%m%d%H%M%S")
+    except ValueError:
+        raise ValueError("Horodatage illisible : %r (attendu AAAA-MM-JJ[ hh:mm:ss] ou AAAAMMJJ[hhmmss])."
+                         % _text(value)) from None
     return whole
 
 
@@ -193,13 +202,16 @@ def select_entries(entries: Iterable[Mapping[str, Any]], uri_contains: Optional[
     """Les entrées normalisées qui répondent aux critères (tous facultatifs),
     triées de la plus ancienne à la plus récente activité. ``uri_contains``
     compare SANS casse dans l'URI (la Gateway met le nom de service en
-    majuscules mais l'appelant peut l'écrire autrement) ; ``since`` est un
-    ISO comparé à la dernière activité.
+    majuscules mais l'appelant peut l'écrire autrement) ; ``since``, sous
+    toute forme que lit :func:`iso_to_sap_timestamp`, est comparé à la dernière
+    activité.
 
     Exemple :
     | ${selected}=    `Select Entries`    ${entries}    identity=/IWFND/MED/170    user=DEVELOPER
     | Should Not Be Empty    ${selected}
     """
+    # ramené à la forme de last_seen : deux textes de formes différentes ne se comparent pas
+    floor = sap_timestamp_to_iso(iso_to_sap_timestamp(since)) if since else ""
     out = []
     for entry in entries:
         e = dict(entry)
@@ -209,7 +221,7 @@ def select_entries(entries: Iterable[Mapping[str, Any]], uri_contains: Optional[
             continue
         if user and e["user"].upper() != _text(user).strip().upper():
             continue
-        if since and e["last_seen"] < _text(since).strip():
+        if e["last_seen"] < floor:
             continue
         if transaction_id and e.get("transaction_id", "") != _text(transaction_id).strip().upper():
             continue
@@ -218,8 +230,12 @@ def select_entries(entries: Iterable[Mapping[str, Any]], uri_contains: Optional[
 
 
 def single_entry(entries: list[dict[str, Any]], uri_contains: str) -> Optional[dict[str, Any]]:
-    """L'entrée unique d'une URI, ``None`` si aucune ; plusieurs = refus qui
-    les nomme (un fragment trop court désigne plusieurs requêtes).
+    """L'erreur d'une requête, ``None`` si aucune entrée ; un fragment qui désigne
+    plusieurs requêtes (une autre adresse, ou un autre utilisateur) est refusé en
+    les nommant. SAP répartit une même requête sur plusieurs entrées au fil du
+    temps : la plus récente est rendue, ``count`` compte alors toutes les fois et
+    ``first_seen`` remonte à la première, pour qu'un appel de plus fasse toujours
+    monter le compteur.
 
     ``entries`` est la sélection DÉJÀ faite sur l'URI (`Select Entries` avec
     ``uri_contains``) : la fonction ne filtre pas, ``uri_contains`` ne sert
@@ -232,12 +248,16 @@ def single_entry(entries: list[dict[str, Any]], uri_contains: str) -> Optional[d
     """
     if not entries:
         return None
-    if len(entries) > 1:
+    requests = sorted({(e["request_uri"], e["user"]) for e in entries})
+    if len(requests) > 1:
         raise AssertionError(
-            "%d entrées du journal d'erreurs Gateway contiennent %r dans leur URI : %s. "
-            "Utiliser un fragment qui désigne UNE requête (un nom de service unique par run)."
-            % (len(entries), uri_contains, "; ".join(e["request_uri"] for e in entries)))
-    return entries[0]
+            "%d requêtes du journal d'erreurs Gateway contiennent %r dans leur URI : %s. "
+            "Utiliser un fragment qui désigne UNE requête (un nom de service unique par run), ou "
+            "Read Gateway Error Log avec user= quand seul l'utilisateur les distingue."
+            % (len(requests), uri_contains, "; ".join("%s (%s)" % request for request in requests)))
+    latest = max(entries, key=lambda e: e["last_seen"])
+    return {**latest, "count": sum(e["count"] for e in entries),
+            "first_seen": min(e["first_seen"] for e in entries)}
 
 
 @keyword

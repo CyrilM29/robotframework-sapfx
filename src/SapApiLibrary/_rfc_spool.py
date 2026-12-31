@@ -25,7 +25,7 @@ from typing import Any, Optional
 from robot.api import logger
 
 from sapfx_common.argument_types import SpoolIdInput
-from sapfx_common import bapi_return, rfc_reads, spool
+from sapfx_common import background_jobs, bapi_return, rfc_reads, spool
 from sapfx_common.robot_args import as_optional_int
 
 from ._rfc_job_schedule import RfcJobScheduleKeywords
@@ -36,28 +36,36 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
 
     def get_job_spool_requests(self, jobname: str, jobcount: str,
                                alias: str = "default") -> list[dict[str, Any]]:
-        """Les pas d'un run de job et leur spool : une entrée par pas
-        ``{step, program, variant, user, spool_id, owner, client,
-        created_at, title}``, triée par pas.
+        """Liste les étapes d'un job de fond et ce que chacune a imprimé.
 
-        ``spool_id`` vaut ``None`` (jamais ``0``) pour un pas qui n'a rien
-        imprimé ; les champs de la demande (``TSP01``) restent alors vides.
-        ``created_at`` est ``TSP01-RQCRETIME`` en ``AAAAMMJJhhmmss``, heure
-        SYSTÈME (SP01 affiche l'heure du fuseau de l'utilisateur : ne jamais
-        comparer les deux). ``title`` est le titre que montre SP01
-        (``LIST1S SHOWCOLO_DEV`` : programme tronqué à huit caractères), un
-        indice, jamais une preuve : le programme est ``program``
-        (``TBTCP-PROGNAME``). Un numéro de spool non nul ABSENT de ``TSP01``
-        (demande supprimée par une réorganisation) ÉCHOUE en le disant, au
-        lieu de passer pour « pas de spool ».
+        Un programme lancé en job n'affiche rien : sa liste part dans le spool, la file d'impression
+        de SAP (transaction SP01), sous un numéro. Ce keyword donne ces numéros. Pour lire le
+        contenu, `Read Job Spool` ou `Read Spool Request`.
+
+        Arguments :
+        - ``jobname`` : le nom du job.
+        - ``jobcount`` : le numéro de l'exécution, que rendent `Schedule Background Job` et `Get
+          Background Job Run`.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+
+        Rend une liste, un dictionnaire par étape, dans l'ordre : ``step`` (à partir de 1),
+        ``program``, ``variant``, ``user``, ``spool_id``, ``owner``, ``client``, ``created_at`` et
+        ``title``. ``spool_id`` vaut ``None`` quand l'étape n'a rien imprimé.
+
+        ``created_at`` est à l'heure du serveur, alors que SP01 affiche celle du fuseau de
+        l'utilisateur : ne pas les comparer. ``title`` coupe le nom du programme ; c'est ``program``
+        qui fait foi.
+
+        Échoue quand l'exécution n'existe pas, et quand une liste a été imprimée puis supprimée de
+        SAP.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_130542    alias=a4h
         | ${steps}=    `Get Job Spool Requests`    ${run}[jobname]    ${run}[jobcount]    alias=a4h
         | Should Be Equal    ${steps}[0][program]    SHOWCOLO
         """
-        options = rfc_reads.build_options([("JOBNAME", str(jobname)),
-                                           ("JOBCOUNT", str(jobcount))])
+        jobname = background_jobs.job_name(jobname)
+        options = rfc_reads.build_options([("JOBNAME", jobname), ("JOBCOUNT", str(jobcount))])
         steps = self.read_rfc_table("TBTCP", list(spool.STEP_FIELDS),
                                     alias=alias, options=options)
         if not steps:
@@ -75,7 +83,7 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
                     options=["RQIDENT EQ %d" % spool_id])
                 if not rows:
                     raise AssertionError(spool.missing_spool_message(
-                        str(jobname), str(jobcount), step))
+                        jobname, str(jobcount), step))
                 spool_row = rows[0]
             entries.append(spool.describe_step_spool(step, spool_row))
         return entries
@@ -83,28 +91,40 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
     def read_job_spool(self, jobname: str, jobcount: str, step: int = 1,
                        alias: str = "default",
                        external_user: Optional[str] = None) -> dict[str, Any]:
-        """Lit le spool d'UN pas de job par ``BAPI_XBP_JOB_SPOOLLIST_READ``
-        (session XBP partagée) : ``{lines, line_count, non_blank_lines}``,
-        lignes CADRÉES telles que la liste s'imprime, blancs de fin retirés,
-        lignes vides conservées.
+        """Lit la liste qu'une étape de job de fond a imprimée.
 
-        Un pas sans spool lève ``JobStepWithoutSpoolError`` en nommant
-        ``XM/E/063`` : jamais une liste vide, parce qu'un rapport qui n'a rien
-        produit n'est pas un rapport qui n'avait rien à dire. Un pas ABSENT
-        du job lève ``JobStepNotFoundError`` en nommant ``XM/E/220`` et les
-        pas existants. ``step`` est converti en entier ici (pyrfc refuse une
-        chaîne pour ``STEP_NUMBER``, et via rf-mcp tout arrive en chaîne).
+        Le moyen de vérifier ce qu'un programme a vraiment fait : un job terminé peut très bien
+        avoir imprimé une erreur. Quand on connaît le numéro de la liste plutôt que le job, prendre
+        `Read Spool Request`.
+
+        Arguments :
+        - ``jobname`` : le nom du job.
+        - ``jobcount`` : le numéro de l'exécution, que rendent `Schedule Background Job` et `Get
+          Background Job Run`.
+        - ``step`` : l'étape à lire, comptée à partir de 1 (la première par défaut).
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le demandeur annoncé à l'interface des jobs ; par défaut,
+          l'utilisateur de la connexion.
+
+        Rend un dictionnaire : ``lines`` (les lignes telles qu'elles s'impriment, cadres compris),
+        ``line_count`` et ``non_blank_lines``, le nombre de lignes qui portent du texte. `Lines
+        Should Contain In Order` vérifie leur contenu.
+
+        Échoue quand l'étape n'a rien imprimé : une liste vide ferait croire à une liste sans
+        contenu. Pour vérifier qu'il n'y a rien, prendre `Job Step Should Have No Spool`. Échoue
+        aussi quand l'étape n'existe pas, en donnant celles du job.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_130542    alias=a4h
         | ${spool}=    `Read Job Spool`    ${run}[jobname]    ${run}[jobcount]    step=1    alias=a4h
         | Should Be True    ${spool}[non_blank_lines] > 0
         """
-        step_number = as_optional_int(step, "step") or 1
+        step_number = spool.step_number(step)
+        jobname = background_jobs.job_name(jobname)
         user = self._xbp_external_user(alias, external_user)
         with self._xbp_session(alias):
             result, failing = self._call_xbp(
-                "BAPI_XBP_JOB_SPOOLLIST_READ", alias, JOBNAME=str(jobname),
+                "BAPI_XBP_JOB_SPOOLLIST_READ", alias, JOBNAME=jobname,
                 JOBCOUNT=str(jobcount), STEP_NUMBER=step_number,
                 EXTERNAL_USER_NAME=user)
         identities = {bapi_return.message_identity(m) for m in failing}
@@ -116,7 +136,7 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
         if spool.XM_STEP_NOT_IN_JOB in identities:
             steps = [str(row.get("STEPCOUNT", "")).strip() for row in self.read_rfc_table(
                 "TBTCP", ["STEPCOUNT"], alias=alias, options=rfc_reads.build_options(
-                    [("JOBNAME", str(jobname)), ("JOBCOUNT", str(jobcount))]))]
+                    [("JOBNAME", jobname), ("JOBCOUNT", str(jobcount))]))]
             raise spool.JobStepNotFoundError(
                 "Le job %s/%s n'a pas de pas %d (%s) ; pas existants : %s."
                 % (jobname, jobcount, step_number, spool.XM_STEP_NOT_IN_JOB,
@@ -130,20 +150,31 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
     def get_spool_request_attributes(self, spool_id: SpoolIdInput, alias: str = "default",
                                      external_user: Optional[str] = None
                                      ) -> dict[str, Any]:
-        """Les attributs d'une demande de spool par
-        ``BAPI_XBP_GET_SPOOL_ATTRIBUTES`` (session XBP partagée) : ``{spool_id,
-        client, owner, title, pages, created_at, device, doc_type, size,
-        language}``. ``pages`` est le nombre de pages DÉCLARÉ (``SPOPAGES``),
-        le total auquel une lecture se confronte pour se dire complète (mesuré
-        le 2026-10-01 : 20 pages, comme la colonne Pages de SP01 ;
-        ``TSP01-RQAPPRULE`` porte aussi 20 mais son libellé de dictionnaire
-        est « Number of add protection rule », il n'est donc pas une source).
-        Un numéro inexistant lève ``InvalidSpoolRequestError`` (``XM/E/065``).
+        """Lit la fiche d'une liste imprimée dans SAP : propriétaire, titre, nombre de pages, date.
+
+        Le spool est la file d'impression de SAP (transaction SP01), où chaque liste porte un
+        numéro. `Get Job Spool Requests` donne ceux d'un job. Pour le contenu, prendre `Read Spool
+        Request`.
+
+        Arguments :
+        - ``spool_id`` : le numéro de la liste.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le demandeur annoncé à l'interface des jobs ; par défaut,
+          l'utilisateur de la connexion.
+
+        Rend un dictionnaire : ``spool_id``, ``client``, ``owner``, ``title``, ``pages`` (le nombre
+        de pages que SAP déclare), ``created_at`` (à l'heure du serveur), ``device`` (l'imprimante),
+        ``doc_type``, ``size`` (en octets) et ``language``.
+
+        Échoue quand aucune liste ne porte ce numéro. SAP supprime les listes anciennes : lire celle
+        d'un test pendant le test.
 
         Exemple :
         | ${attributes}=    `Get Spool Request Attributes`    ${steps}[0][spool_id]    alias=a4h
         | Should Be Equal As Integers    ${attributes}[pages]    1
         """
+        # `TSP01-RQAPPRULE` portait aussi le nombre de pages, mais son libellé au dictionnaire est «
+        # Number of add protection rule » : ce n'est pas une source, `SPOPAGES` l'est.
         number = spool.spool_id_argument(spool_id)
         user = self._xbp_external_user(alias, external_user)
         with self._xbp_session(alias):
@@ -173,31 +204,35 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
                            external_user: Optional[str] = None,
                            verify_complete: bool = False
                            ) -> dict[str, Any]:
-        """Lit une demande de spool par son NUMÉRO, par
-        ``BAPI_XBP_GET_SPOOL_AS_DAT`` (session XBP partagée) : ``{spool_id,
-        lines, line_count, non_blank_lines, cells}``, ``lines`` TABULÉES
-        (cadres rendus vides) et ``cells`` le découpage de chaque ligne non
-        vide par tabulation. ``last_page=0`` lit jusqu'à la fin.
+        """Lit une liste imprimée dans SAP, par son numéro.
 
-        La seconde voie, indépendante de `Read Job Spool` : autre module,
-        autre clé (le numéro, pas le pas de job), autre format. Un numéro
-        inexistant lève ``InvalidSpoolRequestError`` en nommant
-        ``XM/E/065``. Numéro et pages convertis en entiers ici (pyrfc refuse
-        une chaîne).
+        Le spool est la file d'impression de SAP (transaction SP01). `Get Job Spool Requests` donne
+        les numéros d'un job ; `Read Job Spool` lit la même liste à partir du job, avec ses cadres.
 
-        Depuis la revue ISTQB du 2026-10-01, la lecture se confronte au nombre
-        de pages DÉCLARÉ (`Get Spool Request Attributes`) et rend aussi
-        ``declared_pages``, ``first_page``, ``last_page`` (effective) et
-        ``complete`` (la plage DEMANDÉE va de la page 1 à la dernière
-        déclarée). ``verify_complete=True`` exige cette plage ET la preuve que
-        le CONTENU rendu est entier : la dernière page déclarée, relue seule,
-        doit être non vide et terminer exactement la lecture (``content_verified``
-        rendu à ``True``) ; une réponse amputée de sa fin échoue (revue
-        indépendante du 2026-10-01 : le drapeau seul jugeait la demande). Une
-        plage inversée est refusée AVANT l'appel (XBP rendait sans refus les
-        pages 5 à 20 d'une plage « 5 à 3 »), comme une plage qui DÉBORDE la
-        dernière page (ramenée sinon en silence) ; une plage qui commence après
-        la dernière page lève ``SpoolPageOutOfRangeError`` (``XM/E/273``).
+        Arguments :
+        - ``spool_id`` : le numéro de la liste.
+        - ``first_page``, ``last_page`` : les pages à lire, comptées à partir de 1. Par défaut, de
+          la première à la dernière (``last_page=0``).
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le demandeur annoncé à l'interface des jobs ; par défaut,
+          l'utilisateur de la connexion.
+        - ``verify_complete`` : ``True`` échoue si la liste n'a pas été lue en entier. Le keyword
+          relit alors la dernière page et la compare à la fin de ce qu'il a reçu.
+
+        Rend un dictionnaire :
+        - ``lines`` : les lignes, dont les colonnes sont séparées par des tabulations ;
+        - ``cells`` : les mêmes lignes découpées en cellules, sans les lignes vides ;
+        - ``line_count`` et ``non_blank_lines`` : le nombre de lignes, et de celles qui portent du
+          texte ;
+        - ``declared_pages``, ``first_page``, ``last_page`` : les pages que SAP déclare, et celles
+          qui ont été lues ;
+        - ``complete`` : vrai quand on a demandé toutes les pages ;
+        - ``content_verified`` : vrai quand ``verify_complete`` a prouvé la lecture, ``None`` sans
+          lui ;
+        - ``spool_id`` : le numéro.
+
+        Échoue quand le numéro n'existe pas, et quand les pages demandées sont inversées ou
+        dépassent la dernière.
 
         Exemple :
         | ${spool}=    `Read Spool Request`    ${steps}[0][spool_id]    alias=a4h    verify_complete=True
@@ -246,17 +281,33 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
                                       step: int = 1, alias: str = "default",
                                       external_user: Optional[str] = None
                                       ) -> dict[str, Any]:
-        """Vérifie qu'un pas de job n'a produit AUCUN spool, par DEUX sources :
-        ``TBTCP-LISTIDENT`` est nul ET XBP refuse la lecture par
-        ``XM/E/063``. Rend ``{step, program, message_id}``. Échoue si le pas
-        porte un spool, si le pas n'existe pas, ou si XBP rend des lignes (ou
-        refuse autrement).
+        """Vérifie qu'une étape de job de fond n'a rien imprimé.
+
+        Utile pour un programme qui ne doit rien signaler, ou pour distinguer « rien imprimé » d'une
+        lecture ratée. La réponse vient de deux endroits, le journal des jobs et l'interface de
+        lecture du spool (la file d'impression de SAP), qui doivent être d'accord.
+
+        Arguments :
+        - ``jobname`` : le nom du job.
+        - ``jobcount`` : le numéro de l'exécution, que rendent `Schedule Background Job` et `Get
+          Background Job Run`.
+        - ``step`` : l'étape à vérifier, comptée à partir de 1 (la première par défaut).
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le demandeur annoncé à l'interface des jobs ; par défaut,
+          l'utilisateur de la connexion.
+
+        Rend un dictionnaire : ``step``, ``program`` et ``message_id``, l'identifiant du message par
+        lequel SAP confirme.
+
+        Échoue quand l'étape a imprimé une liste, en donnant son numéro (à lire avec `Read Job
+        Spool`), quand elle n'existe pas, et quand les deux sources se contredisent. Attendre la fin
+        du job avant de vérifier : jusque-là, l'étape peut encore imprimer.
 
         Exemple :
         | ${run}=    `Get Background Job Run`    SAPFX_JOB_20261001_131002    alias=a4h
         | `Job Step Should Have No Spool`    ${run}[jobname]    ${run}[jobcount]    step=1    alias=a4h
         """
-        step_number = as_optional_int(step, "step") or 1
+        step_number = spool.step_number(step)
         entries = self.get_job_spool_requests(jobname, jobcount, alias)
         entry = next((e for e in entries if e["step"] == step_number), None)
         if entry is None:
@@ -281,9 +332,22 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
                                        alias: str = "default",
                                        external_user: Optional[str] = None
                                        ) -> dict[str, Any]:
-        """Vérifie qu'un numéro de spool n'existe pas, par DEUX sources :
-        absent de ``TSP01`` ET refusé par XBP avec ``XM/E/065``. Rend
-        ``{spool_id, message_id}``.
+        """Vérifie qu'aucune liste imprimée ne porte ce numéro dans SAP.
+
+        Sert à prouver qu'une liste a bien été supprimée. La réponse vient de deux endroits, la
+        table du spool (la file d'impression de SAP, transaction SP01) et l'interface qui le lit,
+        qui doivent être d'accord.
+
+        Arguments :
+        - ``spool_id`` : le numéro de la liste.
+        - ``alias`` : la connexion RFC à utiliser (voir `Donner un nom à une connexion`).
+        - ``external_user`` : le demandeur annoncé à l'interface des jobs ; par défaut,
+          l'utilisateur de la connexion.
+
+        Rend un dictionnaire : ``spool_id`` et ``message_id``, l'identifiant du message par lequel
+        SAP confirme.
+
+        Échoue quand la liste existe, et quand les deux sources se contredisent.
 
         Exemple :
         | `Spool Request Should Not Exist`    999999999    alias=a4h
@@ -301,16 +365,26 @@ class RfcSpoolKeywords(RfcJobScheduleKeywords):
 
     def lines_should_contain_in_order(self, lines: Any, *markers: Any,
                                       same_line: bool = False) -> list[dict[str, Any]]:
-        """Vérifie que ``markers`` apparaissent DANS L'ORDRE dans ``lines`` et
-        rend leurs positions ``[{marker, line, column}]``. ``lines`` accepte
-        le résultat de `Read Job Spool` ou `Read Spool Request` (dict portant
-        ``lines``), une liste de chaînes, de listes de cellules (`Read Abap
-        List`) ou de dicts (`Read Abap List Rows`). Les marqueurs sont des
-        sous-chaînes EXACTES : des constantes techniques, jamais du texte
-        localisé. Chaque marqueur doit être sur une ligne STRICTEMENT plus
-        basse que le précédent (une ligne unique portant tous les noms ne
-        passe pas) ; ``same_line=True`` lève cette exigence. L'échec dit
-        lequel manque, et s'il est ABSENT ou présent mais dans le DÉSORDRE.
+        """Vérifie que des textes apparaissent dans des lignes, dans l'ordre donné.
+
+        Pour contrôler une liste imprimée sans dépendre du nombre exact de lignes. Le keyword
+        travaille sur ce qu'on lui donne et n'appelle pas SAP.
+
+        Arguments :
+        - ``lines`` : le résultat de `Read Job Spool` ou de `Read Spool Request`, ou une liste de
+          textes. Les lignes que ``Read Abap List`` et ``Read Abap List Rows`` rendent dans
+          SapEccLibrary conviennent aussi.
+        - ``markers`` : les textes à trouver, au moins un, majuscules et minuscules comprises. Une
+          partie de ligne suffit.
+        - ``same_line`` : par défaut, chaque texte doit être sur une ligne plus basse que le
+          précédent. ``True`` accepte aussi la même ligne, plus à droite.
+
+        Rend une liste, un dictionnaire par texte trouvé : ``marker``, ``line`` et ``column``,
+        comptés à partir de 0.
+
+        Échoue sur le premier texte qui manque, et dit s'il est absent ou présent au mauvais
+        endroit. Choisir des noms techniques, de programme ou de champ : un titre change avec la
+        langue de l'utilisateur.
 
         Exemple :
         | ${spool}=    `Read Job Spool`    ${run}[jobname]    ${run}[jobcount]    alias=a4h

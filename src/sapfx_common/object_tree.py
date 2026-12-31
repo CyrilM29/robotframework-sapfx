@@ -24,9 +24,14 @@ from typing import Any, Iterator, Optional, Union
 # Propriétés demandées à GetObjectTree pour la perception : identité, texte,
 # éditabilité et géométrie (ScreenLeft/ScreenTop = coordonnées absolues écran,
 # comparables entre nœuds de parents différents ; Left/Top en secours).
+# IsLeftLabel et IsOField disent si un champ texte verrouillé écrit un texte
+# statique ou montre une valeur (:func:`label_role`), LeftLabel donne le libellé
+# que SAP attache à un champ ; vides hors d'un champ. Une propriété inconnue d'une
+# version de SAP GUI est simplement absente de la réponse (mesuré le 2026-12-29).
 OBJECT_TREE_PROPERTIES: tuple[str, ...] = (
     "Id", "Type", "SubType", "Text", "Tooltip", "Changeable",
     "ScreenLeft", "ScreenTop", "Left", "Top", "Width", "Height",
+    "IsLeftLabel", "IsOField", "LeftLabel",
 )
 
 # Sous-types de GuiShell relevés live (SAP GUI 8.00, A4H 1909, 2026-09-07) :
@@ -71,6 +76,10 @@ class ScreenElement:
     # Sous-type d'un GuiShell (Tree, GridView, AbapEditor, Calendar...) ;
     # vide pour tout autre contrôle.
     subtype: str = ""
+    # Ce que SAP dit d'un champ texte verrouillé (:func:`label_role`).
+    names_a_field: Optional[bool] = None
+    # Identifiant du libellé que SAP attache à ce champ ; vide s'il n'en dit rien.
+    left_label: str = ""
 
     @property
     def display_type(self) -> str:
@@ -131,6 +140,26 @@ def _as_bool(value: Any) -> bool:
     return False
 
 
+def label_role(element_type: str, changeable: bool, is_left_label: Any,
+               is_o_field: Any, left_label: Any = None) -> Optional[bool]:
+    """Un ``GuiTextField`` verrouillé écrit-il un texte statique (« From »,
+    ``True``) ou montre-t-il la valeur d'un champ (``False``) ? ``None`` quand SAP
+    ne le dit pas : un champ de sortie sans libellé et qui n'est celui d'aucun autre
+    (« 43 Runtime Errors »), ou des propriétés illisibles.
+
+    Relevé sur 22 écrans d'a4h (SAP GUI 8.00, 2026-12-29) : ``IsLeftLabel`` est vrai
+    pour les 52 textes statiques et pour aucune valeur ; ``IsOField`` est faux pour les
+    24 champs affichés et pour aucun texte ; un champ de sortie auquel SAP attache un
+    libellé (``LeftLabel``) montre une description, donc une valeur."""
+    if element_type != "GuiTextField" or changeable:
+        return None
+    if _as_bool(is_left_label):
+        return True
+    if left_label:
+        return False
+    return False if is_o_field not in (None, "") and not _as_bool(is_o_field) else None
+
+
 def _as_text(value: Any) -> str:
     if value is None:
         return ""
@@ -141,12 +170,14 @@ def _element_from(props: dict) -> Optional[ScreenElement]:
     element_id = _as_text(_get(props, "Id")).strip()
     if not element_id:
         return None
+    element_type = _as_text(_get(props, "Type")).strip()
+    changeable = _as_bool(_get(props, "Changeable"))
     return ScreenElement(
         id=element_id,
-        type=_as_text(_get(props, "Type")).strip(),
+        type=element_type,
         text=_as_text(_get(props, "Text")),
         tooltip=_as_text(_get(props, "Tooltip")),
-        changeable=_as_bool(_get(props, "Changeable")),
+        changeable=changeable,
         left=_as_int(_get(props, "ScreenLeft")) if _get(props, "ScreenLeft") is not None
         else _as_int(_get(props, "Left")),
         top=_as_int(_get(props, "ScreenTop")) if _get(props, "ScreenTop") is not None
@@ -154,6 +185,10 @@ def _element_from(props: dict) -> Optional[ScreenElement]:
         width=_as_int(_get(props, "Width")),
         height=_as_int(_get(props, "Height")),
         subtype=_as_text(_get(props, "SubType")).strip(),
+        names_a_field=label_role(element_type, changeable,
+                                 _get(props, "IsLeftLabel"), _get(props, "IsOField"),
+                                 _get(props, "LeftLabel")),
+        left_label=_as_text(_get(props, "LeftLabel")).strip(),
     )
 
 

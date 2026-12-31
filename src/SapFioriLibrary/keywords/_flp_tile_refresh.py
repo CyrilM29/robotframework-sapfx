@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import json
 
-from robot.utils import timestr_to_secs
+from robot.utils import is_truthy, timestr_to_secs
 
 from sapfx_common import flp_tiles
 from sapfx_common.polling import poll_until
@@ -27,13 +27,14 @@ from .._flp_js import (
 )
 from sapfx_common.argument_types import FlpIntentInput
 
+from ._base import PermanentFailure
+
 
 class FlpTileRefreshKeywords:
     """Mixin composé dans :class:`SapFioriLibrary` (voir ce module). Suppose
     ``self._evaluate``, ``self._flp_result``, ``self.ui5_timeout``,
-    ``self.poll_interval`` et les lectures de ``FlpTileKeywords`` (`Get Flp
-    Tile Configuration`, `Get Flp Tile Counter`) disponibles par
-    composition."""
+    ``self.poll_interval`` et les lectures de ``FlpTileKeywords`` disponibles
+    par composition."""
 
     if TYPE_CHECKING:
         # Contrat du composite, pour mypy seulement : les
@@ -41,68 +42,101 @@ class FlpTileRefreshKeywords:
         def _comparable_counter(self, *args: Any, **kwargs: Any) -> Any: ...
         def _evaluate(self, *args: Any, **kwargs: Any) -> Any: ...
         def _flp_result(self, *args: Any, **kwargs: Any) -> Any: ...
-        def get_flp_tile_configuration(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _group_tile(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _pick_tile(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _rendered_tiles(self) -> Any: ...
+        def _tile_counter(self, *args: Any, **kwargs: Any) -> Any: ...
         poll_interval: Any
         ui5_timeout: Any
+
+    def _refreshed_tile(self, conf, same_app, intent, ignore_parameters):
+        """La tuile RENDUE qui est la tuile des groupes ``conf``.
+
+        ``index`` ne la désigne pas : la page n'affiche pas les tuiles dans l'ordre des groupes, ni
+        toujours toutes. Son instance la désigne, sur un launchpad qui la déclare (1.71) ; ailleurs,
+        elle doit être la seule, dans les groupes (``same_app``) comme sur la page."""
+        seen = self._rendered_tiles()
+        matches = flp_tiles.select_tiles(seen, intent, is_truthy(ignore_parameters))
+        if not matches:
+            self._pick_tile(matches, seen, intent, None, "tuile rendue")    # échoue en listant les vues
+        instances = [self._tile_instance(tile) for tile in matches]
+        if conf["tile_instance_id"] and conf["tile_instance_id"] in instances:
+            return matches[instances.index(conf["tile_instance_id"])]
+        if instances == [""] and same_app == 1:
+            return matches[0]
+        if all(instances):
+            raise AssertionError(
+                "La tuile rendue (instance %s) n'est pas la tuile rafraîchie (instance %s), que la page "
+                "n'affiche pas." % (", ".join(instances), conf["tile_instance_id"]))
+        # Une page qui déclare l'instance d'autres tuiles finira par déclarer celle-ci.
+        failure = AssertionError if any(map(self._tile_instance, seen)) else PermanentFailure
+        raise failure(
+            "La tuile '%s' ne peut pas être reconnue sur la page : %d tuile(s) des groupes et %d de la page "
+            "ouvrent cette application, et la page ne dit pas laquelle est laquelle. Le nombre rendu serait "
+            "peut-être celui d'une autre. Lire l'adresse du service avec `Get Flp Tile Configuration` et "
+            "l'interroger directement, ou ne garder qu'une tuile de cette application." % (
+                conf["intent"], same_app, len(matches)))
+
+    def _require_recognizable_tile(self, conf, same_app, intent, ignore_parameters) -> None:
+        """Refuse AVANT de rien déclencher une tuile qu'on ne saura pas relire. Pas encore dessinée,
+        elle passe : la lecture qui suit la réponse l'attend."""
+        try:
+            self._refreshed_tile(conf, same_app, intent, ignore_parameters)
+        except PermanentFailure:
+            raise
+        except AssertionError:
+            return
+
+    @staticmethod
+    def _tile_instance(tile) -> str:
+        return flp_tiles.parse_debug_info(tile.get("debug")).get("chip_instance_id", "")
 
     def refresh_flp_tile_counter(self, intent: FlpIntentInput, timeout=None,
                                  accept_truncated: bool = False, index=None,
                                  ignore_parameters: bool = False):
-        """Fait RÉINTERROGER son service par la tuile d'un intent, prouve que
-        la réponse est arrivée APRÈS la demande, puis retourne le compteur
-        chargé : le dict de `Wait For Flp Tile Counter` complété de
-        ``{refreshed_at, response_started_at, response_at, response_after_ms,
-        response_status, body_check, service_path}`` (millisecondes de
-        l'horloge du minutage des ressources de la page).
+        """Fait recompter une tuile du launchpad par le serveur, attend la réponse et rend le nouveau
+        nombre.
 
-        La raison d'être : une tuile chargée au démarrage du launchpad garde sa
-        valeur jusqu'à son prochain rafraîchissement (450 s pour « Approve
-        Purchase Orders »), et `Wait For Flp Tile Counter` la rend aussitôt.
-        Encadrer cette LECTURE par deux mesures d'un autre canal n'encadre
-        donc pas la REQUÊTE qui a produit le chiffre ; encadrer CE keyword, si.
+        Une tuile garde son nombre plusieurs minutes avant de le redemander. Après une écriture,
+        `Wait For Flp Tile Counter` rendrait donc l'ancien. Ce keyword demande au launchpad
+        d'interroger de nouveau le service de la tuile et n'accepte que la réponse à une requête
+        partie après cette demande. Il n'écrit aucune donnée.
 
-        Le rafraîchissement passe par le service ushell ``LaunchPage``
-        (``refreshTile``), sur la tuile des groupes que désigne l'intent (même
-        contrat que `Get Flp Tile Configuration`). Mesuré sur 1.71 : la tuile
-        relance sa requête SANS repasser par la valeur d'attente ``...`` ; la
-        preuve est donc la RÉPONSE, lue dans le minutage des ressources de la
-        page : une requête du chemin du service PARTIE après le déclenchement
-        (une requête du rafraîchissement périodique, lancée avant et revenue
-        après, ne compte pas), mesurée sur la même horloge, et revenue en
-        SUCCÈS (statut 200 : une réponse en erreur laisse la tuile sur son
-        ANCIENNE valeur, qui passerait pour fraîche ; un statut que le
-        navigateur n'expose pas est refusé, jamais supposé ; une première
-        réponse en échec est refusée aussitôt, même si un nouvel essai
-        suivrait) ; puis le compteur est relu deux fois de suite à l'identique
-        après elle. Les réponses sont vues par un observateur posé AVANT la
-        demande (le tampon du minutage perd ses entrées au-delà de 250) et
-        retiré ensuite. ``body_check`` relie la valeur lue au corps de la
-        réponse (``sapfx_common.flp_tiles.response_body_check``) : ``matched``
-        (venue du réseau, corps de la longueur exacte de l'entier affiché),
-        ``not_exposed`` (tailles cachées par une autre origine : non
-        mesurable, dit comme tel) ; un corps servi par le cache est refusé, un
-        corps d'une autre longueur fait attendre (la tuile n'a pas encore
-        appliqué la réponse). Un lien de longueur, pas d'identité. Quand la
-        tuile rendue déclare son instance (``debugInfo``, 1.71), elle doit être
-        celle qu'on a rafraîchie.
+        Arguments :
+        - ``intent`` : l'adresse de l'application que la tuile ouvre, ``SalesOrder-manage`` par
+          exemple (un objet, un tiret, une action), avec ses paramètres si elle en a.
+        - ``timeout`` : combien de temps attendre au plus ; sans lui, le délai par défaut (voir
+          `Attendre la page`).
+        - ``accept_truncated`` : ``True`` accepte un nombre que la tuile coupe à l'affichage.
+        - ``index`` : laquelle prendre quand plusieurs tuiles des groupes de l'utilisateur ouvrent la
+          même application, à partir de 0. Sans lui, plusieurs tuiles font échouer.
+        - ``ignore_parameters`` : ``True`` ne compare que l'objet et l'action, sans les paramètres.
 
-        Aucune donnée n'est écrite : le shell réinterroge un service de
-        lecture. Échoue, en le disant, sur une tuile statique (pas de
-        ``service_url``), un shell sans ``refreshTile``, une tuile absente des
-        groupes, une réponse qui n'arrive pas dans ``timeout``, et pour les
-        mêmes raisons que `Wait For Flp Tile Counter`.
+        Rend le dictionnaire de `Get Flp Tile Counter`, où ``number`` est la valeur à comparer. S'y
+        ajoutent ``response_status`` (200), ``response_after_ms`` (le temps de réponse, en
+        millisecondes), ``service_path``, les trois instants ``refreshed_at``,
+        ``response_started_at`` et ``response_at``, et ``body_check`` : ``matched`` quand la taille
+        de la réponse correspond au nombre affiché, ``not_exposed`` quand le navigateur la cache.
+
+        Échoue quand le serveur répond par une erreur, quand rien ne vient à temps, et pour une
+        tuile sans service ou absente des groupes de l'utilisateur. Un launchpad récent ne dit pas
+        laquelle de deux tuiles de la même application est à l'écran : le keyword refuse alors
+        plutôt que de rendre le nombre de l'autre.
 
         Exemple :
         | ${tile}=    `Refresh Flp Tile Counter`    EPMPurchaseOrder-approve    timeout=60s
         | Should Be Equal As Integers    ${tile}[response_status]    200
         """
+        # en 1.71 la tuile relance sa requête SANS repasser par ``...`` : seule la réponse, datée
+        # dans le minutage des ressources, prouve la fraîcheur. Un statut autre que 200 est refusé
+        # parce que la tuile garde alors son ancienne valeur, qui passerait pour fraîche.
         budget = timestr_to_secs(timeout if timeout is not None else self.ui5_timeout)
-        conf = self.get_flp_tile_configuration(
-            intent, index=index, ignore_parameters=ignore_parameters)
+        conf, same_app = self._group_tile(intent, index, ignore_parameters)
         if not conf["service_path"]:
             raise AssertionError(
                 "La tuile '%s' n'a pas de service (tuile statique) : il n'y a "
                 "rien à rafraîchir." % conf["intent"])
+        self._require_recognizable_tile(conf, same_app, intent, ignore_parameters)
         declenche = self._flp_result(self._evaluate(
             FLP_TILE_REFRESH_PROBE_JS,
             arg=json.dumps({"tile_instance_id": conf["tile_instance_id"]})),
@@ -143,8 +177,10 @@ class FlpTileRefreshKeywords:
                     conf["service_path"])
                 return None
             try:
-                lu = self.get_flp_tile_counter(
-                    intent, index=index, ignore_parameters=ignore_parameters)
+                lu = self._tile_counter(
+                    self._refreshed_tile(conf, same_app, intent, ignore_parameters), intent)
+            except PermanentFailure:
+                raise
             except AssertionError as err:
                 etat["attente"] = str(err)
                 return None
@@ -184,12 +220,6 @@ class FlpTileRefreshKeywords:
                 "La tuile '%s' n'a pas rendu de compteur frais %s s après son "
                 "rafraîchissement : %s." % (conf["intent"], budget,
                                             etat.get("attente", "aucune lecture")))
-        if result["chip_instance_id"] and \
-                result["chip_instance_id"] != conf["tile_instance_id"]:
-            raise AssertionError(
-                "La tuile rendue lue (instance %s) n'est pas la tuile "
-                "rafraîchie (instance %s)." % (result["chip_instance_id"],
-                                              conf["tile_instance_id"]))
         result = dict(self._comparable_counter(result, accept_truncated))
         reponse = etat["reponse"]
         result.update({
